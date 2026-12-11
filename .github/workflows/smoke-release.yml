@@ -37,7 +37,7 @@ jobs:
         run: |
           $installDir = Join-Path $PWD "release-bin"
           if ($IsWindows) {
-            ./scripts/install.ps1 -Version latest -InstallDir $installDir
+            ./scripts/install.ps1 -Version latest -InstallDir $installDir -InstallAlias
             $datapan = Join-Path $installDir "datapan.exe"
             $dp = Join-Path $installDir "dp.exe"
           } else {
@@ -49,8 +49,11 @@ jobs:
             $datapan = Join-Path $installDir "datapan"
             $dp = Join-Path $installDir "dp"
           }
-          if (-not (Test-Path -LiteralPath $datapan) -or -not (Test-Path -LiteralPath $dp)) {
-            throw "release installer did not install datapan and dp"
+          foreach ($executable in @($datapan, $dp)) {
+            if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
+              throw "installer did not install executable: $executable"
+            }
+            Write-Output "Installed executable: $((Resolve-Path -LiteralPath $executable).Path)"
           }
           $datapanVersion = (& $datapan version --json | ConvertFrom-Json).version
           $dpVersion = (& $dp version --json | ConvertFrom-Json).version
