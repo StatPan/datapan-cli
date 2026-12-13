@@ -174,6 +174,7 @@ func TestVerificationQuotaEnvelopeMixedAndNegativeControls(t *testing.T) {
 		{`{"response":{"header":{"resultCode":"00"},"body":{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":22}}}}}`, true},
 		{`<response><body><OpenAPI_ServiceResponse><cmmMsgHeader><returnReasonCode>22</returnReasonCode></cmmMsgHeader></OpenAPI_ServiceResponse></body></response>`, true},
 		{`{"response":{"body":{"returnReasonCode":22}}}`, false},
+		{`{"response":{"header":{"resultCode":"22","resultMsg":"LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR"}}}`, true},
 		{`{"response":{"header":{"returnReasonCode":"22","returnReasonCode":"00","resultCode":"00"}}}`, true},
 		{`{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnAuthMsg":"LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR"}}}`, true},
 		{`<response xmlns:api="urn:synthetic"><header><resultCode>00</resultCode></header><api:cmmMsgHeader><api:returnReasonCode>22</api:returnReasonCode></api:cmmMsgHeader></response>`, true},
@@ -194,8 +195,8 @@ func TestCatalogVerifyPolitenessPreservesReportAndStopsGatewayQuota(t *testing.T
 	root := t.TempDir()
 	registry, output := filepath.Join(root, "registry.json"), filepath.Join(root, "verify.json")
 	fixture := `[
-		{"id":"100","title":"quota","provider":"data.go.kr","operations":[{"name":"list","endpoint":"https://apis.data.go.kr/quota?private=hidden-path-value","request_params":[{"name":"serviceKey"}]}]},
-		{"id":"101","title":"blocked","provider":"data.go.kr","operations":[{"name":"list","endpoint":"https://apis.data.go.kr/blocked","request_params":[{"name":"serviceKey"}]}]},
+		{"id":"100","title":"quota","provider":"data.go.kr","operations":[{"name":"list","endpoint":"https://api.odcloud.kr/quota?private=hidden-path-value","request_params":[{"name":"serviceKey"}]}]},
+		{"id":"101","title":"blocked","provider":"data.go.kr","operations":[{"name":"list","endpoint":"https://api.odcloud.kr/blocked","request_params":[{"name":"serviceKey"}]}]},
 		{"id":"102","title":"other","provider":"data.go.kr","operations":[{"name":"list","endpoint":"https://other.test/available"}]}
 	]`
 	if err := os.WriteFile(registry, []byte(fixture), 0600); err != nil {
@@ -236,7 +237,7 @@ func TestCatalogVerifyPolitenessPreservesReportAndStopsGatewayQuota(t *testing.T
 	if report.Summary.Verified != 0 || report.Summary.Failed != 1 || report.Summary.Skipped != 1 || report.Summary.Unknown != 1 || report.Results[0].Reason != verifyStoppedQuota || report.Results[1].Reason != verifyStoppedQuota || report.Politeness.Attempts != 2 || report.Politeness.Skipped != 1 || report.Politeness.Hosts[0].MinStartSpacingMS != nil {
 		t.Fatalf("incorrect catalog report: %s", saved)
 	}
-	for _, forbidden := range []string{"synthetic-key-value", "hidden-path-value", "private-body-value", "apis.data.go.kr/quota"} {
+	for _, forbidden := range []string{"synthetic-key-value", "hidden-path-value", "private-body-value", "api.odcloud.kr/quota"} {
 		if strings.Contains(stdout+string(saved), forbidden) {
 			t.Fatal("catalog report leaked throttle evidence")
 		}

@@ -188,7 +188,7 @@ func (p *verificationPacer) do(req *http.Request, host *verificationHost) (*http
 		}
 		status := resp.StatusCode
 		var quota bool
-		if host.report.Host == "data.go.kr" || strings.HasSuffix(host.report.Host, ".data.go.kr") {
+		if verificationQuotaHost(host.report.Host) {
 			quota, err = inspectVerificationQuota(resp)
 			if inspectedAt := p.clock.now().Add(verifyStartSpacing); inspectedAt.After(host.nextStart) {
 				host.nextStart = inspectedAt

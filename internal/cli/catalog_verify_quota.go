@@ -132,8 +132,13 @@ func verificationQuotaContainer(field string) bool {
 	return field == "OpenAPI_ServiceResponse" || field == "response" || field == "cmmMsgHeader" || field == "header"
 }
 
+// ODcloud is a data.go.kr gateway in the Registry dependency classifier.
+func verificationQuotaHost(host string) bool {
+	return host == "data.go.kr" || host == "api.odcloud.kr" || strings.HasSuffix(host, ".data.go.kr")
+}
+
 func verificationQuotaField(field string) bool {
-	return field == "returnReasonCode" || field == "returnAuthMsg" || field == "errMsg"
+	return field == "returnReasonCode" || field == "returnAuthMsg" || field == "errMsg" || field == "resultMsg"
 }
 
 func verificationQuotaValue(field, value string) bool {

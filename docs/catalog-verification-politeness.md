@@ -17,7 +17,7 @@ own contracts.
   timeout, the client does not issue the request early.
 - A bodyless GET or HEAD can retry one HTTP 429 through the same gate. Two
   consecutive HTTP 429 responses stop the host for the run. An explicit
-  `data.go.kr` gateway quota error (`returnReasonCode` 22 or
+  `data.go.kr` gateway quota error (including the `api.odcloud.kr` alias) (`returnReasonCode` 22 or
   `LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR`) stops the host on the
   first observation, even when the response also contains successful fields.
   A stopped host gets no more requests, through any verification path. Other
