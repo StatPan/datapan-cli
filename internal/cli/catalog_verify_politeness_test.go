@@ -363,6 +363,13 @@ func TestCatalogVerifyPolitenessCommand(t *testing.T) {
 		{"near quota does not stop host", `{"response":{"header":{"resultCode":"00","returnReasonCode":22.000000000000001}}}`, "", "", verifyGatewayAmbiguous, "", 200, 1000},
 		{"duplicate null result code", `{"response":{"header":{"resultCode":"30","resultCode":null}}}`, "", "", verifyGatewayAmbiguous, "", 200, 1000},
 		{"gateway status missing", `{"response":{"header":{"resultMsg":"private-body-value"}}}`, "", "", verifyGatewayAmbiguous, "", 200, 1000},
+		{"JSON root message-only gateway status", `{"resultMsg":"SERVICE_KEY_IS_NOT_REGISTERED_ERROR private-body-value"}`, "", "", verifyGatewayAmbiguous, "", 200, 1000},
+		{"JSON root message cannot borrow nested code", `{"response":{"header":{"resultCode":"00"}},"resultMsg":"INVALID_REQUEST_PARAMETER_ERROR private-body-value"}`, "", "", verifyGatewayAmbiguous, "", 200, 1000},
+		{"XML root message-only gateway status", `<resultMsg>SERVICE_KEY_IS_NOT_REGISTERED_ERROR private-body-value</resultMsg>`, "", "", verifyGatewayAmbiguous, "", 200, 1000},
+		{"XML response message cannot borrow nested code", `<response><resultMsg>INVALID_REQUEST_PARAMETER_ERROR private-body-value</resultMsg><header resultCode="00"/></response>`, "", "", verifyGatewayAmbiguous, "", 200, 1000},
+		{"XML root quota message dominates missing code", `<resultMsg>Too many requests: private-body-value</resultMsg>`, "", "", verifyStoppedQuota, verifyStoppedQuota, 200, 0},
+		{"JSON explicit error message overrides success", `{"resultCode":"00","resultMsg":"SERVICE_KEY_IS_NOT_REGISTERED_ERROR private-body-value"}`, "", "", verifyGatewayError, "", 200, 1000},
+		{"XML explicit error message overrides success", `<response><header resultCode="00"><resultMsg>INVALID_REQUEST_PARAMETER_ERROR private-body-value</resultMsg></header></response>`, "", "", verifyGatewayError, "", 200, 1000},
 		{"JSON sibling success cannot mask missing gateway code", `{"response":{"header":{"resultCode":"00"},"body":{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"resultMsg":"SERVICE_KEY_IS_NOT_REGISTERED_ERROR private-body-value"}}}}}`, "", "", verifyGatewayAmbiguous, "", 200, 1000},
 		{"XML sibling success cannot mask missing gateway code", `<response><body><OpenAPI_ServiceResponse><cmmMsgHeader><resultMsg>SERVICE_KEY_IS_NOT_REGISTERED_ERROR private-body-value</resultMsg></cmmMsgHeader></OpenAPI_ServiceResponse></body><header><resultCode>00</resultCode></header></response>`, "", "", verifyGatewayAmbiguous, "", 200, 1000},
 		{"XML sibling quota overrides missing gateway code", `<response><header/><body><OpenAPI_ServiceResponse><cmmMsgHeader returnReasonCode="22"/></OpenAPI_ServiceResponse></body></response>`, "", "", verifyStoppedQuota, verifyStoppedQuota, 200, 0},
@@ -373,6 +380,8 @@ func TestCatalogVerifyPolitenessCommand(t *testing.T) {
 		{"XML bare item attribute not a quota signal", `<response><header><resultCode>00</resultCode></header><body><items><item returnReasonCode="22"/></items></body></response>`, "", "", "", "", 200, 1000},
 		{"XML mixed code 30", xmlError, "", "", verifyGatewayAmbiguous, "", 200, 1000},
 		{"bare XML item not a quota signal", bareItem, "", "", "", "", 200, 1000},
+		{"ordinary JSON row messages do not trigger gateway status", `{"data":[{"resultMsg":"SERVICE_KEY_IS_NOT_REGISTERED_ERROR"}]}`, "", "", "", "", 200, 1000},
+		{"normal JSON result message with its own code", `{"resultCode":"00","resultMsg":"OK"}`, "", "", "", "", 200, 1000},
 		{"redirect with non-429 retry-after", "private-body-value", "2", "2", "HTTP 307", "", 307, 2000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

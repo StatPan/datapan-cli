@@ -28,9 +28,10 @@ own contracts.
   count. Duplicate codes (even equal), mixed or malformed codes, or missing
   required codes fail the row without stopping the host. Each recognized header
   or service envelope must provide its own status; success in a sibling does
-  not satisfy that requirement. Single consistent codes retain endpoint-specific
-  response classification; ordinary data without a status envelope is not
-  treated as a malformed envelope.
+  not satisfy that requirement. A top-level gateway message requires its own
+  code, and explicit error wording cannot be masked by a success code. Single
+  consistent codes retain endpoint-specific response classification. Ordinary
+  data without a status envelope is not treated as a malformed envelope.
   Unrelated hosts keep their own counters and gates.
 
 Live verification adds optional `politeness` evidence to the v1 report,

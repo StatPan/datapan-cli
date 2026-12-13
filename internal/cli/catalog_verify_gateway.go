@@ -79,27 +79,43 @@ func readVerificationGatewayEnvelope(body []byte) verificationGatewayEvidence {
 				break
 			}
 			if root, ok := token.(xml.StartElement); ok {
-				if node := gatewayDocument.child(root.Name.Local); node != gatewayUnrecognized {
+				field := root.Name.Local
+				switch node := gatewayDocument.child(field); {
+				case gatewayDocument.statusField(field):
+					value, err := readVerificationXMLStatus(d, root)
+					evidence.observe(gatewayDocument, field, value, false)
+					evidence.invalid = evidence.invalid || err != nil || !gatewayCodeField(field)
+				case node != gatewayUnrecognized:
 					evidence.readXML(d, root, node)
-					for !evidence.quota && !evidence.invalid {
-						tail, err := d.Token()
-						if err == io.EOF {
-							break
-						}
-						switch t := tail.(type) {
-						case xml.Comment, xml.ProcInst:
-						case xml.CharData:
-							evidence.invalid = len(bytes.TrimSpace(t)) != 0
-						default:
-							evidence.invalid = true
-						}
-					}
+				default:
+					return evidence
+				}
+				if !evidence.quota && !evidence.invalid {
+					evidence.invalid = !validVerificationXMLTail(d)
 				}
 				break
 			}
 		}
 	}
 	return evidence
+}
+
+func validVerificationXMLTail(d *xml.Decoder) bool {
+	for {
+		tail, err := d.Token()
+		if err != nil {
+			return err == io.EOF
+		}
+		switch t := tail.(type) {
+		case xml.Comment, xml.ProcInst:
+		case xml.CharData:
+			if len(bytes.TrimSpace(t)) != 0 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
 }
 
 type verificationGatewayNode int
@@ -211,8 +227,11 @@ func gatewayOrdinarySuccess(code string) bool {
 
 var gatewayQuotaWordSeparators = strings.NewReplacer("_", " ", "-", " ")
 
-func gatewayQuotaMessage(value string) bool {
-	message := strings.Join(strings.Fields(gatewayQuotaWordSeparators.Replace(strings.ToUpper(value))), " ")
+func gatewayStatusWords(value string) string {
+	return strings.Join(strings.Fields(gatewayQuotaWordSeparators.Replace(strings.ToUpper(value))), " ")
+}
+
+func gatewayQuotaMessage(message string) bool {
 	for _, token := range []string{"LIMITED NUMBER OF SERVICE REQUESTS EXCEEDS ERROR", "QUOTA EXCEEDED", "RATE LIMIT EXCEEDED", "TOO MANY REQUESTS"} {
 		if strings.Contains(message, token) {
 			return true
@@ -221,13 +240,24 @@ func gatewayQuotaMessage(value string) bool {
 	return false
 }
 
+// Match explicit failure wording, not arbitrary provider success messages.
+func gatewayErrorMessage(message string) bool {
+	for _, token := range []string{"SERVICE KEY IS NOT REGISTERED", "INVALID REQUEST PARAMETER", "SERVICE ACCESS DENIED", "ACCESS DENIED", "UNAUTHORIZED", "SERVICE ERROR", "APPLICATION ERROR", "UNKNOWN ERROR", "INTERNAL SERVER ERROR"} {
+		if message == token || strings.HasPrefix(message, token+" ") || strings.HasPrefix(message, token+".") || strings.HasPrefix(message, token+":") {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *verificationGatewayEvidence) observe(node verificationGatewayNode, field, value string, xmlAttribute bool) {
 	value = strings.TrimSpace(value)
-	if gatewayQuotaMessage(value) {
+	words := gatewayStatusWords(value)
+	if gatewayQuotaMessage(words) {
 		e.quota = true
 	}
 	if !gatewayCodeField(field) {
-		if value != "" && (field == "errMsg" || field == "returnAuthMsg") {
+		if value != "" && (field == "errMsg" || field == "returnAuthMsg" || gatewayErrorMessage(words)) {
 			e.explicitFailure = true
 		}
 		return
@@ -287,9 +317,8 @@ func gatewayIntegerCode(value string) string {
 // Read in wire order and count every status field, including duplicates. Do not
 // stop on ambiguity: a later explicit quota signal has priority over it.
 func (e *verificationGatewayEvidence) readJSON(d *json.Decoder, node verificationGatewayNode) {
-	if node.requiresCode() {
-		defer e.requireScopedCode(e.count)
-	}
+	scope := verificationGatewayScope{before: e.count}
+	defer e.finishScope(node, &scope)
 	start, err := d.Token()
 	if err != nil {
 		return
@@ -324,6 +353,7 @@ func (e *verificationGatewayEvidence) readJSON(d *json.Decoder, node verificatio
 		if child := node.child(field); child != gatewayUnrecognized {
 			e.readJSON(json.NewDecoder(bytes.NewReader(value)), child)
 		} else if node.statusField(field) && len(value) > 0 {
+			scope.record(field)
 			var text string
 			if value[0] == '"' {
 				_ = json.Unmarshal(value, &text)
@@ -344,21 +374,34 @@ func (n verificationGatewayNode) requiresCode() bool {
 	return n == gatewayResponse || n == gatewayHeader || n == gatewayService || n == gatewayErrorHeader
 }
 
-// Check each required scope independently. A container may get its code from
-// its own recognized child (such as response.header), never from a sibling.
-// Keep the global count for duplicate detection and continue looking for quota.
-func (e *verificationGatewayEvidence) requireScopedCode(previous int) {
-	if e.count == previous {
+type verificationGatewayScope struct {
+	before        int
+	code, message bool
+}
+
+func (s *verificationGatewayScope) record(field string) {
+	if gatewayCodeField(field) {
+		s.code = true
+	} else {
+		s.message = true
+	}
+}
+
+// A container with no direct status can delegate to a recognized child, but
+// direct status messages require a code in that same scope. This also applies
+// to a JSON root with gateway fields, without requiring a code on ordinary data.
+func (e *verificationGatewayEvidence) finishScope(node verificationGatewayNode, scope *verificationGatewayScope) {
+	if (scope.message && !scope.code) || (node.requiresCode() && e.count == scope.before) {
 		e.invalid = true
 	}
 }
 
 func (e *verificationGatewayEvidence) readXML(d *xml.Decoder, start xml.StartElement, node verificationGatewayNode) {
-	if node.requiresCode() {
-		defer e.requireScopedCode(e.count)
-	}
+	scope := verificationGatewayScope{before: e.count}
+	defer e.finishScope(node, &scope)
 	for _, attr := range start.Attr {
 		if attr.Name.Space != "xmlns" && node.statusField(attr.Name.Local) {
+			scope.record(attr.Name.Local)
 			e.observe(node, attr.Name.Local, attr.Value, true)
 		}
 	}
@@ -379,6 +422,7 @@ func (e *verificationGatewayEvidence) readXML(d *xml.Decoder, start xml.StartEle
 					e.invalid = true
 					return
 				}
+				scope.record(field)
 				e.observe(node, field, value, false)
 			} else if child := node.child(field); child != gatewayUnrecognized {
 				e.readXML(d, t, child)
