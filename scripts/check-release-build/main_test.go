@@ -71,13 +71,17 @@ func TestNetEvidence(t *testing.T) {
 			deps []*debug.Module
 			want string
 		}{
-			{"boundary", []*debug.Module{{Path: netModule, Version: "v0.62.0"}}, ""},
-			{"above", []*debug.Module{{Path: netModule, Version: "v0.63.0"}}, ""},
+			{"boundary", []*debug.Module{{Path: netModule, Version: "v0.64.0"}}, ""},
+			{"above", []*debug.Module{{Path: netModule, Version: "v0.64.1"}}, ""},
+			{"old floor", []*debug.Module{{Path: netModule, Version: "v0.62.0"}}, "x/net version"},
+			{"previous minor", []*debug.Module{{Path: netModule, Version: "v0.63.0"}}, "x/net version"},
+			{"previous minor patch", []*debug.Module{{Path: netModule, Version: "v0.63.99"}}, "x/net version"},
+			{"malformed", []*debug.Module{{Path: netModule, Version: "v0.064.0"}}, "x/net version"},
 			{"below", []*debug.Module{{Path: netModule, Version: "v0.61.9"}}, "x/net version"},
-			{"prerelease", []*debug.Module{{Path: netModule, Version: "v0.62.0-rc.1"}}, "x/net version"},
+			{"prerelease", []*debug.Module{{Path: netModule, Version: "v0.64.0-rc.1"}}, "x/net version"},
 			{"missing", nil, "missing golang.org/x/net"},
 			{"missing version", []*debug.Module{{Path: netModule}}, "x/net version"},
-			{"replaced", []*debug.Module{{Path: netModule, Version: "v0.62.0", Replace: &debug.Module{Path: "../net"}}}, "is replaced"},
+			{"replaced", []*debug.Module{{Path: netModule, Version: "v0.64.0", Replace: &debug.Module{Path: "../net"}}}, "is replaced"},
 			{"duplicate", []*debug.Module{{Path: netModule, Version: "v0.62.0"}, {Path: netModule, Version: "v0.62.0"}}, "duplicate"},
 		} {
 			t.Run(command+"/"+tc.name, func(t *testing.T) {

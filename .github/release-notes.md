@@ -1,24 +1,12 @@
-## Changes since v0.1.42
+## Changes since v0.1.43
 
 Datapan CLI binary archives and checksums are attached to this release. Install
 the archive for your platform, then put `datapan` (or the optional `dp` alias)
 on `PATH`.
 
-### Static Health observation
+### Security
 
-`datapan health observe --plan PATH --plan-sha256 SHA --shard-index N`
-selects one of eight pinned plan members per invocation (#216). It checks all
-reviewed memberships and reads the service key only from the
-`DATAPAN_DATA_GO_KR_SERVICE_KEY` environment variable. This does not add
-operations from the general observation inventory.
-
-Health callers must serialize requests and start them at least one second apart.
-Success requires HTTP 200 and positive provider status without conflicting
-indicators; HTTP transport success alone is not verification. On success, stdout
-contains only a redacted `datapan.health-static-observation.v1` JSON object with
-seven fields: `schema_version`, `plan_sha256`, `shard_index`,
-`membership_digest`, `request_started`, `response_observed`, and
-`terminal_state`. On failure, stdout is empty and the diagnostic is redacted.
+Updated Go network dependencies to address CVE-2026-97044 and CVE-2026-97047. Release binaries require golang.org/x/net v0.64.0 or newer.
 
 ## Health probe receipt contract
 
