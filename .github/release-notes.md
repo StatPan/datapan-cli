@@ -7,9 +7,10 @@ on `PATH`.
 ### Catalog verification
 
 `catalog verify` defaults to serialized physical attempts per host, at least one
-second apart, including retries. It does not follow redirects, respects
-`Retry-After`, and stops per host on sustained HTTP 429 or gateway code 22,
-reporting counts, spacing, and the stop reason. (#224)
+second apart, including retries. It does not follow redirects. It stops per host
+on the first HTTP 429 without retry, or the first data.go.kr gateway code 22,
+recording a valid `Retry-After` when present and reporting counts, spacing, and
+the stop reason. (#224)
 
 ### Provider result codes
 
