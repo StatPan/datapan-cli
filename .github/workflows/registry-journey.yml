@@ -11,6 +11,9 @@ on:
 permissions:
   contents: read
 
+env:
+  GOTOOLCHAIN: local
+
 jobs:
   latest-registry:
     name: Latest Registry journey (${{ matrix.os }})
@@ -30,7 +33,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: "1.26.12"
           cache: true
 
       - name: Build current CLI
