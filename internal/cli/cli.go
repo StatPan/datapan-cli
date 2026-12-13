@@ -5782,7 +5782,7 @@ func (a app) catalogVerify(args []string, jsonOut bool) int {
 	}
 	var declaredAssertions *catalogAssertionRegistry
 	if !health {
-		declaredAssertions = openCatalogAssertionRegistry(registryPath, candidates)
+		declaredAssertions = openCatalogAssertionRegistry(verificationTrustApp.registryPath, candidates)
 		defer declaredAssertions.close()
 	}
 	generatedAt := time.Now().UTC().Format(time.RFC3339)

@@ -306,6 +306,11 @@ func (r *catalogAssertionRegistry) assertionFor(plan requestPlan) catalogVerifyA
 	if !found || !validSHA256Digest(operation.ID) || operation.Provenance.Provider != catalogDataGoProvider || operation.Provenance.System != catalogDataGoProvider || operation.Provenance.Name != plan.Operation.Name {
 		return unavailable
 	}
+	current := plan.Spec
+	current.Operations = []datago.Operation{plan.Operation}
+	if !reflect.DeepEqual(current, r.canonical[key]) || !r.batch.binds(key, plan.Operation.Name) || operation.Transport.Endpoint != plan.Operation.Endpoint {
+		return unavailable
+	}
 	path := healthOperationResponseAssertionArtifactPathPrefix + operation.ID + ".json"
 	artifact, declared := r.artifacts[path]
 	if !declared {
@@ -314,9 +319,7 @@ func (r *catalogAssertionRegistry) assertionFor(plan requestPlan) catalogVerifyA
 		}
 		return unavailable
 	}
-	current := plan.Spec
-	current.Operations = []datago.Operation{plan.Operation}
-	if !reflect.DeepEqual(current, r.canonical[key]) || !r.batch.binds(key, plan.Operation.Name) || operation.Protocol != "REST" || operation.Transport.Method != "GET" || operation.Transport.Endpoint != plan.Operation.Endpoint || artifact.Kind != "operation_response_assertion" {
+	if operation.Protocol != "REST" || operation.Transport.Method != "GET" || artifact.Kind != "operation_response_assertion" {
 		return unavailable
 	}
 	identity := healthOperationPlanRecord{
