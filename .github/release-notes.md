@@ -1,13 +1,15 @@
 ## Changes since v0.1.40
 
-This is release preparation only; no release has been published by this change.
+Datapan CLI binary archives and checksums are attached to this release. Install
+the archive for your platform, then put `datapan` (or the optional `dp` alias)
+on `PATH`.
 
 ### CLI and Registry
 
 - Execute bounded, immutable Registry observation plans and validate their release bundles and runtime closure (#185). Support source-evidenced read-only SOAP plans (#187).
 - Increase bounded Health catalog capacity (#183) and accept bounded complete operation-plan evidence manifests and partial-provider identities (#189).
 - Bind observation-only response profiles and optional SOAP discriminators to their policies (#191, #193); select Health operation plans by exact source (#195).
-- Preserve the selected operation binding in verification reports (#208).
+- Preserve optional `identity_key` and `contract_binding` fields when filtering or merging verification reports (#208). The binding records the Registry operation contract and its producer run and plan; legacy rows without these fields remain supported.
 - Bound the local BYOK response export journey (#203); add an offline end-to-end BYOK journey test (#201).
 
 ### Documentation and release checks
