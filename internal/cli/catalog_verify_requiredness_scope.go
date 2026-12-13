@@ -118,7 +118,7 @@ func catalogScopeJSON(value any) []byte {
 	var normalized bytes.Buffer
 	for i := 0; i < len(data); i++ {
 		if data[i] == '\\' && i+1 < len(data) {
-			if bytes.HasPrefix(data[i:], []byte(` `)) || bytes.HasPrefix(data[i:], []byte(` `)) {
+			if bytes.HasPrefix(data[i:], []byte(`\u2028`)) || bytes.HasPrefix(data[i:], []byte(`\u2029`)) {
 				normalized.WriteRune(' ' + rune(data[i+5]-'8'))
 				i += 5
 				continue

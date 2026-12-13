@@ -159,6 +159,14 @@ type app struct {
 }
 
 func Run(args []string, stdout, stderr io.Writer, env Env, httpClient HTTPClient) int {
+	jsonOut, rotationArgs := consumeBool(args, "--json")
+	if rotationVerifyRequested(rotationArgs, env) {
+		a := app{stdout: stdout, stderr: stderr, env: env, http: httpClient}
+		if rotationArgs[0] != "catalog" {
+			return a.rotationRejected(jsonOut, exitUsage, rotationOptionsInvalid)
+		}
+		return a.catalogRotationVerify(rotationArgs[2:], jsonOut)
+	}
 	if len(args) > 0 && args[0] == "health" {
 		a := app{stdout: stdout, stderr: stderr, env: env, http: httpClient}
 		return a.healthStaticObserve(args[1:])
