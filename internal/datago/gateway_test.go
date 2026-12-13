@@ -1,4 +1,4 @@
-package cli
+package datago
 
 import (
 	"fmt"
@@ -16,7 +16,7 @@ func TestVerificationGatewayStructuralSignalMatrix(t *testing.T) {
 	}
 	for _, p := range placements {
 		t.Run(p.name, func(t *testing.T) {
-			check := func(want verificationGatewaySignal, format string, args ...any) {
+			check := func(want GatewaySignal, format string, args ...any) {
 				t.Helper()
 				body := fmt.Sprintf(format, args...)
 				if got := readVerificationGatewayEnvelope([]byte(body)).signal(); got != want {
@@ -24,17 +24,17 @@ func TestVerificationGatewayStructuralSignalMatrix(t *testing.T) {
 				}
 			}
 			for _, token := range []string{"22", "22.0000", "2.2e1", "0.0022E+4", "23", "230e-1", "429", "4.29e2"} {
-				check(verificationGatewayQuota, p.bare, token)
-				check(verificationGatewayQuota, p.duplicate, "0", token)
-				check(verificationGatewayQuota, p.duplicate, token, "30")
+				check(GatewayQuota, p.bare, token)
+				check(GatewayQuota, p.duplicate, "0", token)
+				check(GatewayQuota, p.duplicate, token, "30")
 				if p.item != "" {
-					check(verificationGatewayNone, p.item, token)
+					check(GatewayNone, p.item, token)
 				}
 			}
 			for _, token := range []string{"30", "3.0e1", "22.000000000000000000001", "21.999999999999999999999", "22e99999999999999999999999"} {
-				check(verificationGatewayAmbiguous, p.duplicate, "0", token)
+				check(GatewayAmbiguous, p.duplicate, "0", token)
 			}
-			check(verificationGatewayAmbiguous, p.duplicate, "0", "0")
+			check(GatewayAmbiguous, p.duplicate, "0", "0")
 		})
 	}
 	for _, body := range []string{
@@ -43,7 +43,7 @@ func TestVerificationGatewayStructuralSignalMatrix(t *testing.T) {
 		`<response><header><resultCode/><resultMsg>Too many requests</resultMsg></header></response>`,
 		`<OpenAPI_ServiceResponse><cmmMsgHeader returnAuthMsg="RATE-LIMIT EXCEEDED"/></OpenAPI_ServiceResponse>`,
 	} {
-		if got := readVerificationGatewayEnvelope([]byte(body)).signal(); got != verificationGatewayQuota {
+		if got := readVerificationGatewayEnvelope([]byte(body)).signal(); got != GatewayQuota {
 			t.Errorf("quota wording lost to missing or malformed code: %s", body)
 		}
 	}
@@ -55,7 +55,7 @@ func TestVerificationGatewayStructuralSignalMatrix(t *testing.T) {
 		`<response><header><resultCode><other>00</other></resultCode></header></response>`,
 		`<response><header resultCode="0"><resultCode>0</resultCode></header></response>`,
 	} {
-		if got := readVerificationGatewayEnvelope([]byte(body)).signal(); got != verificationGatewayAmbiguous {
+		if got := readVerificationGatewayEnvelope([]byte(body)).signal(); got != GatewayAmbiguous {
 			t.Errorf("missing, duplicate, or malformed status not rejected: %s", body)
 		}
 	}
@@ -70,7 +70,7 @@ func TestVerificationGatewayRequiresCodeInEachEnvelopeScope(t *testing.T) {
 	}
 	for _, f := range formats {
 		t.Run(f.name, func(t *testing.T) {
-			check := func(want verificationGatewaySignal, body string) {
+			check := func(want GatewaySignal, body string) {
 				t.Helper()
 				if got := readVerificationGatewayEnvelope([]byte(body)).signal(); got != want {
 					t.Errorf("%s: signal %v, want %v", body, got, want)
@@ -80,13 +80,13 @@ func TestVerificationGatewayRequiresCodeInEachEnvelopeScope(t *testing.T) {
 			if f.name == "JSON" {
 				separator = ","
 			}
-			check(verificationGatewayNone, fmt.Sprintf(f.response, f.success))
+			check(GatewayNone, fmt.Sprintf(f.response, f.success))
 			for _, missing := range []string{f.bareHeader, f.emptyService, f.emptyErrorHeader, f.messageOnly} {
 				for _, pair := range [][2]string{{missing, f.success}, {f.success, missing}, {missing, missing}} {
-					check(verificationGatewayAmbiguous, fmt.Sprintf(f.response, pair[0]+separator+pair[1]))
+					check(GatewayAmbiguous, fmt.Sprintf(f.response, pair[0]+separator+pair[1]))
 				}
 				for _, pair := range [][2]string{{missing, f.quota}, {f.quota, missing}} {
-					check(verificationGatewayQuota, fmt.Sprintf(f.response, pair[0]+separator+pair[1]))
+					check(GatewayQuota, fmt.Sprintf(f.response, pair[0]+separator+pair[1]))
 				}
 			}
 		})
@@ -96,7 +96,7 @@ func TestVerificationGatewayRequiresCodeInEachEnvelopeScope(t *testing.T) {
 		`{"resultCode":"00","OpenAPI_ServiceResponse":{"cmmMsgHeader":{}}}`,
 		`<response resultCode="00"><header/></response>`,
 	} {
-		if got := readVerificationGatewayEnvelope([]byte(body)).signal(); got != verificationGatewayAmbiguous {
+		if got := readVerificationGatewayEnvelope([]byte(body)).signal(); got != GatewayAmbiguous {
 			t.Errorf("code outside required scope masked omission: %s", body)
 		}
 	}
@@ -104,8 +104,39 @@ func TestVerificationGatewayRequiresCodeInEachEnvelopeScope(t *testing.T) {
 		`{"response":{"body":{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":"00"}}}}}`,
 		`<response><body><OpenAPI_ServiceResponse><cmmMsgHeader returnReasonCode="00"/></OpenAPI_ServiceResponse></body></response>`,
 	} {
-		if got := readVerificationGatewayEnvelope([]byte(body)).signal(); got != verificationGatewayNone {
+		if got := readVerificationGatewayEnvelope([]byte(body)).signal(); got != GatewayNone {
 			t.Errorf("valid code in recognized child did not satisfy its enclosing scope: %s", body)
+		}
+	}
+}
+func TestVerificationGatewayEnvelopeMixedAndNegativeControls(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		want GatewaySignal
+	}{
+		{`{"response":{"header":{"resultCode":"00"}},"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":22}}}`, GatewayQuota},
+		{`{"response":{"header":{"resultCode":"00"},"body":{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":22}}}}}`, GatewayQuota},
+		{`{"response":{"body":{"items":[{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":22}}}]}}}`, GatewayQuota},
+		{`<response><body><OpenAPI_ServiceResponse><cmmMsgHeader><returnReasonCode>22</returnReasonCode></cmmMsgHeader></OpenAPI_ServiceResponse></body></response>`, GatewayQuota},
+		{`<response><body><items><OpenAPI_ServiceResponse><cmmMsgHeader><returnReasonCode>22</returnReasonCode></cmmMsgHeader></OpenAPI_ServiceResponse></items></body></response>`, GatewayQuota},
+		{`{"response":{"header":{"resultCode":"22"}}}`, GatewayQuota},
+		{`{"response":{"header":{"resultCode":"00","resultMsg":"LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR"}}}`, GatewayQuota},
+		{`{"response":{"header":{"returnReasonCode":"22","returnReasonCode":"00","resultCode":"00"}}}`, GatewayQuota},
+		{`{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":"30","returnAuthMsg":"LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR"}}}`, GatewayQuota},
+		{`<response xmlns:api="urn:synthetic"><header><resultCode>00</resultCode></header><api:cmmMsgHeader><api:returnReasonCode>22</api:returnReasonCode></api:cmmMsgHeader></response>`, GatewayQuota},
+		{`<OpenAPI_ServiceResponse><cmmMsgHeader><returnAuthMsg>LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR</returnAuthMsg></cmmMsgHeader></OpenAPI_ServiceResponse>`, GatewayQuota},
+		{`{"response":{"header":{"resultCode":"00"},"body":{"items":{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":"30"}}}}}}`, GatewayAmbiguous},
+		{`<response><header><resultCode>00</resultCode></header><body><items><OpenAPI_ServiceResponse><cmmMsgHeader><returnReasonCode>30</returnReasonCode></cmmMsgHeader></OpenAPI_ServiceResponse></items></body></response>`, GatewayAmbiguous},
+		{`{"response":{"body":{"returnReasonCode":22}}}`, GatewayAmbiguous},
+		{`{"response":{"header":{"resultCode":"00"},"body":{"items":[{"returnReasonCode":22,"resultMsg":"LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR"}]}}}`, GatewayNone},
+		{`<response><body><items><item><returnReasonCode>22</returnReasonCode><resultMsg>LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR</resultMsg></item></items></body></response>`, GatewayAmbiguous},
+		{`{"response":{"header":{"resultCode":"C00"}}}`, GatewayNone},
+		{`{"response":{"header":{"resultCode":"30","resultCode":"00","resultMsg":"LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR"}}}`, GatewayQuota},
+		{`{"response":{"header":{"message":"returnReasonCode: 22"}}}`, GatewayAmbiguous},
+		{`{"array":[!,`, GatewayAmbiguous},
+	} {
+		if got := readVerificationGatewayEnvelope([]byte(tc.body)).signal(); got != tc.want {
+			t.Errorf("signal=%v want=%v for %s", got, tc.want, tc.body)
 		}
 	}
 }

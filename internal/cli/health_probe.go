@@ -38,7 +38,7 @@ func healthSingleRequestClient(client HTTPClient) HTTPClient {
 			return RealHTTPClient{rejectRedirects: true}
 		}
 		copy := *c
-		configureSingleRequestClient(&copy)
+		datago.ConfigureSingleRequestClient(&copy)
 		return &copy
 	default:
 		return client
