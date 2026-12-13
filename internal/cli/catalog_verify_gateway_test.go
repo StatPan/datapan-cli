@@ -60,3 +60,52 @@ func TestVerificationGatewayStructuralSignalMatrix(t *testing.T) {
 		}
 	}
 }
+
+func TestVerificationGatewayRequiresCodeInEachEnvelopeScope(t *testing.T) {
+	formats := []struct {
+		name, response, success, quota, bareHeader, emptyService, emptyErrorHeader, messageOnly string
+	}{
+		{"JSON", `{"response":{%s}}`, `"header":{"resultCode":"00"}`, `"header":{"returnReasonCode":22.0}`, `"header":{}`, `"body":{"OpenAPI_ServiceResponse":{}}`, `"body":{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{}}}`, `"body":{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"resultMsg":"SERVICE_KEY_IS_NOT_REGISTERED_ERROR"}}}`},
+		{"XML", `<response>%s</response>`, `<header resultCode="00"/>`, `<header returnReasonCode="22.0"/>`, `<header/>`, `<body><OpenAPI_ServiceResponse/></body>`, `<body><OpenAPI_ServiceResponse><cmmMsgHeader/></OpenAPI_ServiceResponse></body>`, `<body><OpenAPI_ServiceResponse><cmmMsgHeader><resultMsg>SERVICE_KEY_IS_NOT_REGISTERED_ERROR</resultMsg></cmmMsgHeader></OpenAPI_ServiceResponse></body>`},
+	}
+	for _, f := range formats {
+		t.Run(f.name, func(t *testing.T) {
+			check := func(want verificationGatewaySignal, body string) {
+				t.Helper()
+				if got := readVerificationGatewayEnvelope([]byte(body)).signal(); got != want {
+					t.Errorf("%s: signal %v, want %v", body, got, want)
+				}
+			}
+			separator := ""
+			if f.name == "JSON" {
+				separator = ","
+			}
+			check(verificationGatewayNone, fmt.Sprintf(f.response, f.success))
+			for _, missing := range []string{f.bareHeader, f.emptyService, f.emptyErrorHeader, f.messageOnly} {
+				for _, pair := range [][2]string{{missing, f.success}, {f.success, missing}, {missing, missing}} {
+					check(verificationGatewayAmbiguous, fmt.Sprintf(f.response, pair[0]+separator+pair[1]))
+				}
+				for _, pair := range [][2]string{{missing, f.quota}, {f.quota, missing}} {
+					check(verificationGatewayQuota, fmt.Sprintf(f.response, pair[0]+separator+pair[1]))
+				}
+			}
+		})
+	}
+	for _, body := range []string{
+		`{"response":{},"resultCode":"00"}`,
+		`{"resultCode":"00","OpenAPI_ServiceResponse":{"cmmMsgHeader":{}}}`,
+		`<response resultCode="00"><header/></response>`,
+	} {
+		if got := readVerificationGatewayEnvelope([]byte(body)).signal(); got != verificationGatewayAmbiguous {
+			t.Errorf("code outside required scope masked omission: %s", body)
+		}
+	}
+	for _, body := range []string{
+		`{"response":{"body":{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":"00"}}}}}`,
+		`<response><body><OpenAPI_ServiceResponse><cmmMsgHeader returnReasonCode="00"/></OpenAPI_ServiceResponse></body></response>`,
+	} {
+		if got := readVerificationGatewayEnvelope([]byte(body)).signal(); got != verificationGatewayNone {
+			t.Errorf("valid code in recognized child did not satisfy its enclosing scope: %s", body)
+		}
+	}
+}

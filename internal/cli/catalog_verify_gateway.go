@@ -172,7 +172,6 @@ type verificationGatewayEvidence struct {
 	quota           bool
 	invalid         bool
 	explicitFailure bool
-	required        bool
 	count           int
 	code            string
 }
@@ -181,7 +180,7 @@ func (e verificationGatewayEvidence) signal() verificationGatewaySignal {
 	switch {
 	case e.quota:
 		return verificationGatewayQuota
-	case e.invalid, e.count > 1, e.required && e.count == 0:
+	case e.invalid, e.count > 1:
 		return verificationGatewayAmbiguous
 	case e.explicitFailure:
 		return verificationGatewayFailure
@@ -288,13 +287,10 @@ func gatewayIntegerCode(value string) string {
 // Read in wire order and count every status field, including duplicates. Do not
 // stop on ambiguity: a later explicit quota signal has priority over it.
 func (e *verificationGatewayEvidence) readJSON(d *json.Decoder, node verificationGatewayNode) {
-	start, err := d.Token()
 	if node.requiresCode() {
-		e.required = true
-		if err != nil || start != json.Delim('{') {
-			e.invalid = true
-		}
+		defer e.requireScopedCode(e.count)
 	}
+	start, err := d.Token()
 	if err != nil {
 		return
 	}
@@ -348,8 +344,19 @@ func (n verificationGatewayNode) requiresCode() bool {
 	return n == gatewayResponse || n == gatewayHeader || n == gatewayService || n == gatewayErrorHeader
 }
 
+// Check each required scope independently. A container may get its code from
+// its own recognized child (such as response.header), never from a sibling.
+// Keep the global count for duplicate detection and continue looking for quota.
+func (e *verificationGatewayEvidence) requireScopedCode(previous int) {
+	if e.count == previous {
+		e.invalid = true
+	}
+}
+
 func (e *verificationGatewayEvidence) readXML(d *xml.Decoder, start xml.StartElement, node verificationGatewayNode) {
-	e.required = e.required || node.requiresCode()
+	if node.requiresCode() {
+		defer e.requireScopedCode(e.count)
+	}
 	for _, attr := range start.Attr {
 		if attr.Name.Space != "xmlns" && node.statusField(attr.Name.Local) {
 			e.observe(node, attr.Name.Local, attr.Value, true)

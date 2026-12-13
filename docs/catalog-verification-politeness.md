@@ -26,9 +26,11 @@ own contracts.
   `OpenAPI_ServiceResponse.cmmMsgHeader` entries in `response.body` or its
   `items`, and attributes on recognized XML headers. Bare item fields do not
   count. Duplicate codes (even equal), mixed or malformed codes, or missing
-  required envelope codes fail the row without stopping the host. Single
-  consistent codes retain endpoint-specific response classification; ordinary
-  data without a status envelope is not treated as a malformed envelope.
+  required codes fail the row without stopping the host. Each recognized header
+  or service envelope must provide its own status; success in a sibling does
+  not satisfy that requirement. Single consistent codes retain endpoint-specific
+  response classification; ordinary data without a status envelope is not
+  treated as a malformed envelope.
   Unrelated hosts keep their own counters and gates.
 
 Live verification adds optional `politeness` evidence to the v1 report,
