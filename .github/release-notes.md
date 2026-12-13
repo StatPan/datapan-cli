@@ -8,9 +8,11 @@ on `PATH`.
 
 `catalog verify` defaults to serialized physical attempts per host, at least one
 second apart, including retries. It does not follow redirects. It stops per host
-on the first HTTP 429 without retry, or the first data.go.kr gateway code 22,
-recording a valid `Retry-After` when present and reporting counts, spacing, and
-the stop reason. (#224)
+on the first HTTP 429 without retry, or on data.go.kr gateway body quota signals
+(code 22, 23, 429, or quota wording), regardless of other signals. It records a
+valid `Retry-After` when present and reports counts, spacing, and the stop reason.
+Duplicate, mixed, conflicting, null, or malformed gateway status signals never
+verify and are reported as `ambiguous_result_code`. (#224)
 
 ### Provider result codes
 
