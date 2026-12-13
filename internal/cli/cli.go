@@ -5780,6 +5780,11 @@ func (a app) catalogVerify(args []string, jsonOut bool) int {
 	if len(excludeSeen) > 0 {
 		candidates, truncated = filterUnseenVerificationCandidates(candidates, excludeSeen, limit)
 	}
+	var declaredAssertions *catalogAssertionRegistry
+	if !health {
+		declaredAssertions = openCatalogAssertionRegistry(verificationTrustApp.registryPath, candidates)
+		defer declaredAssertions.close()
+	}
 	generatedAt := time.Now().UTC().Format(time.RFC3339)
 	results := make([]datago.VerificationResult, 0, len(candidates))
 	authMissing := false
@@ -5850,8 +5855,9 @@ func (a app) catalogVerify(args []string, jsonOut bool) int {
 			continue
 		}
 		plan.Timeout = timeout
+		assertion := declaredAssertions.assertionFor(plan)
 		started := time.Now()
-		envelope, err := a.execute(plan)
+		envelope, err := a.executeRequest(plan, health, assertion)
 		durationMS := time.Since(started).Milliseconds()
 		if err != nil {
 			results = append(results, datago.VerificationResult{
@@ -12963,6 +12969,10 @@ func (a app) requestPlanForOperation(spec datago.Spec, op datago.Operation, para
 }
 
 func (a app) execute(plan requestPlan) (datago.ResponseEnvelope, error) {
+	return a.executeRequest(plan, true, catalogVerifyAssertion{})
+}
+
+func (a app) executeRequest(plan requestPlan, legacyEndpointCompatibility bool, assertion catalogVerifyAssertion) (datago.ResponseEnvelope, error) {
 	timeout := plan.Timeout
 	if timeout <= 0 {
 		timeout = defaultCallTimeout
@@ -12997,8 +13007,14 @@ func (a app) execute(plan requestPlan) (datago.ResponseEnvelope, error) {
 		return datago.ResponseEnvelope{}, fmt.Errorf("provider response exceeds the %d-byte local response ceiling", maxCallResponseBytes)
 	}
 	contentType := resp.Header.Get("Content-Type")
-	ok, semanticStatus, message, providerStatus := datago.ClassifyEndpointResponse(plan.Operation.Endpoint, resp.StatusCode, contentType, body)
-	return redactResponseEnvelope(datago.ResponseEnvelope{
+	// General verification must not use endpoint-inferred success codes.
+	// Retain those compatibility exceptions on existing call/Health paths.
+	endpoint := ""
+	if legacyEndpointCompatibility {
+		endpoint = plan.Operation.Endpoint
+	}
+	ok, semanticStatus, message, providerStatus := datago.ClassifyEndpointResponse(endpoint, resp.StatusCode, contentType, body)
+	envelope := datago.ResponseEnvelope{
 		OK:             ok,
 		Provider:       "data.go.kr",
 		Dataset:        plan.Spec.ID,
@@ -13010,7 +13026,11 @@ func (a app) execute(plan requestPlan) (datago.ResponseEnvelope, error) {
 		ProviderStatus: providerStatus,
 		URL:            plan.RedactedURL,
 		Body:           string(body),
-	}, plan.Credential.Value), nil
+	}
+	if assertion.applies() && resp.Request != nil && (resp.Request.URL == nil || resp.Request.URL.String() != req.URL.String() || resp.Request.Method != req.Method) {
+		assertion = catalogVerifyAssertion{reason: "response_assertion_request_mismatch"}
+	}
+	return redactResponseEnvelope(assertion.apply(envelope, body), plan.Credential.Value), nil
 }
 
 func adapterHasCapability(adapter providers.Adapter, capability string) bool {
