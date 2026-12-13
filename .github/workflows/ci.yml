@@ -10,6 +10,9 @@ on:
 permissions:
   contents: read
 
+env:
+  GOTOOLCHAIN: local
+
 jobs:
   test:
     name: Go test (${{ matrix.os }})
@@ -29,7 +32,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: "1.26.12"
           cache: true
 
       - name: Run tests
@@ -62,3 +65,9 @@ jobs:
 
       - name: Build dp alias
         run: go build ./cmd/dp
+
+      - name: Verify build metadata for both commands
+        shell: pwsh
+        run: |
+          $suffix = if ($IsWindows) { ".exe" } else { "" }
+          go run ./scripts/check-release-build "./datapan$suffix" "./dp$suffix"

@@ -12,6 +12,8 @@ jobs:
   verify:
     name: Verify release source (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    env:
+      GOTOOLCHAIN: local
     strategy:
       fail-fast: false
       matrix:
@@ -27,7 +29,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: "1.26.12"
           cache: true
 
       - name: Run tests
@@ -46,6 +48,8 @@ jobs:
   build:
     name: Build ${{ matrix.goos }}-${{ matrix.goarch }}
     runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
     strategy:
       fail-fast: false
       matrix:
@@ -73,29 +77,31 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: "1.26.12"
           cache: true
 
       - name: Build archive
         env:
           CGO_ENABLED: "0"
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
+          TARGET_GOOS: ${{ matrix.goos }}
+          TARGET_GOARCH: ${{ matrix.goarch }}
         shell: bash
         run: |
           set -euo pipefail
           suffix=""
-          if [ "${GOOS}" = "windows" ]; then
+          if [ "${TARGET_GOOS}" = "windows" ]; then
             suffix=".exe"
           fi
 
-          name="datapan-cli_${GITHUB_REF_NAME}_${GOOS}_${GOARCH}"
+          name="datapan-cli_${GITHUB_REF_NAME}_${TARGET_GOOS}_${TARGET_GOARCH}"
           outdir="dist/${name}"
           mkdir -p "${outdir}"
           ldflags="-s -w -X github.com/StatPan/datapan-cli/internal/cli.version=${GITHUB_REF_NAME}"
 
-          go build -trimpath -ldflags="${ldflags}" -o "${outdir}/datapan${suffix}" ./cmd/datapan
-          go build -trimpath -ldflags="${ldflags}" -o "${outdir}/dp${suffix}" ./cmd/dp
+          GOOS="${TARGET_GOOS}" GOARCH="${TARGET_GOARCH}" go build -trimpath -ldflags="${ldflags}" -o "${outdir}/datapan${suffix}" ./cmd/datapan
+          GOOS="${TARGET_GOOS}" GOARCH="${TARGET_GOARCH}" go build -trimpath -ldflags="${ldflags}" -o "${outdir}/dp${suffix}" ./cmd/dp
+          # The host Go tool reads metadata from each target without executing it.
+          go run ./scripts/check-release-build "${outdir}/datapan${suffix}" "${outdir}/dp${suffix}"
           cp README.md LICENSE NOTICE CONTRIBUTING.md SECURITY.md TRADEMARKS.md "${outdir}/"
           mkdir -p "${outdir}/docs"
           cp docs/source-rights.md "${outdir}/docs/"
