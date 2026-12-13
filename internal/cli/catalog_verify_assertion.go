@@ -36,6 +36,7 @@ type catalogAssertionRegistry struct {
 	ready              bool
 	requiredness       catalogRequirednessIndex
 	requirednessScopes map[catalogOperationKey]string
+	rotationProjection map[catalogOperationKey]string
 }
 
 type catalogOperationKey struct {
@@ -59,8 +60,9 @@ type catalogManifestOperation struct {
 }
 
 type catalogFreshnessBatch struct {
-	SchemaVersion string `json:"schema_version"`
-	Registry      string `json:"registry"`
+	SchemaVersion string          `json:"schema_version"`
+	Registry      string          `json:"registry"`
+	Selection     json.RawMessage `json:"selection"`
 	Snapshot      struct {
 		Source    string `json:"source_sha256"`
 		Operation string `json:"operation_manifest_sha256"`
@@ -75,11 +77,15 @@ type catalogFreshnessBatch struct {
 }
 
 func openCatalogAssertionRegistry(registryPath string, candidates []datago.VerificationCandidate) *catalogAssertionRegistry {
+	return openCatalogAssertionRegistryWithProjection(registryPath, candidates, nil, "")
+}
+
+func openCatalogAssertionRegistryWithProjection(registryPath string, candidates []datago.VerificationCandidate, projection map[catalogOperationKey]string, batchSHA string) *catalogAssertionRegistry {
 	rootPath, batchDir := catalogAssertionLayout(registryPath)
 	if rootPath == "" {
 		return nil
 	}
-	registry := &catalogAssertionRegistry{}
+	registry := &catalogAssertionRegistry{rotationProjection: projection}
 	root, err := os.OpenRoot(rootPath)
 	if err != nil {
 		return registry
@@ -114,19 +120,26 @@ func openCatalogAssertionRegistry(registryPath string, candidates []datago.Verif
 	registry.requiredness = registry.loadRequiredness()
 	if batchDir != "" {
 		data, err := registry.read(batchDir+"/"+catalogBatchName, 4<<20)
+		// In rotation, authenticate the exact bytes parsed below; the local
+		// release manifest cannot authenticate a per-run batch on its own.
+		if err != nil || projection != nil && (catalogScopeSHA(data) != batchSHA || !rotationStrictJSON(data, 500_000)) {
+			return registry
+		}
 		var batch catalogFreshnessBatch
-		if err != nil || preflightHealthOperationPlanManifestJSON(data) != nil || json.Unmarshal(data, &batch) != nil || batch.SchemaVersion != "datapan.runtime-freshness-batch.v1" || batch.Registry != source.Path || !strings.EqualFold(batch.Snapshot.Source, source.SHA256) || !strings.EqualFold(batch.Snapshot.Operation, operations.SHA256) {
+		if preflightHealthOperationPlanManifestJSON(data) != nil || json.Unmarshal(data, &batch) != nil || batch.SchemaVersion != "datapan.runtime-freshness-batch.v1" || batch.Registry != source.Path || !strings.EqualFold(batch.Snapshot.Source, source.SHA256) || !strings.EqualFold(batch.Snapshot.Operation, operations.SHA256) {
 			return registry
 		}
 		registry.batch = &batch
 	}
+	// Operation manifests cover the entire Registry, not just this batch.
+	const operationManifestMaxTokens = 16_000_000
 	data, err := registry.readArtifact(operations, 64<<20)
 	var operationManifest struct {
 		Schema   string                         `json:"schema_version"`
 		Snapshot healthOperationPlanArtifactRef `json:"source_snapshot"`
 		Rows     []catalogManifestOperation     `json:"operations"`
 	}
-	if err != nil || json.Unmarshal(data, &operationManifest) != nil || operationManifest.Schema != "datapan.data-go-kr-operation-manifest.v1" || !catalogArtifactRefMatches(source, operationManifest.Snapshot) {
+	if err != nil || (projection != nil && !rotationStrictJSON(data, operationManifestMaxTokens)) || json.Unmarshal(data, &operationManifest) != nil || operationManifest.Schema != "datapan.data-go-kr-operation-manifest.v1" || !catalogArtifactRefMatches(source, operationManifest.Snapshot) {
 		return registry
 	}
 	wanted := make(map[catalogOperationKey]bool, len(candidates))
@@ -242,7 +255,7 @@ func (r *catalogAssertionRegistry) selectedCanonicalOperations(a releaseManifest
 	for dec.More() {
 		var raw json.RawMessage
 		var spec datago.Spec
-		if len(r.requiredness.rows) == 0 {
+		if len(r.requiredness.rows) == 0 && r.rotationProjection == nil {
 			if err := dec.Decode(&spec); err != nil {
 				return nil, err
 			}
@@ -254,6 +267,7 @@ func (r *catalogAssertionRegistry) selectedCanonicalOperations(a releaseManifest
 				return nil, err
 			}
 		}
+		var rotationRows []string
 		for i, op := range spec.Operations {
 			if key, ok := catalogCandidateOperationKey(spec, op); ok && wanted[key] {
 				if _, duplicate := selected[key]; duplicate {
@@ -262,6 +276,14 @@ func (r *catalogAssertionRegistry) selectedCanonicalOperations(a releaseManifest
 				row := spec
 				row.Operations = []datago.Operation{op}
 				selected[key] = row
+				if r.rotationProjection != nil {
+					if rotationRows == nil && rotationStrictJSON(raw, 500_000) {
+						rotationRows = rotationRowDigests(raw)
+					}
+					if len(rotationRows) != len(spec.Operations) || rotationRows[i] != r.rotationProjection[key] {
+						return nil, errors.New(catalogBindingUnavailable)
+					}
+				}
 				if proof, hasProof := r.requiredness.rows[key]; hasProof {
 					r.requirednessScopes[key] = catalogRequirednessScope(raw, i, proof)
 				}

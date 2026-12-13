@@ -610,6 +610,48 @@ types. If eligible calls cannot run because credentials are absent, the command
 returns exit code 3 while still emitting a machine-readable report under
 `--json`.
 
+Registry rotation is a separate, opt-in runner mode:
+
+```text
+datapan catalog verify --registry PATH --rotation-plan PATH --rotation-receipt PATH --output PATH [--limit N] [--timeout DURATION] [--json]
+```
+
+Use only a Registry-issued `datapan.rotation-input-plan.v1` for the current
+immutable Registry checkout and its generated
+`.datapan/runtime-freshness/shard-N/registry.json` and sibling batch plan.
+The trusted runner independently supplies `DATAPAN_ROTATION_PLAN_DIGEST`,
+`DATAPAN_ROTATION_BATCH_SHA256`, `GITHUB_RUN_ID`, `GITHUB_RUN_ATTEMPT`,
+`SHARD_INDEX`, and the checkout's `GITHUB_SHA` in the process environment.
+`DATAPAN_ROTATION_BATCH_SHA256` is the SHA-256 of the issued `batch-plan.json`
+file bytes exactly as written, including any final LF. The CLI does not infer authority
+from the sidecar or read the rotation anchor from dotenv. Either rotation flag
+or presence of either digest environment variable selects rotation; missing,
+invalid, or mismatched inputs never fall back to ordinary verification. The
+runner must keep the validated checkout, shard, and anchor under its control.
+Registry #1006 owns proof validation, freshness, and authorization; Registry
+#987 owns durable one-time consumption. The CLI does not issue plans or
+maintain a replay store.
+
+The CLI compares the projection with the manifest-bound canonical rows and
+binds the full plan to the authenticated, ordered batch before credentials or
+dispatch. Only safe HTTPS gateway endpoints can dispatch, including legacy
+rows within the rotation batch. Derived inputs only fill permitted request-local query parameters. A plan
+cannot bypass requiredness, conditional, approval, quota, or pacing checks.
+Proof, approval, or request-boundary skips fail the command even if another row
+ran; an all-skipped rotation never reports success. An authenticated shard can
+still emit its redacted report and receipt so the skips remain auditable.
+The command requires two distinct, new output files in existing directories.
+It emits the unchanged strict `datapan.verification.v1` format and a detached
+`datapan.rotation-input-receipt.v1`. Rotation reports omit request URLs,
+parameter values, and free-form upstream errors. Each receipt row carries its
+actual report index; only dispatched requests have a digest of the decoded
+query subset actually used (`{}` for a dispatched legacy row). The receipt
+hashes the exact report file bytes. If the plan cannot be authenticated, any
+available skip diagnostics are stdout-only and no receipt is produced. Use
+Registry #1007 for rotation receipt provenance through consolidation; ordinary
+`catalog verify merge` does not rebind the receipts. Do not pass the rotation
+environment indicators to ordinary report-only commands.
+
 `datapan verify --ref REF --operation NAME --health --output receipt.json
 --json` is the one-shot automation surface. It resolves exactly one operation
 and delegates to the same Registry trust gate, safe parameter planner, gateway

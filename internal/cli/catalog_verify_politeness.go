@@ -98,9 +98,10 @@ func (p *verificationPacer) host(key string) *verificationHost {
 // verificationPacedCandidate binds transport observations to one report row.
 // It checks the actual HTTP target, not an adapter's advertised endpoint.
 type verificationPacedCandidate struct {
-	pacer *verificationPacer
-	mu    sync.Mutex
-	mark  verificationLimitOutcome
+	pacer          *verificationPacer
+	beforeDispatch func(*http.Request) error
+	mu             sync.Mutex
+	mark           verificationLimitOutcome
 }
 
 func (c *verificationPacedCandidate) Do(req *http.Request) (*http.Response, error) {
@@ -108,7 +109,7 @@ func (c *verificationPacedCandidate) Do(req *http.Request) (*http.Response, erro
 	if key == "" {
 		return nil, errors.New("verification request has no hostname")
 	}
-	resp, outcome, err := c.pacer.do(req, c.pacer.host(key))
+	resp, outcome, err := c.pacer.do(req, c.pacer.host(key), c.beforeDispatch)
 	if outcome.reason != "" {
 		outcome.host = key
 		c.mu.Lock()
@@ -123,7 +124,7 @@ func (c *verificationPacedCandidate) Do(req *http.Request) (*http.Response, erro
 	return resp, err
 }
 
-func (p *verificationPacer) do(req *http.Request, host *verificationHost) (*http.Response, verificationLimitOutcome, error) {
+func (p *verificationPacer) do(req *http.Request, host *verificationHost, beforeDispatch func(*http.Request) error) (*http.Response, verificationLimitOutcome, error) {
 	sent := false
 	defer func() {
 		if !sent && req.Body != nil {
@@ -146,6 +147,11 @@ func (p *verificationPacer) do(req *http.Request, host *verificationHost) (*http
 			return nil, verificationLimitOutcome{reason: verifyWaitTimeout}, err
 		}
 		return nil, verificationLimitOutcome{}, err
+	}
+	if beforeDispatch != nil {
+		if err := beforeDispatch(req); err != nil {
+			return nil, verificationLimitOutcome{}, err
+		}
 	}
 	start := p.clock.now()
 	if host.report.Attempts > 0 {
