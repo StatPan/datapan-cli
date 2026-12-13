@@ -171,6 +171,9 @@ func TestVerificationQuotaEnvelopeMixedAndNegativeControls(t *testing.T) {
 		want bool
 	}{
 		{`{"response":{"header":{"resultCode":"00"}},"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":22}}}`, true},
+		{`{"response":{"header":{"resultCode":"00"},"body":{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":22}}}}}`, true},
+		{`<response><body><OpenAPI_ServiceResponse><cmmMsgHeader><returnReasonCode>22</returnReasonCode></cmmMsgHeader></OpenAPI_ServiceResponse></body></response>`, true},
+		{`{"response":{"body":{"returnReasonCode":22}}}`, false},
 		{`{"response":{"header":{"returnReasonCode":"22","returnReasonCode":"00","resultCode":"00"}}}`, true},
 		{`{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnAuthMsg":"LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR"}}}`, true},
 		{`<response xmlns:api="urn:synthetic"><header><resultCode>00</resultCode></header><api:cmmMsgHeader><api:returnReasonCode>22</api:returnReasonCode></api:cmmMsgHeader></response>`, true},
@@ -207,7 +210,7 @@ func TestCatalogVerifyPolitenessPreservesReportAndStopsGatewayQuota(t *testing.T
 		if req.URL.Query().Get("serviceKey") != "synthetic-key-value" {
 			t.Fatal("gateway request lost synthetic auth")
 		}
-		return pacedTestResponse(200, `{"response":{"header":{"resultCode":"00","resultMsg":"private-body-value"}},"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":22}}}`, ""), nil
+		return pacedTestResponse(200, `{"response":{"header":{"resultCode":"00","resultMsg":"private-body-value"},"body":{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":22}}}}}`, ""), nil
 	})
 	code, stdout, stderr := runTest([]string{"catalog", "verify", "--registry", registry, "--output", output, "--probe-unadapted", "--json"}, fakeEnv{"DATAPAN_DATA_GO_KR_KEY": "synthetic-key-value"}, client)
 	if code != exitRequest || stderr != "" || !reflect.DeepEqual(paths, []string{"/quota", "/available"}) {

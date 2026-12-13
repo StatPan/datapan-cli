@@ -42,7 +42,7 @@ func verificationQuotaEnvelope(body []byte) bool {
 	switch body[0] {
 	case '{':
 		d := json.NewDecoder(bytes.NewReader(body))
-		quota, _ := verificationJSONQuota(d, 0)
+		quota, _ := verificationJSONQuota(d, 0, false)
 		return quota
 	case '<':
 		d := xml.NewDecoder(bytes.NewReader(body))
@@ -55,7 +55,7 @@ func verificationQuotaEnvelope(body []byte) bool {
 				if !verificationQuotaContainer(root.Name.Local) {
 					return false
 				}
-				quota, _ := verificationXMLQuota(d, 0)
+				quota, _ := verificationXMLQuota(d, 0, false)
 				return quota
 			}
 		}
@@ -65,7 +65,7 @@ func verificationQuotaEnvelope(body []byte) bool {
 
 // Walk gateway envelope containers only, never arbitrary data rows. Read keys
 // in wire order so a duplicate field or a success code cannot mask a throttle.
-func verificationJSONQuota(d *json.Decoder, depth int) (bool, error) {
+func verificationJSONQuota(d *json.Decoder, depth int, serviceEnvelopeOnly bool) (bool, error) {
 	start, err := d.Token()
 	if err != nil || start != json.Delim('{') {
 		return false, err
@@ -80,12 +80,12 @@ func verificationJSONQuota(d *json.Decoder, depth int) (bool, error) {
 		if err := d.Decode(&value); err != nil {
 			return false, err
 		}
-		if depth < 3 && verificationQuotaContainer(field) && len(value) > 0 && value[0] == '{' {
-			if quota, _ := verificationJSONQuota(json.NewDecoder(bytes.NewReader(value)), depth+1); quota {
+		if descendVerificationQuota(field, depth, serviceEnvelopeOnly) && len(value) > 0 && value[0] == '{' {
+			if quota, _ := verificationJSONQuota(json.NewDecoder(bytes.NewReader(value)), depth+1, field == "body"); quota {
 				return true, nil
 			}
 		}
-		if verificationQuotaField(field) {
+		if !serviceEnvelopeOnly && verificationQuotaField(field) {
 			code := string(value)
 			if len(value) > 0 && value[0] == '"' {
 				_ = json.Unmarshal(value, &code)
@@ -99,7 +99,7 @@ func verificationJSONQuota(d *json.Decoder, depth int) (bool, error) {
 	return false, err
 }
 
-func verificationXMLQuota(d *xml.Decoder, depth int) (bool, error) {
+func verificationXMLQuota(d *xml.Decoder, depth int, serviceEnvelopeOnly bool) (bool, error) {
 	for {
 		token, err := d.Token()
 		if err != nil {
@@ -109,7 +109,7 @@ func verificationXMLQuota(d *xml.Decoder, depth int) (bool, error) {
 		case xml.EndElement:
 			return false, nil
 		case xml.StartElement:
-			if verificationQuotaField(t.Name.Local) {
+			if !serviceEnvelopeOnly && verificationQuotaField(t.Name.Local) {
 				var value string
 				if err := d.DecodeElement(&value, &t); err != nil {
 					return false, err
@@ -117,8 +117,8 @@ func verificationXMLQuota(d *xml.Decoder, depth int) (bool, error) {
 				if verificationQuotaValue(t.Name.Local, value) {
 					return true, nil
 				}
-			} else if depth < 3 && verificationQuotaContainer(t.Name.Local) {
-				if quota, err := verificationXMLQuota(d, depth+1); quota || err != nil {
+			} else if descendVerificationQuota(t.Name.Local, depth, serviceEnvelopeOnly) {
+				if quota, err := verificationXMLQuota(d, depth+1, t.Name.Local == "body"); quota || err != nil {
 					return quota, err
 				}
 			} else if err := d.Skip(); err != nil {
@@ -139,4 +139,16 @@ func verificationQuotaField(field string) bool {
 func verificationQuotaValue(field, value string) bool {
 	value = strings.TrimSpace(value)
 	return (field == "returnReasonCode" && value == "22") || (verificationQuotaField(field) && value == verificationQuotaCode)
+}
+
+func descendVerificationQuota(field string, depth int, serviceEnvelopeOnly bool) bool {
+	if depth >= 4 {
+		return false
+	}
+	if serviceEnvelopeOnly {
+		return field == "OpenAPI_ServiceResponse"
+	}
+	// Some gateways nest the named error envelope in a success response's
+	// body. Never read bare status fields or item rows inside that body.
+	return verificationQuotaContainer(field) || (depth <= 1 && field == "body")
 }
