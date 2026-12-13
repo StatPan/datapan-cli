@@ -1,18 +1,23 @@
-## Changes since v0.1.45
+## v0.1.47 — Changes since v0.1.46
 
 Datapan CLI binary archives and checksums are attached to this release. Install
 the archive for your platform, then put `datapan` (or the optional `dp` alias)
 on `PATH`.
 
-### Catalog verification
+### Registry rotation verification (#233)
 
-General catalog verification uses official Registry request-parameter `required`
-booleans when their provenance is verified, and reports the decision source.
-Conditional parameter groups are excluded from the no-values shortlist. When
-requiredness metadata is absent, the legacy name heuristic and wire requests
-are preserved. (#227)
+In opt-in rotation mode, `datapan catalog verify` checks the exact bytes of
+`batch-plan.json`, including the final newline, against the SHA-256 supplied
+independently by the trusted runner in `DATAPAN_ROTATION_BATCH_SHA256`.
+This check does not change the rotation plan or receipt wire format. The
+receipt remains separate from the strict `datapan.verification.v1` report.
 
-These eligibility decisions do not establish provider success or data coverage.
+A missing or mismatched plan, batch digest, or run context blocks dispatch
+instead of falling back to ordinary verification. The CLI skips operations
+with unproven requiredness or approval, unsafe transport, or a final query
+that differs from the plan. Skipped requests have no `used_params_digest`;
+dispatched requests retain it even on failure. An entirely skipped rotation
+returns a nonzero exit status.
 
 ## Health probe receipt contract
 
