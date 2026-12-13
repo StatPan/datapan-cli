@@ -634,6 +634,37 @@ Registry digest, and resolves the selected operation without decoding the
 retained in the receipt. These flags are invalid outside `verify --health`;
 they do not change the `--timeout` request budget.
 
+The static Registry plan used by Health has a distinct child command:
+
+```text
+datapan health observe --plan PATH --plan-sha256 SHA --shard-index N
+```
+
+Supply the local `reports/health-runtime-observation-plan.v1.json`, the
+SHA-256 of its exact bytes, and one zero-based shard index (0–7). The CLI
+checks all eight reviewed memberships before reading
+`DATAPAN_DATA_GO_KR_SERVICE_KEY` from the process environment; no keychain,
+`.env`, installed Registry, or endpoint overrides are used. The digest alone
+does not authorize new targets. When rotating a plan, Health must first verify
+its canonical manifest binding and exact artifact bytes; the CLI independently
+restricts execution to the reviewed members. This does not admit any operations
+from the general observation inventory.
+
+Each invocation makes at most one HTTPS GET to the reviewed `apis.data.go.kr`
+path, with `pageNo=1` and `numOfRows=1`, a 10-second deadline, and a 1 MiB
+response limit. It does not follow redirects or retry. Callers must serialize calls
+and start them at least one second apart for this host. A transport success
+alone is not verification: the CLI requires HTTP 200 and a positive provider
+status without conflicting indicators in the response wrapper, header, or
+body containers. Item rows are not interpreted as provider status. On positive
+provider evidence, stdout contains only a
+`datapan.health-static-observation.v1` JSON object with `schema_version`,
+`plan_sha256`, `shard_index`, `membership_digest`, `request_started`,
+`response_observed`, and `terminal_state`. On failure, the command exits
+nonzero with an empty stdout and a redacted diagnostic. The CLI writes no
+receipt file and sends no telemetry. Health owns timestamps, manifest binding,
+and any subsequent receipt production or publication.
+
 The Registry operation-plan child ABI is a separate Health-owned selector:
 
 ```text

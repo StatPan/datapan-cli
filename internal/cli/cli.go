@@ -159,6 +159,10 @@ type app struct {
 }
 
 func Run(args []string, stdout, stderr io.Writer, env Env, httpClient HTTPClient) int {
+	if len(args) > 0 && args[0] == "health" {
+		a := app{stdout: stdout, stderr: stderr, env: env, http: httpClient}
+		return a.healthStaticObserve(args[1:])
+	}
 	env = maybeLoadDotEnv(env)
 	installRecovered := false
 	planModeRequested := hasAnyArg(args, "--health-plan-index", "--health-source-id")
@@ -13150,6 +13154,7 @@ Usage:
   datapan ops [--limit N] [--kind KIND] [--status STATUS] [--provider NAME] [--host HOST] [--json]
   datapan verify [--ref REF] [--operation NAME] [--limit N] [--provider NAME] [--org NAME] [--host HOST] [--kind KIND] [--timeout DURATION] [--json]
   datapan verify --ref REF --operation NAME --health [--timeout DURATION] [--output PATH] [--json]
+  datapan health observe --plan PATH --plan-sha256 SHA --shard-index N
   datapan list [query] [--org NAME] [--category NAME] [--priority P0] [--provider NAME] [--callable] [--call-ready] [--json] [--limit N]
   datapan ls [query] [--org NAME] [--category NAME] [--priority P0] [--provider NAME] [--callable] [--call-ready] [--json] [--limit N]
   datapan catalog import data-go-kr [--output PATH|-] [--page N] [--per-page N] [--pages N|--all] [--max-pages N] [--retries N] [--retry-delay-ms N] [--timeout DURATION] [--query TEXT] [--org NAME] [--category NAME] [--enrich-link-details] [--enrich-limit N] [--json]

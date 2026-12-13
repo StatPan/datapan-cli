@@ -982,9 +982,10 @@ func healthJSONUnicodeEscapeUnit(data []byte, start int) (uint16, bool) {
 }
 
 type healthResponseXMLNode struct {
-	Name     xml.Name
-	Children []int
-	Text     []byte
+	Name          xml.Name
+	HasAttributes bool
+	Children      []int
+	Text          []byte
 }
 
 type healthResponseXMLDocument struct {
@@ -1028,7 +1029,14 @@ func decodeHealthBoundedResponseXML(body []byte) (*healthResponseXMLDocument, er
 				return nil, errors.New("XML response has multiple root elements")
 			}
 			index := len(document.Nodes)
-			document.Nodes = append(document.Nodes, healthResponseXMLNode{Name: current.Name})
+			node := healthResponseXMLNode{Name: current.Name}
+			for _, attr := range current.Attr {
+				if attr.Name.Space != "xmlns" && attr.Name != (xml.Name{Local: "xmlns"}) {
+					node.HasAttributes = true
+					break
+				}
+			}
+			document.Nodes = append(document.Nodes, node)
 			if parent == -1 {
 				document.Root = index
 			} else {
