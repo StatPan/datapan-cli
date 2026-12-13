@@ -1,12 +1,21 @@
-## Changes since v0.1.43
+## Changes since v0.1.44
 
 Datapan CLI binary archives and checksums are attached to this release. Install
 the archive for your platform, then put `datapan` (or the optional `dp` alias)
 on `PATH`.
 
-### Security
+### Catalog verification
 
-Updated Go network dependencies to address CVE-2026-97044 and CVE-2026-97047. Release binaries require golang.org/x/net v0.64.0 or newer.
+`catalog verify` defaults to serialized physical attempts per host, at least one
+second apart, including retries. It does not follow redirects, respects
+`Retry-After`, and stops per host on sustained HTTP 429 or gateway code 22,
+reporting counts, spacing, and the stop reason. (#224)
+
+### Provider result codes
+
+Provider result codes are interpreted per operation using digest-bound, typed,
+reviewed Registry v2 assertions. There are no global aliases, and observations
+alone do not promote assertions. (#223)
 
 ## Health probe receipt contract
 
