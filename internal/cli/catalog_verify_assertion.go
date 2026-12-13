@@ -27,12 +27,15 @@ const (
 // .datapan/runtime-freshness/shard-N. A bare --registry file is still a legacy
 // input: never search its ancestors or infer contracts from an adjacent file.
 type catalogAssertionRegistry struct {
-	root       *os.Root
-	artifacts  map[string]releaseManifestArtifact
-	operations map[catalogOperationKey]catalogManifestOperation
-	canonical  map[catalogOperationKey]datago.Spec
-	batch      *catalogFreshnessBatch
-	ready      bool
+	root               *os.Root
+	artifacts          map[string]releaseManifestArtifact
+	operations         map[catalogOperationKey]catalogManifestOperation
+	canonical          map[catalogOperationKey]datago.Spec
+	batch              *catalogFreshnessBatch
+	provenanceBatch    bool
+	ready              bool
+	requiredness       catalogRequirednessIndex
+	requirednessScopes map[catalogOperationKey]string
 }
 
 type catalogOperationKey struct {
@@ -82,6 +85,12 @@ func openCatalogAssertionRegistry(registryPath string, candidates []datago.Verif
 		return registry
 	}
 	registry.root = root
+	if batchDir != "" {
+		// Even an unlisted or unreadable sidecar is evidence that the shard
+		// should not be treated as an unbound legacy Registry.
+		_, err := root.Lstat(filepath.FromSlash(catalogRequirednessPath))
+		registry.provenanceBatch = !errors.Is(err, os.ErrNotExist)
+	}
 	metadata, err := registry.read("manifest.json", healthOperationPlanManifestMaxBytes)
 	if err != nil || preflightHealthReleaseManifestJSON(metadata) != nil {
 		return registry
@@ -94,11 +103,15 @@ func openCatalogAssertionRegistry(registryPath string, candidates []datago.Verif
 	if err != nil {
 		return registry
 	}
+	if _, declared := registry.artifacts[catalogRequirednessPath]; batchDir != "" && declared {
+		registry.provenanceBatch = true
+	}
 	source := registry.artifacts[manifest.SourceRegistry]
 	operations := registry.artifacts[catalogOperationManifestPath]
 	if source.Kind != "registry" || operations.Kind != "data_go_kr_operation_manifest" {
 		return registry
 	}
+	registry.requiredness = registry.loadRequiredness()
 	if batchDir != "" {
 		data, err := registry.read(batchDir+"/"+catalogBatchName, 4<<20)
 		var batch catalogFreshnessBatch
@@ -225,12 +238,23 @@ func (r *catalogAssertionRegistry) selectedCanonicalOperations(a releaseManifest
 		return nil, errors.New(catalogBindingUnavailable)
 	}
 	selected := make(map[catalogOperationKey]datago.Spec)
+	r.requirednessScopes = make(map[catalogOperationKey]string)
 	for dec.More() {
+		var raw json.RawMessage
 		var spec datago.Spec
-		if err := dec.Decode(&spec); err != nil {
-			return nil, err
+		if len(r.requiredness.rows) == 0 {
+			if err := dec.Decode(&spec); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := dec.Decode(&raw); err != nil {
+				return nil, err
+			}
+			if err := json.Unmarshal(raw, &spec); err != nil {
+				return nil, err
+			}
 		}
-		for _, op := range spec.Operations {
+		for i, op := range spec.Operations {
 			if key, ok := catalogCandidateOperationKey(spec, op); ok && wanted[key] {
 				if _, duplicate := selected[key]; duplicate {
 					return nil, errors.New(catalogBindingUnavailable)
@@ -238,6 +262,9 @@ func (r *catalogAssertionRegistry) selectedCanonicalOperations(a releaseManifest
 				row := spec
 				row.Operations = []datago.Operation{op}
 				selected[key] = row
+				if proof, hasProof := r.requiredness.rows[key]; hasProof {
+					r.requirednessScopes[key] = catalogRequirednessScope(raw, i, proof)
+				}
 			}
 		}
 	}
@@ -290,25 +317,33 @@ func (b *catalogFreshnessBatch) binds(key catalogOperationKey, name string) bool
 	return matches == 1
 }
 
+func (r *catalogAssertionRegistry) boundOperation(spec datago.Spec, op datago.Operation) (catalogOperationKey, catalogManifestOperation, bool) {
+	if r == nil || !r.ready {
+		return catalogOperationKey{}, catalogManifestOperation{}, false
+	}
+	key, ok := catalogCandidateOperationKey(spec, op)
+	if !ok {
+		return key, catalogManifestOperation{}, false
+	}
+	operation, found := r.operations[key]
+	if !found || !validSHA256Digest(operation.ID) || operation.Provenance.Provider != catalogDataGoProvider || operation.Provenance.System != catalogDataGoProvider || operation.Provenance.Name != op.Name {
+		return key, catalogManifestOperation{}, false
+	}
+	current := spec
+	current.Operations = []datago.Operation{op}
+	if !reflect.DeepEqual(current, r.canonical[key]) || !r.batch.binds(key, op.Name) || operation.Transport.Endpoint != op.Endpoint {
+		return key, catalogManifestOperation{}, false
+	}
+	return key, operation, true
+}
+
 func (r *catalogAssertionRegistry) assertionFor(plan requestPlan) catalogVerifyAssertion {
 	if r == nil || plan.Adapter != nil || plan.Spec.Provider != catalogDataGoProvider {
 		return catalogVerifyAssertion{}
 	}
 	unavailable := catalogVerifyAssertion{reason: catalogBindingUnavailable}
-	if !r.ready {
-		return unavailable
-	}
-	key, ok := catalogCandidateOperationKey(plan.Spec, plan.Operation)
+	key, operation, ok := r.boundOperation(plan.Spec, plan.Operation)
 	if !ok {
-		return unavailable
-	}
-	operation, found := r.operations[key]
-	if !found || !validSHA256Digest(operation.ID) || operation.Provenance.Provider != catalogDataGoProvider || operation.Provenance.System != catalogDataGoProvider || operation.Provenance.Name != plan.Operation.Name {
-		return unavailable
-	}
-	current := plan.Spec
-	current.Operations = []datago.Operation{plan.Operation}
-	if !reflect.DeepEqual(current, r.canonical[key]) || !r.batch.binds(key, plan.Operation.Name) || operation.Transport.Endpoint != plan.Operation.Endpoint {
 		return unavailable
 	}
 	path := healthOperationResponseAssertionArtifactPathPrefix + operation.ID + ".json"
