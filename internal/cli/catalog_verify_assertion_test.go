@@ -85,6 +85,39 @@ func TestCatalogVerifyDeclaredProviderCodes(t *testing.T) {
 			field["path"] = map[string]any{"kind": "json_pointer", "value": "#/anotherField"}
 			f.rebindDocument(t)
 		}},
+		{name: "discriminator fact HTTP status differs", reason: catalogBindingUnavailable, change: func(t *testing.T, f *catalogAssertionFixture) {
+			f.discriminatorFact(0)["http_status_code"] = 201
+			f.rebindDocument(t)
+		}},
+		{name: "discriminator fact schema variant differs", reason: catalogBindingUnavailable, change: func(t *testing.T, f *catalogAssertionFixture) {
+			f.discriminatorFact(0)["schema_variant"] = map[string]any{"kind": "oneOf", "index": 1}
+			f.rebindDocument(t)
+		}},
+		{name: "discriminator fact has no source citation", reason: catalogBindingUnavailable, change: func(t *testing.T, f *catalogAssertionFixture) {
+			f.discriminatorFact(0)["source_refs"] = []any{}
+			f.rebindDocument(t)
+		}},
+		{name: "discriminator fact has a blank citation", reason: catalogBindingUnavailable, change: func(t *testing.T, f *catalogAssertionFixture) {
+			f.discriminatorFact(0)["source_refs"] = []any{map[string]any{"evidence_kind": " ", "locator": map[string]any{"kind": "html_table_cell", "source_id": "operation_detail_html", "table_index": 0, "row_index": 0, "cell_index": 0}}}
+			f.rebindDocument(t)
+		}},
+		{name: "success values have no source citation", reason: catalogBindingUnavailable, change: func(t *testing.T, f *catalogAssertionFixture) {
+			fixtureSourceCodes(f.document, 0)["success_values"].(map[string]any)["source_refs"] = []any{}
+			f.rebindDocument(t)
+		}},
+		{name: "error values have no source citation", reason: catalogBindingUnavailable, change: func(t *testing.T, f *catalogAssertionFixture) {
+			fixtureSourceCodes(f.document, 1)["error_values"].(map[string]any)["source_refs"] = []any{}
+			f.rebindDocument(t)
+		}},
+		{name: "official example values have no source citation", body: `{"ok":true,"resultCode":"C00","records":[]}`, reason: catalogBindingUnavailable, change: func(t *testing.T, f *catalogAssertionFixture) {
+			f.bindOfficialSuccessCollection(t)
+			fixtureSourceCodes(f.document, 0)["success_values"].(map[string]any)["source_refs"] = []any{}
+			f.rebindDocument(t)
+		}},
+		{name: "provider code fact has no source citation", reason: catalogBindingUnavailable, change: func(t *testing.T, f *catalogAssertionFixture) {
+			fixtureSourceCodes(f.document, 0)["source_refs"] = []any{}
+			f.rebindDocument(t)
+		}},
 		{name: "source discriminator refers to existing wrong branch fact", reason: catalogBindingUnavailable, change: func(t *testing.T, f *catalogAssertionFixture) {
 			d := f.assertionBranches()[0]["selector"].(map[string]any)["discriminators"].([]any)[0].(map[string]any)
 			d["source_refs"].([]any)[0].(map[string]any)["json_pointer"] = "#/response_contract/success_branches/1/documented_fields/0"
@@ -527,4 +560,8 @@ func (f *catalogAssertionFixture) removeAssertion(t *testing.T) {
 	if err := os.Remove(filepath.Join(f.root, f.assertionPath)); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func (f *catalogAssertionFixture) discriminatorFact(index int) map[string]any {
+	return f.sourceBranches()[index]["documented_fields"].([]any)[0].(map[string]any)
 }

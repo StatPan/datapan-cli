@@ -317,14 +317,14 @@ func catalogSourceBranchMatches(document healthOperationPlanArtifactRef, source 
 	expected := []string{base, base + "/payload", base + "/schema_shape", base + "/root_shape"}
 	for index, path := range discriminatorPaths {
 		pointer := base + path
-		if !matches(branch.Selector.Discriminators[index].SourceRefs, pointer) {
+		if !catalogSourceFieldMatchesBranch(source, path) || !matches(branch.Selector.Discriminators[index].SourceRefs, pointer) {
 			return false
 		}
 		expected = append(expected, pointer)
 	}
 	for _, field := range branch.RequiredFields {
 		path := catalogSourceRequiredFieldPath(source, field)
-		if path == "" || !matches(field.SourceRefs, base+path) {
+		if path == "" || !catalogSourceFieldMatchesBranch(source, path) || !matches(field.SourceRefs, base+path) {
 			return false
 		}
 		expected = append(expected, base+path)
@@ -341,9 +341,24 @@ func catalogSourceBranchMatches(document healthOperationPlanArtifactRef, source 
 	return matches(branch.SourceRefs, expected...) && catalogSourceResultCodesMatch(branch, source, base, matches)
 }
 
+// Check the exact fact selected by the producer, rather than falling back to
+// a different same-path fact if the cited row lacks branch provenance.
+func catalogSourceFieldMatchesBranch(source map[string]any, path string) bool {
+	value, _ := healthJSONPointer(source, "#"+path)
+	fact, _ := value.(map[string]any)
+	return policyInt(fact["http_status_code"]) == policyInt(source["http_status_code"]) &&
+		healthPolicyJSONValuesEqual(fact["schema_variant"], source["schema_variant"]) && catalogSourceHasRefs(fact)
+}
+
 func catalogSourceHasRefs(fact map[string]any) bool {
 	refs, _ := fact["source_refs"].([]any)
-	return len(refs) > 0
+	// The document schema checks locator shape; also require a meaningful
+	// citation rather than a structurally valid empty or whitespace label.
+	return len(refs) > 0 && !slices.ContainsFunc(refs, func(value any) bool {
+		ref, _ := value.(map[string]any)
+		locator, _ := ref["locator"].(map[string]any)
+		return strings.TrimSpace(policyString(ref["evidence_kind"])) == "" || strings.TrimSpace(policyString(locator["source_id"])) == ""
+	})
 }
 
 func catalogSourceRequiredFieldPath(source map[string]any, field healthOperationResponseAssertionV2Field) string {
@@ -409,6 +424,9 @@ func catalogSourceResultCodesMatch(branch healthOperationResponseAssertionV2, so
 		field, want = "error_values", codes.ErrorValues
 	}
 	values, _ := fact[field].(map[string]any)
+	if !catalogSourceHasRefs(values) {
+		return false
+	}
 	switch codes.Basis {
 	case "documented_code_map":
 		if branch.ProviderResultCodeStatus != "documented" || fact["status"] != "documented" || fact["evidence_strength"] != "explicit_documentation" || values["status"] != "documented" {
