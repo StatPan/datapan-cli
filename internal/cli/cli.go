@@ -5849,7 +5849,7 @@ func (a app) catalogVerify(args []string, jsonOut bool) int {
 		plan.Timeout = timeout
 		assertion := declaredAssertions.assertionFor(plan)
 		started := time.Now()
-		envelope, err := a.executeWithCatalogAssertion(plan, assertion)
+		envelope, err := a.executeRequest(plan, health, assertion)
 		durationMS := time.Since(started).Milliseconds()
 		if err != nil {
 			results = append(results, datago.VerificationResult{
@@ -12958,10 +12958,10 @@ func (a app) requestPlanForOperation(spec datago.Spec, op datago.Operation, para
 }
 
 func (a app) execute(plan requestPlan) (datago.ResponseEnvelope, error) {
-	return a.executeWithCatalogAssertion(plan, catalogVerifyAssertion{})
+	return a.executeRequest(plan, true, catalogVerifyAssertion{})
 }
 
-func (a app) executeWithCatalogAssertion(plan requestPlan, assertion catalogVerifyAssertion) (datago.ResponseEnvelope, error) {
+func (a app) executeRequest(plan requestPlan, legacyEndpointCompatibility bool, assertion catalogVerifyAssertion) (datago.ResponseEnvelope, error) {
 	timeout := plan.Timeout
 	if timeout <= 0 {
 		timeout = defaultCallTimeout
@@ -12996,7 +12996,13 @@ func (a app) executeWithCatalogAssertion(plan requestPlan, assertion catalogVeri
 		return datago.ResponseEnvelope{}, fmt.Errorf("provider response exceeds the %d-byte local response ceiling", maxCallResponseBytes)
 	}
 	contentType := resp.Header.Get("Content-Type")
-	ok, semanticStatus, message, providerStatus := datago.ClassifyEndpointResponse(plan.Operation.Endpoint, resp.StatusCode, contentType, body)
+	// General verification must not use endpoint-inferred success codes.
+	// Retain those compatibility exceptions on existing call/Health paths.
+	endpoint := ""
+	if legacyEndpointCompatibility {
+		endpoint = plan.Operation.Endpoint
+	}
+	ok, semanticStatus, message, providerStatus := datago.ClassifyEndpointResponse(endpoint, resp.StatusCode, contentType, body)
 	envelope := datago.ResponseEnvelope{
 		OK:             ok,
 		Provider:       "data.go.kr",

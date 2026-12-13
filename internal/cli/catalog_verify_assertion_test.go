@@ -373,3 +373,19 @@ func (f *catalogAssertionFixture) rebindSuccessCode(t *testing.T, valueType stri
 	}
 	f.rebindDocument(t)
 }
+
+func TestCatalogVerifyRejectsLegacyEndpointAliasWithoutDeclaration(t *testing.T) {
+	root := t.TempDir()
+	const endpoint = "https://apis.data.go.kr/6300000/openapi2022/restrnt/getrestrnt"
+	const body = `{"response":{"header":{"resultCode":"C00","resultMsg":"NORMAL SERVICE"},"body":{"items":[{"private":"body-marker"}]}}}`
+	writeCatalogFixture(t, root, "standalone.json", []byte(`[{"id":"100","title":"Fixture provider","provider":"data.go.kr","priority":"P2","operations":[{"name":"List records","endpoint":"`+endpoint+`","request_params":[{"name":"serviceKey"}]}]}]`))
+	f := &catalogAssertionFixture{root: root, registry: filepath.Join(root, "standalone.json")}
+	result := runCatalogAssertionFixture(t, f, body, http.StatusOK)
+	if result.Status != "failed" || result.SemanticStatus != "provider_error" {
+		t.Fatalf("catalog verify accepted an undeclared endpoint compatibility code: %+v", result)
+	}
+	// The pre-existing ordinary-call/Health compatibility rule itself remains intact.
+	if ok, _, _, _ := datago.ClassifyEndpointResponse(endpoint, http.StatusOK, "application/json", []byte(body)); !ok {
+		t.Fatal("legacy endpoint classifier changed for its existing consumers")
+	}
+}
