@@ -132,7 +132,7 @@ func TestCatalogVerifyDeclaredProviderCodes(t *testing.T) {
 		{name: "implicit 00 rejected for bound assertion", body: `{"ok":true,"resultCode":"00"}`, reason: "response_provider_code_unknown"},
 		{name: "wrong path", body: `{"ok":true,"response":{"resultCode":"PASS"}}`, reason: "response_provider_code_unknown"},
 		{name: "wrong HTTP status", body: `{"ok":true,"resultCode":"PASS"}`, status: 503, reason: "response_status_not_accepted"},
-		{name: "duplicate payload key", body: `{"ok":true,"resultCode":"DENY","resultCode":"PASS"}`, reason: "response_payload_invalid"},
+		{name: "duplicate payload key", body: `{"ok":false,"ok":true,"resultCode":"PASS"}`, reason: "response_payload_invalid"},
 		{name: "another operation", reason: catalogBindingUnavailable, change: func(t *testing.T, f *catalogAssertionFixture) {
 			f.assertion["operation_identity"].(map[string]any)["operation_id"] = strings.Repeat("1", 64)
 			f.writeManifest(t)
