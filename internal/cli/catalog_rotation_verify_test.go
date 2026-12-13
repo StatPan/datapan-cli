@@ -87,7 +87,7 @@ func newRotationFixture(t *testing.T) *rotationFixture {
 
 func (f *rotationFixture) writeBatch(t *testing.T) {
 	t.Helper()
-	writeCatalogFixture(t, f.shard, catalogBatchName, f.batch)
+	f.env[rotationBatchDigestEnv] = writeCatalogFixture(t, f.shard, catalogBatchName, f.batch).SHA256
 }
 func (f *rotationFixture) writeProjection(t *testing.T) {
 	t.Helper()
@@ -227,6 +227,7 @@ func TestCatalogRotationRejectedBeforeAuth(t *testing.T) {
 		{"only-digest", errRotationProofMissing.Error(), func(_ *testing.T, _ *rotationFixture, a []string) []string { return append(a[:4], a[8:]...) }},
 		{"only-receipt-flag", errRotationProofMissing.Error(), func(_ *testing.T, f *rotationFixture, a []string) []string {
 			delete(f.env, rotationDigestEnv)
+			delete(f.env, rotationBatchDigestEnv)
 			return append(a[:4], a[6:]...)
 		}},
 		{"only-plan-flag", errRotationProofMissing.Error(), func(_ *testing.T, f *rotationFixture, a []string) []string {
@@ -406,5 +407,178 @@ func TestCatalogRotationLegacyWithoutIndicators(t *testing.T) {
 	}))
 	if code != exitOK || calls != 1 || !strings.Contains(stdout, `"status": "verified"`) {
 		t.Fatalf("non-rotation CLI regressed: %d, %d", code, calls)
+	}
+}
+
+// Rebuild the synthetic release and trusted batch anchors around a test
+// mutation. This makes decoder/transport tests independent of hash failure.
+func (f *rotationFixture) rebindArtifacts(t *testing.T, changeManifest func([]byte) []byte) {
+	t.Helper()
+	f.writeProjection(t)
+	source := writeCatalogFixture(t, f.root, healthOperationPlanSourceRegistryPath, []any{f.projected})
+	source.Kind = "registry"
+	manifestBytes, err := os.ReadFile(filepath.Join(f.root, catalogOperationManifestPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document struct {
+		Schema     string                     `json:"schema_version"`
+		Snapshot   releaseManifestArtifact    `json:"source_snapshot"`
+		Operations []catalogManifestOperation `json:"operations"`
+	}
+	if err := json.Unmarshal(manifestBytes, &document); err != nil {
+		t.Fatal(err)
+	}
+	document.Snapshot = source
+	projected := f.projected["operations"].([]map[string]any)
+	for i := range document.Operations {
+		document.Operations[i].Transport.Endpoint = projected[i]["endpoint"].(string)
+	}
+	manifestBytes, err = json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changeManifest != nil {
+		manifestBytes = changeManifest(manifestBytes)
+	}
+	manifest := writeCatalogFixture(t, f.root, catalogOperationManifestPath, manifestBytes)
+	manifest.Kind = "data_go_kr_operation_manifest"
+	writeCatalogFixture(t, f.root, "manifest.json", map[string]any{"schema_version": "datapan.release-manifest.v1", "source_registry": source.Path,
+		"artifact_count": 2, "artifacts": []releaseManifestArtifact{source, manifest}})
+	f.batch["registry_snapshot"] = map[string]string{"source_sha256": source.SHA256, "operation_manifest_sha256": manifest.SHA256}
+	for _, op := range f.batch["operations"].([]map[string]any) {
+		binding := op["contract_binding"].(map[string]any)
+		binding["source_snapshot_sha256"], binding["operation_manifest_sha256"] = source.SHA256, manifest.SHA256
+	}
+	f.writeBatch(t)
+}
+
+func TestCatalogRotationBatchAnchorAndStrictManifest(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		alter        func(*testing.T, *rotationFixture)
+	}{
+		{"batch-missing", errRotationProofMissing.Error(), func(_ *testing.T, f *rotationFixture) { delete(f.env, rotationBatchDigestEnv) }},
+		{"batch-empty", errRotationProofMissing.Error(), func(_ *testing.T, f *rotationFixture) { f.env[rotationBatchDigestEnv] = "" }},
+		{"batch-invalid", errRotationProofInvalid.Error(), func(_ *testing.T, f *rotationFixture) { f.env[rotationBatchDigestEnv] = strings.Repeat("A", 64) }},
+		{"batch-param-contract-swapped", errRotationBinding.Error(), func(t *testing.T, f *rotationFixture) {
+			row := f.batch["operations"].([]map[string]any)[1]["contract_binding"].(map[string]any)
+			row["parameter_contract_sha256"] = rotationTestDigest("e")
+			writeCatalogFixture(t, f.shard, catalogBatchName, f.batch) // Keep the independent anchor.
+		}},
+		{"batch-upstream-api-swapped", errRotationBinding.Error(), func(t *testing.T, f *rotationFixture) {
+			row := f.batch["operations"].([]map[string]any)[1]["contract_binding"].(map[string]any)
+			row["upstream_api_id"] = "other-canonical-operation"
+			writeCatalogFixture(t, f.shard, catalogBatchName, f.batch)
+		}},
+		{"batch-exact-bytes", errRotationBinding.Error(), func(t *testing.T, f *rotationFixture) {
+			data, err := os.ReadFile(filepath.Join(f.shard, catalogBatchName))
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeCatalogFixture(t, f.shard, catalogBatchName, append(data, '\n'))
+		}},
+		{"manifest-duplicate", errRotationBinding.Error(), func(t *testing.T, f *rotationFixture) {
+			f.rebindArtifacts(t, func(data []byte) []byte {
+				return bytes.Replace(data, []byte(`"protocol":"REST"`), []byte(`"protocol":"SOAP","protocol":"REST"`), 1)
+			})
+		}},
+		{"manifest-invalid-utf8", errRotationBinding.Error(), func(t *testing.T, f *rotationFixture) {
+			f.rebindArtifacts(t, func(data []byte) []byte {
+				return bytes.Replace(data, []byte(`"protocol":"REST"`), []byte("\"additional\":\"\xff\",\"protocol\":\"REST\""), 1)
+			})
+		}},
+		{"manifest-unpaired-surrogate", errRotationBinding.Error(), func(t *testing.T, f *rotationFixture) {
+			f.rebindArtifacts(t, func(data []byte) []byte {
+				return bytes.Replace(data, []byte(`"protocol":"REST"`), []byte(`"additional":"\uD800","protocol":"REST"`), 1)
+			})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRotationFixture(t)
+			tc.alter(t, f)
+			assertRotationNoAuth(t, f, f.args(), tc.reason)
+		})
+	}
+	t.Run("batch-env-only", func(t *testing.T) {
+		f := newRotationFixture(t)
+		delete(f.env, rotationDigestEnv)
+		assertRotationNoAuth(t, f, []string{"catalog", "verify", "--registry", f.registry, "--json"}, errRotationProofMissing.Error())
+	})
+}
+
+func assertRotationNoAuth(t *testing.T, f *rotationFixture, args []string, reason string) {
+	t.Helper()
+	var out, stderr bytes.Buffer
+	env := healthStaticTestEnv(func(key string) (string, bool) {
+		if slices.Contains(datago.KeyEnvNames, key) {
+			t.Fatal("rotation reached credential lookup")
+		}
+		return f.env.LookupEnv(key)
+	})
+	code := Run(args, &out, &stderr, env, roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("rotation reached provider client")
+		return nil, nil
+	}))
+	var doc struct {
+		OK      bool
+		Error   string
+		Skipped []struct {
+			Index          int `json:"result_index"`
+			Status, Reason string
+		} `json:"skipped_results"`
+	}
+	if json.Unmarshal(out.Bytes(), &doc) != nil || code == exitOK || doc.OK || doc.Error != reason || len(doc.Skipped) != 2 {
+		t.Fatalf("expected indexed rejection diagnostics: %d %s %s", code, out.String(), stderr.String())
+	}
+	for i, row := range doc.Skipped {
+		if row.Index != i || row.Status != "skipped" || row.Reason != reason {
+			t.Fatalf("incorrect skip row: %+v", row)
+		}
+	}
+	for _, file := range []string{f.report, f.receipt} {
+		if _, err := os.Lstat(file); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("rejected rotation wrote evidence")
+		}
+	}
+}
+
+func TestCatalogRotationAllSkippedFails(t *testing.T) {
+	for _, mode := range []string{"plaintext-and-approval-unknown", "requiredness-proof-unavailable"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newRotationFixture(t)
+			ops := f.projected["operations"].([]map[string]any)
+			want := []string{catalogRequirednessUnavailable, catalogRequirednessUnavailable}
+			if mode == "plaintext-and-approval-unknown" {
+				ops[1]["endpoint"] = strings.Replace(ops[1]["endpoint"].(string), "https:", "http:", 1)
+				delete(ops[0]["source"].(map[string]any)["raw"].(map[string]any), "is_confirmed_for_dev_nm")
+				want = []string{rotationApprovalUnproven, rotationTransportUnsupported}
+			} else {
+				for _, op := range ops {
+					op["request_params"].([]any)[0].(map[string]any)["required"] = true
+				}
+			}
+			f.rebindArtifacts(t, nil)
+			var out, stderr bytes.Buffer
+			env := healthStaticTestEnv(func(key string) (string, bool) {
+				if slices.Contains(datago.KeyEnvNames, key) {
+					t.Fatal("blocked row reached credentials")
+				}
+				return f.env.LookupEnv(key)
+			})
+			code := Run(f.args(), &out, &stderr, env, roundTripFunc(func(*http.Request) (*http.Response, error) {
+				t.Fatal("blocked row reached transport")
+				return nil, nil
+			}))
+			report, receipt, _ := readRotationFixtureResult(t, f)
+			if code == exitOK || strings.Contains(out.String(), `"ok": true`) {
+				t.Fatal("all-skipped rotation claimed success")
+			}
+			for i, row := range report.Results {
+				if row.Status != "skipped" || row.Reason != want[i] || receipt.Results[i].Dispatched {
+					t.Fatalf("incorrect skipped result: %+v", row)
+				}
+			}
+		})
 	}
 }

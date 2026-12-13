@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -134,16 +135,24 @@ func rotationCandidateInputs(candidate *datago.VerificationCandidate, op rotatio
 	return true
 }
 
-func rotationDerivedEndpoint(endpoint string) bool {
-	if !catalogProofEndpoint.MatchString(endpoint) {
+var rotationGatewayPath = regexp.MustCompile(`^(?:/[A-Za-z0-9_.-]+)+/?$`)
+
+func rotationSafeEndpoint(endpoint string) bool {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Scheme != "https" || u.Opaque != "" || u.User != nil || u.Fragment != "" ||
+		u.Host != u.Hostname() || verifyHostKey(u.Host) != u.Host || !verificationGatewayHost(u.Host) || !rotationGatewayPath.MatchString(u.EscapedPath()) {
 		return false
 	}
-	for part := range strings.SplitSeq(endpoint, "/") {
+	for part := range strings.SplitSeq(u.Path, "/") {
 		if part == "." || part == ".." {
 			return false
 		}
 	}
 	return true
+}
+
+func rotationDerivedEndpoint(endpoint string) bool {
+	return catalogProofEndpoint.MatchString(endpoint) && rotationSafeEndpoint(endpoint)
 }
 
 func rotationLocalDiagnosticCount(path string) int {

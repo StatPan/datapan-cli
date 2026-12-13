@@ -16,6 +16,7 @@ const (
 	rotationPlanVersion    = "datapan.rotation-input-plan.v1"
 	rotationReceiptVersion = "datapan.rotation-input-receipt.v1"
 	rotationDigestEnv      = "DATAPAN_ROTATION_PLAN_DIGEST"
+	rotationBatchDigestEnv = "DATAPAN_ROTATION_BATCH_SHA256"
 	rotationPlanMaxBytes   = 1 << 20
 	rotationDerived        = "derived"
 	rotationLegacy         = "legacy"
@@ -45,6 +46,7 @@ type rotationOperation struct {
 type rotationPlan struct {
 	Context    rotationContext
 	Digest     string
+	BatchSHA   string
 	Operations []rotationOperation
 }
 
@@ -53,12 +55,12 @@ type rotationPlan struct {
 // supplied digest authenticates that issuer's decision for this exact context.
 func loadRotationPlan(path string, env Env) (rotationPlan, error) {
 	lookup := func(name string) string { value, _ := env.LookupEnv(name); return value }
-	digest := lookup(rotationDigestEnv)
+	digest, batchSHA := lookup(rotationDigestEnv), lookup(rotationBatchDigestEnv)
 	run, attempt, index, sha := lookup("GITHUB_RUN_ID"), lookup("GITHUB_RUN_ATTEMPT"), lookup("SHARD_INDEX"), lookup("GITHUB_SHA")
-	if digest == "" || run == "" || attempt == "" || index == "" || sha == "" {
+	if digest == "" || batchSHA == "" || run == "" || attempt == "" || index == "" || sha == "" {
 		return rotationPlan{}, errRotationProofMissing
 	}
-	if !validSHA256Digest(digest) {
+	if !validSHA256Digest(digest) || !validSHA256Digest(batchSHA) {
 		return rotationPlan{}, errRotationProofInvalid
 	}
 	shard, err := parseRotationShard(index)
@@ -79,6 +81,7 @@ func loadRotationPlan(path string, env Env) (rotationPlan, error) {
 	if plan.Context != (rotationContext{RunID: run, RunAttempt: attempt, ShardIndex: shard, RegistryMainSHA: sha}) {
 		return rotationPlan{}, errRotationContext
 	}
+	plan.BatchSHA = batchSHA
 	return plan, nil
 }
 

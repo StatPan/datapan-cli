@@ -77,10 +77,10 @@ type catalogFreshnessBatch struct {
 }
 
 func openCatalogAssertionRegistry(registryPath string, candidates []datago.VerificationCandidate) *catalogAssertionRegistry {
-	return openCatalogAssertionRegistryWithProjection(registryPath, candidates, nil)
+	return openCatalogAssertionRegistryWithProjection(registryPath, candidates, nil, "")
 }
 
-func openCatalogAssertionRegistryWithProjection(registryPath string, candidates []datago.VerificationCandidate, projection map[catalogOperationKey]string) *catalogAssertionRegistry {
+func openCatalogAssertionRegistryWithProjection(registryPath string, candidates []datago.VerificationCandidate, projection map[catalogOperationKey]string, batchSHA string) *catalogAssertionRegistry {
 	rootPath, batchDir := catalogAssertionLayout(registryPath)
 	if rootPath == "" {
 		return nil
@@ -120,20 +120,26 @@ func openCatalogAssertionRegistryWithProjection(registryPath string, candidates 
 	registry.requiredness = registry.loadRequiredness()
 	if batchDir != "" {
 		data, err := registry.read(batchDir+"/"+catalogBatchName, 4<<20)
+		// In rotation, authenticate the exact bytes parsed below; the local
+		// release manifest cannot authenticate a per-run batch on its own.
+		if err != nil || projection != nil && (catalogScopeSHA(data) != batchSHA || !rotationStrictJSON(data, 500_000)) {
+			return registry
+		}
 		var batch catalogFreshnessBatch
-		if err != nil || preflightHealthOperationPlanManifestJSON(data) != nil ||
-			(projection != nil && !rotationStrictJSON(data, 500_000)) || json.Unmarshal(data, &batch) != nil || batch.SchemaVersion != "datapan.runtime-freshness-batch.v1" || batch.Registry != source.Path || !strings.EqualFold(batch.Snapshot.Source, source.SHA256) || !strings.EqualFold(batch.Snapshot.Operation, operations.SHA256) {
+		if preflightHealthOperationPlanManifestJSON(data) != nil || json.Unmarshal(data, &batch) != nil || batch.SchemaVersion != "datapan.runtime-freshness-batch.v1" || batch.Registry != source.Path || !strings.EqualFold(batch.Snapshot.Source, source.SHA256) || !strings.EqualFold(batch.Snapshot.Operation, operations.SHA256) {
 			return registry
 		}
 		registry.batch = &batch
 	}
+	// Operation manifests cover the entire Registry, not just this batch.
+	const operationManifestMaxTokens = 16_000_000
 	data, err := registry.readArtifact(operations, 64<<20)
 	var operationManifest struct {
 		Schema   string                         `json:"schema_version"`
 		Snapshot healthOperationPlanArtifactRef `json:"source_snapshot"`
 		Rows     []catalogManifestOperation     `json:"operations"`
 	}
-	if err != nil || json.Unmarshal(data, &operationManifest) != nil || operationManifest.Schema != "datapan.data-go-kr-operation-manifest.v1" || !catalogArtifactRefMatches(source, operationManifest.Snapshot) {
+	if err != nil || (projection != nil && !rotationStrictJSON(data, operationManifestMaxTokens)) || json.Unmarshal(data, &operationManifest) != nil || operationManifest.Schema != "datapan.data-go-kr-operation-manifest.v1" || !catalogArtifactRefMatches(source, operationManifest.Snapshot) {
 		return registry
 	}
 	wanted := make(map[catalogOperationKey]bool, len(candidates))

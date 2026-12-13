@@ -12,10 +12,12 @@ import (
 )
 
 const (
-	rotationPlanFlag        = "--rotation-plan"
-	rotationReceiptFlag     = "--rotation-receipt"
-	rotationRequestMismatch = "rotation_final_request_mismatch"
-	rotationOptionsInvalid  = "rotation_options_invalid"
+	rotationTransportUnsupported = "rotation_transport_unsupported"
+	rotationApprovalUnproven     = "rotation_approval_unproven"
+	rotationPlanFlag             = "--rotation-plan"
+	rotationReceiptFlag          = "--rotation-receipt"
+	rotationRequestMismatch      = "rotation_final_request_mismatch"
+	rotationOptionsInvalid       = "rotation_options_invalid"
 )
 
 type rotationInvocation struct {
@@ -32,7 +34,8 @@ func rotationVerifyRequested(args []string, env Env) bool {
 		return false
 	}
 	_, hasDigest := env.LookupEnv(rotationDigestEnv)
-	return hasDigest || hasAnyArg(args, rotationPlanFlag, rotationReceiptFlag)
+	_, hasBatchDigest := env.LookupEnv(rotationBatchDigestEnv)
+	return hasDigest || hasBatchDigest || hasAnyArg(args, rotationPlanFlag, rotationReceiptFlag)
 }
 
 func parseRotationInvocation(args []string) (rotationInvocation, error) {
@@ -113,13 +116,13 @@ func (a app) catalogRotationVerify(args []string, jsonOut bool) int {
 	}
 	candidates, _, err := datago.VerificationCandidates(reg, "", "", 0)
 	if err != nil || (options.Limit > 0 && options.Limit < len(candidates)) {
-		return a.rotationRejected(jsonOut, exitUsage, errRotationBinding.Error())
+		return a.rotationProofRejected(jsonOut, options.Registry, errRotationBinding)
 	}
-	assertions := openCatalogAssertionRegistryWithProjection(options.Registry, candidates, projection)
+	assertions := openCatalogAssertionRegistryWithProjection(options.Registry, candidates, projection, issued.BatchSHA)
 	defer assertions.close()
 	ops, err := bindRotationShard(options.Registry, assertions, issued, candidates)
 	if err != nil {
-		return a.rotationRejected(jsonOut, exitUsage, err.Error())
+		return a.rotationProofRejected(jsonOut, options.Registry, err)
 	}
 
 	report := datago.VerificationReport{
@@ -138,7 +141,11 @@ func (a app) catalogRotationVerify(args []string, jsonOut bool) int {
 		diagnostic, eligible := assertions.requirednessFor(candidate)
 		reason := diagnostic.SkipReason
 		resolved[i] = diagnostic.ProofSHA256 != ""
-		if ops[i].Kind == rotationDerived {
+		if !rotationSafeEndpoint(candidate.Operation.Endpoint) {
+			if reason == "" || reason == "missing_required_params" {
+				reason = rotationTransportUnsupported
+			}
+		} else if ops[i].Kind == rotationDerived {
 			if manifestOperation.Protocol != "REST" || manifestOperation.Transport.Method != http.MethodGet ||
 				!rotationDerivedEndpoint(candidate.Operation.Endpoint) || !rotationCandidateInputs(candidate, ops[i]) {
 				reason, invalidOverlay = rotationParamsRejected, true
@@ -148,13 +155,13 @@ func (a app) catalogRotationVerify(args []string, jsonOut bool) int {
 				if reason == "missing_required_params" {
 					reason = rotationParamsMissing
 				}
-				if (reason == "" || reason == rotationParamsMissing) && !rotationAutoApproved(candidate.Operation) {
-					reason = "rotation_approval_unproven"
-				}
 			}
 		}
+		if (reason == "" || reason == "missing_required_params" || reason == rotationParamsMissing) && !rotationAutoApproved(candidate.Operation) {
+			reason = rotationApprovalUnproven
+		}
 		if reason == "" && (candidate.DependencyClass != "data_go_kr_gateway" || manifestOperation.Protocol != "REST" || manifestOperation.Transport.Method != http.MethodGet) {
-			reason = "rotation_transport_unsupported"
+			reason = rotationTransportUnsupported
 		}
 		report.Results[i] = rotationResult(*candidate, reason)
 	}
@@ -181,7 +188,8 @@ func (a app) catalogRotationVerify(args []string, jsonOut bool) int {
 		}
 		authMissing = authMissing || result.Reason == "missing_auth"
 		switch result.Reason {
-		case rotationRequestMismatch, rotationParamsMissing, "rotation_request_unavailable", "rotation_approval_unproven", "rotation_transport_unsupported":
+		case rotationRequestMismatch, rotationParamsMissing, "rotation_request_unavailable", rotationApprovalUnproven, rotationTransportUnsupported,
+			"approval_required", catalogRequirednessUnavailable, catalogConditionalRequiredness:
 			blocked = true
 		}
 		receipt.Results[i] = row
@@ -196,7 +204,7 @@ func (a app) catalogRotationVerify(args []string, jsonOut bool) int {
 		return a.rotationRejected(jsonOut, exitRequest, "rotation_output_write_failed")
 	}
 	code := verificationExitCode(report.Summary, authMissing)
-	if code == exitOK && blocked {
+	if code == exitOK && (blocked || report.Summary.Skipped == report.Summary.Total) {
 		code = exitRequest
 	}
 	return a.rotationOutcome(jsonOut, code, report, "")
@@ -232,7 +240,7 @@ func (a app) executeRotationCandidate(pacer *verificationPacer, registry *catalo
 		return ""
 	}
 	if plan.Adapter != nil {
-		result.Reason = "rotation_transport_unsupported"
+		result.Reason = rotationTransportUnsupported
 		return ""
 	}
 	plan.Timeout = timeout
@@ -284,7 +292,8 @@ type rotationDispatch struct {
 // Called inside the pacing gate, immediately before the real client. A wait,
 // quota stop, or rejected final request never gets an actual-used digest.
 func (g *rotationDispatch) validate(req *http.Request) error {
-	if g.usedDigest == "" && req.URL != nil && req.Method == http.MethodGet && req.Body == nil && req.Host == req.URL.Host {
+	if g.usedDigest == "" && req.URL != nil && req.Method == http.MethodGet && req.Body == nil && req.Host == req.URL.Host &&
+		rotationSafeEndpoint(g.endpoint) && rotationSafeEndpoint(req.URL.String()) {
 		target, err := url.Parse(g.endpoint)
 		actual := *req.URL
 		actual.RawQuery, actual.ForceQuery = "", false
