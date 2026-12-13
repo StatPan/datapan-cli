@@ -84,6 +84,28 @@ type VerificationResult struct {
 	MissingParams   []string          `json:"missing_params,omitempty"`
 	BodyShape       string            `json:"body_shape,omitempty"`
 	DurationMS      int64             `json:"duration_ms,omitempty"`
+
+	IdentityKey     string                       `json:"identity_key,omitempty"`
+	ContractBinding *VerificationContractBinding `json:"contract_binding,omitempty"`
+}
+
+// VerificationContractBinding carries the Registry operation contract and the
+// producer run and plan that bound the result to it.
+type VerificationContractBinding struct {
+	SchemaVersion           string `json:"schema_version"`
+	IdentityKey             string `json:"identity_key"`
+	SourceID                string `json:"source_id"`
+	DatasetID               string `json:"dataset_id"`
+	UpstreamAPIID           string `json:"upstream_api_id"`
+	OperationKey            string `json:"operation_key"`
+	SourceIdentitySHA256    string `json:"source_identity_sha256"`
+	MethodActionSHA256      string `json:"method_action_sha256"`
+	ParameterContractSHA256 string `json:"parameter_contract_sha256"`
+	ContractSHA256          string `json:"contract_sha256"`
+	SourceSnapshotSHA256    string `json:"source_snapshot_sha256"`
+	OperationManifestSHA256 string `json:"operation_manifest_sha256"`
+	RunID                   string `json:"run_id"`
+	PlanSHA256              string `json:"plan_sha256"`
 }
 
 type VerificationCandidate struct {
