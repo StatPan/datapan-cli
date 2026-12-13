@@ -7,7 +7,7 @@ on `PATH`.
 ### Build and dependency security
 
 - Update `golang.org/x/net` to v0.62.0, `golang.org/x/sys` to v0.49.0, and `golang.org/x/text` to v0.43.0 (#215).
-- Check both release binaries for Go 1.26.10 or later, `golang.org/x/text` v0.43.0, and `golang.org/x/net` v0.62.0 or later before packaging (#215).
+- Check both release binaries for Go 1.26.10 or later, `golang.org/x/text` v0.41.0 or later, and `golang.org/x/net` v0.62.0 or later before packaging (#215).
 
 ## Health probe receipt contract
 
