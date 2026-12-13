@@ -20,7 +20,7 @@ const (
 	textModule    = "golang.org/x/text"
 	minText       = "v0.41.0"
 	netModule     = "golang.org/x/net"
-	minNet        = "v0.62.0"
+	minNet        = "v0.64.0"
 )
 
 // Accept only canonical stable releases, not prereleases, pseudo-versions,
