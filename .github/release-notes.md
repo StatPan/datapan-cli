@@ -1,12 +1,21 @@
-## Changes since v0.1.43
+## Changes since v0.1.44
 
 Datapan CLI binary archives and checksums are attached to this release. Install
 the archive for your platform, then put `datapan` (or the optional `dp` alias)
 on `PATH`.
 
-### Security
+### Catalog verification
 
-Updated Go network dependencies to address CVE-2026-97044 and CVE-2026-97047. Release binaries require golang.org/x/net v0.64.0 or newer.
+`catalog verify` defaults to serialized physical attempts per host, at least one
+second apart, including retries. It does not follow redirects. It stops per host
+on the first HTTP 429 without retry, or on data.go.kr gateway body quota signals
+(code 22, 23, 429, or quota wording), regardless of other signals. It records a
+valid `Retry-After` when present and reports counts, spacing, and the stop reason.
+In the absence of a quota signal, duplicate, mixed, conflicting, null, or malformed gateway status signals never verify and are reported as `ambiguous_result_code`. (#224)
+
+### Provider result codes
+
+For operations with a declared response assertion, `catalog verify` evaluates provider result codes against the digest-bound, typed, reviewed Registry v2 contract. No new global aliases are introduced, and observation-only assertions cannot establish success. (#223)
 
 ## Health probe receipt contract
 
