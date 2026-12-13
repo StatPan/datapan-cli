@@ -2424,10 +2424,23 @@ func (a app) downloadBytesBounded(rawURL string, maximumBytes int64) ([]byte, er
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if strings.EqualFold(req.URL.Host, "huggingface.co") && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+		category, action := "distribution_unavailable", "retry when the Hugging Face Dataset is reachable"
+		if resp.StatusCode == http.StatusNotFound {
+			category, action = "distribution_artifact_missing", "publish or select a Registry revision containing the required artifact"
+		} else if resp.StatusCode == http.StatusTooManyRequests {
+			category, action = "distribution_rate_limited", "retry after the Hugging Face rate-limit window"
+		}
+		return nil, registryDistributionError{Category: category, Action: action, Err: fmt.Errorf("download %s returned HTTP %d", rawURL, resp.StatusCode)}
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maximumBytes+1))
 	if err != nil {
 		if strings.EqualFold(req.URL.Host, "huggingface.co") {
-			return nil, registryDistributionError{Category: "distribution_interrupted", Action: "retry the immutable Hugging Face Registry download", Err: err}
+			category := "distribution_interrupted"
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+				category = "distribution_timeout"
+			}
+			return nil, registryDistributionError{Category: category, Action: "retry the immutable Hugging Face Registry download", Err: err}
 		}
 		return nil, err
 	}
@@ -2435,15 +2448,6 @@ func (a app) downloadBytesBounded(rawURL string, maximumBytes int64) ([]byte, er
 		return nil, fmt.Errorf("download exceeds its %d-byte resource ceiling", maximumBytes)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if strings.EqualFold(req.URL.Host, "huggingface.co") {
-			category, action := "distribution_unavailable", "retry when the Hugging Face Dataset is reachable"
-			if resp.StatusCode == http.StatusNotFound {
-				category, action = "distribution_artifact_missing", "publish or select a Registry revision containing the required artifact"
-			} else if resp.StatusCode == http.StatusTooManyRequests {
-				category, action = "distribution_rate_limited", "retry after the Hugging Face rate-limit window"
-			}
-			return nil, registryDistributionError{Category: category, Action: action, Err: fmt.Errorf("download %s returned HTTP %d", rawURL, resp.StatusCode)}
-		}
 		return nil, fmt.Errorf("download %s returned HTTP %d", rawURL, resp.StatusCode)
 	}
 	if resp.ContentLength > 0 && int64(len(body)) != resp.ContentLength {
