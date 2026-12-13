@@ -18,6 +18,7 @@ type VerificationReport struct {
 	Filters       *VerificationReportFilters `json:"filters,omitempty"`
 	FilteredCount int                        `json:"filtered_count"`
 	Summary       VerificationSummary        `json:"summary"`
+	Politeness    *VerificationPoliteness    `json:"politeness,omitempty"`
 	Results       []VerificationResult       `json:"results"`
 }
 

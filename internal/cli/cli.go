@@ -132,7 +132,7 @@ func (c RealHTTPClient) Do(req *http.Request) (*http.Response, error) {
 		client.Transport = newHealthPublicHTTPTransport()
 	}
 	if c.rejectRedirects {
-		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		configureSingleRequestClient(client)
 	}
 	return client.Do(req)
 }
@@ -5784,7 +5784,15 @@ func (a app) catalogVerify(args []string, jsonOut bool) int {
 	results := make([]datago.VerificationResult, 0, len(candidates))
 	authMissing := false
 	providerRegistry, _ := providers.DefaultRegistry()
+	var pacer *verificationPacer
+	var paced *verificationPacedCandidate
+	if !health {
+		pacer = newVerificationPacer(a.http, liveVerificationClock())
+		paced = &verificationPacedCandidate{pacer: pacer}
+		a.http = paced
+	}
 	for _, candidate := range candidates {
+		paced.finishCandidate(results)
 		if adapter, ok := providerRegistry.MatchHost(candidate.EndpointHost); ok && (candidate.DependencyClass == "external_endpoint" || candidate.DependencyClass == "service_root") {
 			credential, _ := a.credentialForGroup(credentialGroupForAdapter(adapter))
 			ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -5887,7 +5895,9 @@ func (a app) catalogVerify(args []string, jsonOut bool) int {
 			DurationMS:      durationMS,
 		})
 	}
+	paced.finishCandidate(results)
 	report := datago.VerificationReport{
+		Politeness:    pacer.report(),
 		GeneratedAt:   generatedAt,
 		Provider:      "data.go.kr",
 		Registry:      registryPath,
@@ -5968,6 +5978,7 @@ func (a app) catalogVerify(args []string, jsonOut bool) int {
 	fmt.Fprintf(a.stdout, "  verified: %d\n", report.Summary.Verified)
 	fmt.Fprintf(a.stdout, "  failed: %d\n", report.Summary.Failed)
 	fmt.Fprintf(a.stdout, "  skipped: %d\n", report.Summary.Skipped)
+	printVerificationPoliteness(a.stdout, report.Politeness)
 	if truncated {
 		fmt.Fprintf(a.stdout, "  output truncated to %d operations; use --limit 0 for all\n", limit)
 	}
