@@ -611,6 +611,14 @@ before adapter, probe, or provider HTTP when installed integrity, readiness, or
 consumer compatibility is blocked. JSON includes `registry_trust`. Offline
 report filtering, summary, merge, and planning remain available while blocked.
 Transport evidence redacts both raw and URL-encoded credential values.
+For the canonical Registry checkout or its runtime-freshness batch, general
+verification honors official query requiredness only when the canonical flag,
+operation identity and reviewed provenance agree. Undeclared parameters keep
+the legacy rules. A conditional group is skipped rather than guessing values.
+`--json` shows input decisions under `request_parameter_requiredness` (in the
+planner, for the first gateway batch); this preflight is not provider evidence
+and does not change either persisted v1 report. A standalone registry file
+without the proof cannot activate explicit query flags.
 Use `datapan catalog verify plan --verification REPORT` to generate the next
 bounded verification batches. The plan emits ready-to-run commands and includes
 `--exclude-input REPORT` so repeated runs grow evidence instead of rechecking

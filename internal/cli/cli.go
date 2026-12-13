@@ -5785,6 +5785,7 @@ func (a app) catalogVerify(args []string, jsonOut bool) int {
 		declaredAssertions = openCatalogAssertionRegistry(verificationTrustApp.registryPath, candidates)
 		defer declaredAssertions.close()
 	}
+	var requiredness []catalogRequirednessDiagnostic
 	generatedAt := time.Now().UTC().Format(time.RFC3339)
 	results := make([]datago.VerificationResult, 0, len(candidates))
 	authMissing := false
@@ -5798,6 +5799,20 @@ func (a app) catalogVerify(args []string, jsonOut bool) int {
 	}
 	for _, candidate := range candidates {
 		paced.finishCandidate(results)
+		var useRequiredness bool
+		if !health {
+			diagnostic, eligible := declaredAssertions.requirednessFor(&candidate)
+			if jsonOut && (len(diagnostic.Parameters) != 0 || !eligible) {
+				requiredness = append(requiredness, diagnostic)
+			}
+			if !eligible {
+				// Do not export untrusted inputs from a blocked operation.
+				candidate.Params = nil
+				results = append(results, datago.NewSkippedVerificationResult(candidate, diagnostic.SkipReason))
+				continue
+			}
+			useRequiredness = diagnostic.ProofSHA256 != ""
+		}
 		if adapter, ok := providerRegistry.MatchHost(candidate.EndpointHost); ok && (candidate.DependencyClass == "external_endpoint" || candidate.DependencyClass == "service_root") {
 			credential, _ := a.credentialForGroup(credentialGroupForAdapter(adapter))
 			ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -5837,7 +5852,11 @@ func (a app) catalogVerify(args []string, jsonOut bool) int {
 			results = append(results, datago.NewSkippedVerificationResult(candidate, "missing_auth"))
 			continue
 		}
-		plan, _, err := a.requestPlanForOperation(candidate.Spec, candidate.Operation, candidate.Params)
+		var resolved *datago.VerificationCandidate
+		if useRequiredness {
+			resolved = &candidate
+		}
+		plan, _, err := a.requestPlanWithInputs(candidate.Spec, candidate.Operation, candidate.Params, resolved)
 		if err != nil {
 			_, key, _ := a.resolveKeyValue()
 			results = append(results, datago.VerificationResult{
@@ -5957,12 +5976,16 @@ func (a app) catalogVerify(args []string, jsonOut bool) int {
 		}
 	}
 	if jsonOut {
-		if code := a.writeJSON(map[string]any{
+		payload := map[string]any{
 			"ok":             !authMissing && report.Summary.Failed == 0,
 			"output":         output,
 			"report":         report,
 			"registry_trust": registryTrust,
-		}); code != exitOK {
+		}
+		if len(requiredness) != 0 {
+			payload["request_parameter_requiredness"] = requiredness
+		}
+		if code := a.writeJSON(payload); code != exitOK {
 			return code
 		}
 		return verificationExitCode(report.Summary, authMissing)
@@ -6062,7 +6085,12 @@ func (a app) catalogVerifyPlan(args []string, jsonOut bool) int {
 		}
 		verification = &report
 	}
-	report, err := a.buildVerificationPlan(reg, registryPath, source, verificationPath, verification, organizationFilter, batchSize, limit, timeout)
+	var preview []datago.VerificationCandidate
+	var previewTarget *[]datago.VerificationCandidate
+	if jsonOut {
+		previewTarget = &preview
+	}
+	report, err := a.buildVerificationPlan(reg, registryPath, source, verificationPath, verification, organizationFilter, batchSize, limit, timeout, previewTarget)
 	if err != nil {
 		return a.fail(exitRequest, "%v", err)
 	}
@@ -6080,17 +6108,21 @@ func (a app) catalogVerifyPlan(args []string, jsonOut bool) int {
 		}
 	}
 	if jsonOut {
-		return a.writeJSON(map[string]any{
-			"ok":       true,
-			"output":   output,
-			"registry": registryPath,
-			"source":   source,
-			"report":   report,
-			"summary":  report.Summary,
-			"batches":  report.Batches,
-			"gaps":     report.Gaps,
-			"next":     report.Next,
-		})
+		payload := map[string]any{
+			"ok": true, "output": output, "registry": registryPath, "source": source,
+			"report": report, "summary": report.Summary, "batches": report.Batches, "gaps": report.Gaps, "next": report.Next,
+		}
+		if len(preview) != 0 {
+			registry := openCatalogAssertionRegistry(registryPath, preview)
+			defer registry.close()
+			diagnostics := make([]catalogRequirednessDiagnostic, 0, len(preview))
+			for _, candidate := range preview {
+				diagnostic, _ := registry.requirednessFor(&candidate)
+				diagnostics = append(diagnostics, diagnostic)
+			}
+			payload["request_parameter_requiredness"] = diagnostics
+		}
+		return a.writeJSON(payload)
 	}
 	fmt.Fprintln(a.stdout, "Verification plan")
 	if registryPath != "" {
@@ -6117,7 +6149,7 @@ func (a app) catalogVerifyPlan(args []string, jsonOut bool) int {
 	return exitOK
 }
 
-func (a app) buildVerificationPlan(reg datago.Registry, registryPath, source, verificationPath string, verification *datago.VerificationReport, organization string, batchSize, limit int, timeout time.Duration) (catalogVerificationPlanReport, error) {
+func (a app) buildVerificationPlan(reg datago.Registry, registryPath, source, verificationPath string, verification *datago.VerificationReport, organization string, batchSize, limit int, timeout time.Duration, gatewayPreview *[]datago.VerificationCandidate) (catalogVerificationPlanReport, error) {
 	organization = strings.TrimSpace(organization)
 	seen := map[string]bool{}
 	evidenceTotal := 0
@@ -6141,6 +6173,9 @@ func (a app) buildVerificationPlan(reg datago.Registry, registryPath, source, ve
 		batch := verificationPlanBatch("gateway", "", organization, "data_go_kr_gateway", len(gatewayCandidates), len(gatewayUnseen), batchSize, registryPath, verificationPath, timeout)
 		batches = append(batches, batch)
 		plannedOps += batch.PlannedOperations
+		if gatewayPreview != nil {
+			*gatewayPreview = gatewayUnseen[:batch.PlannedOperations]
+		}
 	}
 	providerRegistry, err := providers.DefaultRegistry()
 	if err != nil {
@@ -6601,7 +6636,7 @@ func (a app) writeReleaseDraft(reg datago.Registry, registryPath, previousRegist
 	if err := writeJSONFile(paths.CoveragePath, coverageReport); err != nil {
 		return a.releaseFailure(jsonOut, err)
 	}
-	verificationPlan, err := a.buildVerificationPlan(reg, paths.RegistryPath, "release", emptyIfFalse(paths.VerificationPath, verificationCopied), verificationReport, "", 10, 20, 10*time.Second)
+	verificationPlan, err := a.buildVerificationPlan(reg, paths.RegistryPath, "release", emptyIfFalse(paths.VerificationPath, verificationCopied), verificationReport, "", 10, 20, 10*time.Second, nil)
 	if err != nil {
 		return a.releaseFailure(jsonOut, err)
 	}
@@ -12878,16 +12913,29 @@ func (a app) requestPlan(ref, operation string, params map[string]string) (reque
 }
 
 func (a app) requestPlanForOperation(spec datago.Spec, op datago.Operation, params map[string]string) (requestPlan, string, error) {
+	return a.requestPlanWithInputs(spec, op, params, nil)
+}
+
+func (a app) requestPlanWithInputs(spec datago.Spec, op datago.Operation, params map[string]string, resolved *datago.VerificationCandidate) (requestPlan, string, error) {
 	if err := unsupportedOperationError(spec, op); err != nil {
 		return requestPlan{}, "", err
 	}
-	effectiveParams, missingParams := datago.VerificationParams(spec, op)
-	for k, v := range params {
-		if strings.TrimSpace(k) != "" {
-			effectiveParams[k] = v
+	var effectiveParams map[string]string
+	var missingParams []string
+	if resolved != nil {
+		effectiveParams, missingParams = resolved.Params, resolved.MissingParams
+		if resolved.SkipReason != "" || len(missingParams) != 0 {
+			return requestPlan{}, "", errors.New("catalog verification inputs are not eligible")
 		}
+	} else {
+		effectiveParams, missingParams = datago.VerificationParams(spec, op)
+		for k, v := range params {
+			if strings.TrimSpace(k) != "" {
+				effectiveParams[k] = v
+			}
+		}
+		missingParams = remainingMissingParams(missingParams, effectiveParams)
 	}
-	missingParams = remainingMissingParams(missingParams, effectiveParams)
 	u, err := parseCallableEndpoint(op.Endpoint)
 	if err != nil {
 		return requestPlan{}, "", err
@@ -12938,9 +12986,11 @@ func (a app) requestPlanForOperation(spec datago.Spec, op datago.Operation, para
 	for k, v := range effectiveParams {
 		q.Set(k, v)
 	}
-	for k, v := range op.DefaultParams {
-		if q.Get(k) == "" {
-			q.Set(k, v)
+	if resolved == nil {
+		for k, v := range op.DefaultParams {
+			if q.Get(k) == "" {
+				q.Set(k, v)
+			}
 		}
 	}
 	u.RawQuery = datago.QueryWithServiceKey(q, credential.Value)

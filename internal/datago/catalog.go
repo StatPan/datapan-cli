@@ -59,6 +59,10 @@ type Smoke struct {
 type Param struct {
 	Name  string `json:"name"`
 	Label string `json:"label,omitempty"`
+
+	required parameterFlag
+	auth     parameterFlag
+	location parameterLocation
 }
 
 type Source struct {
