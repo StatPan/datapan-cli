@@ -9435,3 +9435,64 @@ func findNodeForTest() (string, bool) {
 	}
 	return path, true
 }
+
+type failingDistributionBody struct{ err error }
+
+func (b failingDistributionBody) Read(p []byte) (int, error) {
+	return copy(p, "partial"), b.err
+}
+
+func TestHuggingFaceRegistryBodyFailureClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		status   int
+		err      error
+		short    bool
+		category string
+	}{
+		{"context deadline", 200, fmt.Errorf("body: %w", context.DeadlineExceeded), false, "distribution_timeout"},
+		{"OS deadline", 200, fmt.Errorf("body: %w", os.ErrDeadlineExceeded), false, "distribution_timeout"},
+		{"cancelled", 200, fmt.Errorf("body: %w", context.Canceled), false, "distribution_interrupted"},
+		{"unexpected EOF", 200, io.ErrUnexpectedEOF, false, "distribution_interrupted"},
+		{"short body", 200, nil, true, "distribution_interrupted"},
+		{"missing with deadline", 404, context.DeadlineExceeded, false, "distribution_artifact_missing"},
+		{"rate limit with deadline", 429, os.ErrDeadlineExceeded, false, "distribution_rate_limited"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			output := filepath.Join(t.TempDir(), "registry.json")
+			revision := strings.Repeat("a", 40)
+			requests := 0
+			client := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				requests++
+				var body io.Reader
+				switch req.URL.String() {
+				case defaultDatapanRegistryReleaseAPI:
+					body = strings.NewReader(fmt.Sprintf(`{"id":%q,"sha":%q,"siblings":[{"rfilename":%q},{"rfilename":%q}]}`, datapanRegistryHFDatasetID, revision, datapanRegistryHFManifestPath, datapanRegistryHFRegistryPath))
+				case huggingFaceResolveURL(datapanRegistryHFDatasetID, revision, datapanRegistryHFManifestPath):
+					body = strings.NewReader(fmt.Sprintf(`{"schema_version":"datapan.registry-shards.v1","source_registry_sha256":%q}`, strings.Repeat("0", 64)))
+				case huggingFaceResolveURL(datapanRegistryHFDatasetID, revision, datapanRegistryHFRegistryPath):
+					if tc.short {
+						body = strings.NewReader("short")
+					} else {
+						body = failingDistributionBody{tc.err}
+					}
+					return &http.Response{StatusCode: tc.status, ContentLength: 100, Body: io.NopCloser(body), Header: make(http.Header)}, nil
+				default:
+					t.Fatalf("unexpected URL %s", req.URL)
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(body), Header: make(http.Header)}, nil
+			})
+			code, stdout, stderr := runTest([]string{"catalog", "install", "datapan-registry", "--registry", output, "--json"}, nil, client)
+			if code != exitRequest || stderr != "" || !strings.Contains(stdout, `"category": "`+tc.category+`"`) || requests != 3 {
+				t.Fatalf("code=%d requests=%d stdout=%s stderr=%s", code, requests, stdout, stderr)
+			}
+			if _, err := os.Stat(output); !os.IsNotExist(err) {
+				t.Fatalf("failure published Registry: %v", err)
+			}
+			if _, err := os.Stat(defaultRegistryInstallProvenancePath); !os.IsNotExist(err) {
+				t.Fatalf("failure published provenance: %v", err)
+			}
+		})
+	}
+}
