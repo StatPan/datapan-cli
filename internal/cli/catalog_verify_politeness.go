@@ -263,7 +263,10 @@ func (c *verificationPacedCandidate) finishCandidate(results []datago.Verificati
 	result.Status = "failed"
 	if mark.status == 0 {
 		result.Status = "skipped"
-		c.pacer.hosts[mark.host].report.Skipped++
+		host := c.pacer.host(mark.host)
+		host.gate <- struct{}{}
+		host.report.Skipped++
+		<-host.gate
 	}
 	result.Reason, result.HTTPStatus = mark.reason, mark.status
 	result.SemanticStatus, result.ProviderStatus = "", nil
@@ -274,14 +277,23 @@ func (p *verificationPacer) report() *datago.VerificationPoliteness {
 	if p == nil {
 		return nil
 	}
-	report := &datago.VerificationPoliteness{Hosts: make([]datago.VerificationPolitenessHost, 0, len(p.hosts))}
+	p.mu.Lock()
+	hosts := make([]*verificationHost, 0, len(p.hosts))
 	for _, host := range p.hosts {
-		if host.report.Attempts == 0 && host.report.Skipped == 0 {
+		hosts = append(hosts, host)
+	}
+	p.mu.Unlock()
+	report := &datago.VerificationPoliteness{Hosts: make([]datago.VerificationPolitenessHost, 0, len(hosts))}
+	for _, host := range hosts {
+		host.gate <- struct{}{}
+		snapshot := host.report
+		<-host.gate
+		if snapshot.Attempts == 0 && snapshot.Skipped == 0 {
 			continue
 		}
-		report.Hosts = append(report.Hosts, host.report)
-		report.Attempts += host.report.Attempts
-		report.Skipped += host.report.Skipped
+		report.Hosts = append(report.Hosts, snapshot)
+		report.Attempts += snapshot.Attempts
+		report.Skipped += snapshot.Skipped
 	}
 	slices.SortFunc(report.Hosts, func(a, b datago.VerificationPolitenessHost) int { return strings.Compare(a.Host, b.Host) })
 	report.HostCount = len(report.Hosts)

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -185,6 +186,8 @@ func TestVerificationGatewayEnvelopeMixedAndNegativeControls(t *testing.T) {
 		{`{"response":{"body":{"returnReasonCode":22}}}`, verificationGatewayNone},
 		{`{"response":{"header":{"resultCode":"00"},"body":{"items":[{"returnReasonCode":22,"resultMsg":"LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR"}]}}}`, verificationGatewayNone},
 		{`<response><body><items><item><returnReasonCode>22</returnReasonCode><resultMsg>LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR</resultMsg></item></items></body></response>`, verificationGatewayNone},
+		{`{"response":{"header":{"resultCode":"C00"}}}`, verificationGatewayNone},
+		{`{"response":{"header":{"resultCode":"30","resultCode":"00","resultMsg":"LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR"}}}`, verificationGatewayQuota},
 		{`{"response":{"header":{"message":"returnReasonCode: 22"}}}`, verificationGatewayNone},
 		{`{"array":[!,`, verificationGatewayNone},
 	} {
@@ -350,8 +353,12 @@ func TestCatalogVerifyPolitenessCommand(t *testing.T) {
 		{"429 with header", quotaMessage, "3600", "3600", verifyHTTP429, verifyHTTP429, 429, 0},
 		{"JSON quota in items", jsonQuota, "", "", verifyStoppedQuota, verifyStoppedQuota, 200, 0},
 		{"XML quota in items", xmlQuota, "", "", verifyStoppedQuota, verifyStoppedQuota, 200, 0},
+		{"XML quota in header attribute", `<response><header returnReasonCode="22"><resultCode>00</resultCode></header></response>`, "", "", verifyStoppedQuota, verifyStoppedQuota, 200, 0},
 		{"quota result message", quotaMessage, "", "", verifyStoppedQuota, verifyStoppedQuota, 200, 0},
 		{"JSON mixed code 30", jsonError, "", "", verifyGatewayError, "", 200, 1000},
+		{"JSON conflicting envelope codes", `{"resultCode":"00","response":{"header":{"resultCode":"30"}}}`, "", "", verifyGatewayError, "", 200, 1000},
+		{"JSON duplicate result code", `{"response":{"header":{"resultCode":"30","resultCode":"00"}}}`, "", "", verifyGatewayError, "", 200, 1000},
+		{"XML bare item attribute not a quota signal", `<response><header><resultCode>00</resultCode></header><body><items><item returnReasonCode="22"/></items></body></response>`, "", "", "", "", 200, 1000},
 		{"XML mixed code 30", xmlError, "", "", verifyGatewayError, "", 200, 1000},
 		{"bare XML item not a quota signal", bareItem, "", "", "", "", 200, 1000},
 		{"redirect with non-429 retry-after", "private-body-value", "2", "2", "HTTP 307", "", 307, 2000},
@@ -424,5 +431,43 @@ func TestCatalogVerifyPolitenessCommand(t *testing.T) {
 				t.Fatal("gateway error or stop exposed request URL")
 			}
 		})
+	}
+}
+
+func TestVerificationPacerConcurrentSkipAccounting(t *testing.T) {
+	const endpoint = "https://provider.test/stopped"
+	var dispatched atomic.Int32
+	p := newVerificationPacer(roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		dispatched.Add(1)
+		return pacedTestResponse(429, "", ""), nil
+	}), liveVerificationClock())
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, first := pacedTestCall(t, &verificationPacedCandidate{pacer: p}, context.Background(), http.MethodGet, endpoint)
+	if first.Reason != verifyHTTP429 || first.Status != "failed" {
+		t.Fatalf("unexpected first result: %+v", first)
+	}
+	const workers, skipsPerWorker = 8, 10
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			candidate := &verificationPacedCandidate{pacer: p}
+			for range skipsPerWorker {
+				_, err := candidate.Do(req.Clone(context.Background()))
+				rows := []datago.VerificationResult{{}}
+				candidate.finishCandidate(rows)
+				if err == nil || rows[0].Status != "skipped" || rows[0].Reason != verifyHTTP429 {
+					t.Errorf("unexpected skip: %v, %+v", err, rows[0])
+				}
+				_ = p.report() // snapshot while other candidates update the counters
+			}
+		})
+	}
+	wg.Wait()
+	report := p.report()
+	if dispatched.Load() != 1 || report.Attempts != 1 || report.Skipped != workers*skipsPerWorker || report.Hosts[0].Skipped != report.Skipped {
+		t.Fatalf("bad concurrent accounting: dispatches=%d report=%+v", dispatched.Load(), report)
 	}
 }

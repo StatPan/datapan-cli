@@ -49,9 +49,10 @@ func verificationGatewayEnvelope(body []byte) verificationGatewaySignal {
 	if len(body) == 0 {
 		return verificationGatewayNone
 	}
+	var evidence verificationGatewayEvidence
 	switch body[0] {
 	case '{':
-		return verificationJSONGateway(json.NewDecoder(bytes.NewReader(body)), gatewayDocument)
+		evidence.readJSON(json.NewDecoder(bytes.NewReader(body)), gatewayDocument)
 	case '<':
 		d := xml.NewDecoder(bytes.NewReader(body))
 		for {
@@ -61,13 +62,13 @@ func verificationGatewayEnvelope(body []byte) verificationGatewaySignal {
 			}
 			if root, ok := token.(xml.StartElement); ok {
 				if node := gatewayDocument.child(root.Name.Local); node != gatewayUnrecognized {
-					return verificationXMLGateway(d, node)
+					evidence.readXML(d, root, node)
 				}
 				break
 			}
 		}
 	}
-	return verificationGatewayNone
+	return evidence.signal
 }
 
 type verificationGatewayNode int
@@ -136,63 +137,76 @@ func (n verificationGatewayNode) statusField(field string) bool {
 	return false
 }
 
-func (n verificationGatewayNode) signal(field, value string) verificationGatewaySignal {
+type verificationGatewayEvidence struct {
+	signal     verificationGatewaySignal
+	resultCode string
+}
+
+func (e *verificationGatewayEvidence) observe(n verificationGatewayNode, field, value string) {
 	value = strings.TrimSpace(value)
 	if value == verificationQuotaCode || ((field == "returnReasonCode" || field == "resultCode") && value == "22") {
-		return verificationGatewayQuota
+		e.signal = verificationGatewayQuota
+		return
 	}
-	if value == "" {
-		return verificationGatewayNone
+	if value == "" || e.signal == verificationGatewayQuota {
+		return
 	}
-	// Leave ordinary resultCode classification (including endpoint-specific
-	// success aliases) to the executor. Explicit gateway errors override it.
-	if field == "returnReasonCode" || (n == gatewayErrorHeader && field == "resultCode") {
+	switch {
+	case field == "returnReasonCode", n == gatewayErrorHeader && field == "resultCode":
 		if value != "0" && value != "00" {
-			return verificationGatewayFailure
+			e.signal = verificationGatewayFailure
 		}
-	} else if field == "errMsg" || field == "returnAuthMsg" {
-		return verificationGatewayFailure
+	case field == "errMsg", field == "returnAuthMsg":
+		e.signal = verificationGatewayFailure
+	case field == "resultCode":
+		// Delegate standalone ordinary codes to the executor, including
+		// endpoint-specific aliases. Never let one code overwrite a distinct
+		// code in a duplicate field or another recognized header.
+		code := strings.ToUpper(value)
+		switch code {
+		case "00", "0", "INFO-00", "NORMAL_SERVICE":
+			code = "00"
+		}
+		if e.resultCode != "" && e.resultCode != code {
+			e.signal = verificationGatewayFailure
+		}
+		e.resultCode = code
 	}
-	return verificationGatewayNone
 }
 
 // Read in wire order so duplicate fields cannot overwrite a gateway error.
-func verificationJSONGateway(d *json.Decoder, node verificationGatewayNode) verificationGatewaySignal {
+func (e *verificationGatewayEvidence) readJSON(d *json.Decoder, node verificationGatewayNode) {
 	start, err := d.Token()
 	if err != nil {
-		return verificationGatewayNone
+		return
 	}
-	var signal verificationGatewaySignal
 	if start == json.Delim('[') && (node == gatewayItems || node == gatewayItem) {
-		for d.More() {
+		for d.More() && e.signal != verificationGatewayQuota {
 			var value json.RawMessage
 			if d.Decode(&value) != nil {
-				break
+				return
 			}
 			if len(value) > 0 && value[0] == '{' {
-				signal = max(signal, verificationJSONGateway(json.NewDecoder(bytes.NewReader(value)), gatewayItem))
-			}
-			if signal == verificationGatewayQuota {
-				break
+				e.readJSON(json.NewDecoder(bytes.NewReader(value)), gatewayItem)
 			}
 		}
-		return signal
+		return
 	}
 	if start != json.Delim('{') {
-		return verificationGatewayNone
+		return
 	}
-	for d.More() {
+	for d.More() && e.signal != verificationGatewayQuota {
 		key, err := d.Token()
 		if err != nil {
-			break
+			return
 		}
 		field, _ := key.(string)
 		var value json.RawMessage
 		if d.Decode(&value) != nil {
-			break
+			return
 		}
 		if child := node.child(field); child != gatewayUnrecognized {
-			signal = max(signal, verificationJSONGateway(json.NewDecoder(bytes.NewReader(value)), child))
+			e.readJSON(json.NewDecoder(bytes.NewReader(value)), child)
 		} else if node.statusField(field) && len(value) > 0 {
 			var text string
 			if value[0] == '"' {
@@ -200,40 +214,37 @@ func verificationJSONGateway(d *json.Decoder, node verificationGatewayNode) veri
 			} else if (field == "resultCode" || field == "returnReasonCode") && value[0] >= '0' && value[0] <= '9' {
 				text = string(value)
 			}
-			signal = max(signal, node.signal(field, text))
-		}
-		if signal == verificationGatewayQuota {
-			break
+			e.observe(node, field, text)
 		}
 	}
-	return signal
 }
 
-func verificationXMLGateway(d *xml.Decoder, node verificationGatewayNode) verificationGatewaySignal {
-	var signal verificationGatewaySignal
-	for {
+func (e *verificationGatewayEvidence) readXML(d *xml.Decoder, start xml.StartElement, node verificationGatewayNode) {
+	for _, attr := range start.Attr {
+		if attr.Name.Space != "xmlns" && node.statusField(attr.Name.Local) {
+			e.observe(node, attr.Name.Local, attr.Value)
+		}
+	}
+	for e.signal != verificationGatewayQuota {
 		token, err := d.Token()
 		if err != nil {
-			return signal
+			return
 		}
 		switch t := token.(type) {
 		case xml.EndElement:
-			return signal
+			return
 		case xml.StartElement:
 			field := t.Name.Local
 			if node.statusField(field) {
 				var value string
 				if d.DecodeElement(&value, &t) != nil {
-					return signal
+					return
 				}
-				signal = max(signal, node.signal(field, value))
+				e.observe(node, field, value)
 			} else if child := node.child(field); child != gatewayUnrecognized {
-				signal = max(signal, verificationXMLGateway(d, child))
+				e.readXML(d, t, child)
 			} else if d.Skip() != nil {
-				return signal
-			}
-			if signal == verificationGatewayQuota {
-				return signal
+				return
 			}
 		}
 	}
