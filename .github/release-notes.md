@@ -12,6 +12,13 @@ on `PATH`.
 - Preserve optional `identity_key` and `contract_binding` fields when filtering or merging verification reports (#208). The binding records the Registry operation contract and its producer run and plan; legacy rows without these fields remain supported.
 - Bound the local BYOK response export journey (#203); add an offline end-to-end BYOK journey test (#201).
 
+### Build and dependency security
+
+The planned release build uses Go 1.26.12 and updates `golang.org/x/net` to
+v0.55.0, `golang.org/x/sys` to v0.45.0, and `golang.org/x/text` to v0.41.0.
+Before packaging, both binaries are checked for at least Go 1.26.10 and
+`golang.org/x/text` v0.41.0. These changes depend on a separate pending change.
+
 ### Documentation and release checks
 
 - Add installation and quickstart guides (#202), and update repository agent operating instructions (#198, #200).
