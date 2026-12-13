@@ -69,10 +69,10 @@ type LinkDetailEnrichmentResult struct {
 }
 
 type OpenDataListResponse struct {
-	CurrentCount int               `json:"currentCount"`
+	CurrentCount *int              `json:"currentCount"`
 	Data         []OpenDataListRow `json:"data"`
-	MatchCount   int               `json:"matchCount"`
-	Page         int               `json:"page"`
+	MatchCount   *int              `json:"matchCount"`
+	Page         *int              `json:"page"`
 	PerPage      int               `json:"perPage"`
 	TotalCount   int               `json:"totalCount"`
 }
@@ -154,8 +154,31 @@ func FetchDataGoKrOpenDataList(ctx context.Context, client HTTPClient, opts Impo
 		result.MaxPages = opts.MaxPages
 	}
 	walk := newListWalk(client)
+	// A sample or suffix does not claim to contain the entire upstream list.
+	full := opts.All && opts.Page == 1
+	filtered := opts.Query != "" || opts.Org != "" || opts.Category != ""
+	expected := -1
 	for page := opts.Page; ; page++ {
 		resp, retries, err := walk.page(ctx, opts, page)
+		if err == nil && full {
+			count := resp.TotalCount
+			if filtered && resp.MatchCount != nil {
+				count = *resp.MatchCount
+			}
+			if expected < 0 {
+				expected = count
+			}
+			switch {
+			case count != expected || (result.PagesFetched > 0 && resp.TotalCount != result.TotalCount) || count < 0 || count > resp.TotalCount:
+				err = fmt.Errorf("inconsistent list total")
+			case resp.CurrentCount != nil && *resp.CurrentCount != len(resp.Data):
+				err = fmt.Errorf("inconsistent list page count")
+			case resp.Page != nil && *resp.Page != page:
+				err = fmt.Errorf("unexpected list page")
+			case len(resp.Data) > expected-len(rows) || (len(resp.Data) == 0 && len(rows) < expected):
+				err = fmt.Errorf("incomplete or inconsistent list: expected %d rows", expected)
+			}
+		}
 		result.Retries += retries
 		if err != nil {
 			result.FailedPage = page
@@ -165,11 +188,15 @@ func FetchDataGoKrOpenDataList(ctx context.Context, client HTTPClient, opts Impo
 		result.RowsFetched += len(resp.Data)
 		result.TotalCount = resp.TotalCount
 		rows = append(rows, resp.Data...)
-		if len(resp.Data) == 0 || len(rows) >= resp.TotalCount {
+		target := resp.TotalCount
+		if full {
+			target = expected
+		}
+		if len(resp.Data) == 0 || len(rows) >= target {
 			break
 		}
 		if opts.All && result.PagesFetched >= opts.MaxPages {
-			return rows, result, fmt.Errorf("data.go.kr catalog import stopped after %d pages before reaching total_count %d; increase --max-pages", opts.MaxPages, resp.TotalCount)
+			return nil, result, fmt.Errorf("data.go.kr catalog import stopped after %d pages before reaching total_count %d; increase --max-pages", opts.MaxPages, resp.TotalCount)
 		}
 		if !opts.All && page+1 >= opts.Page+opts.Pages {
 			break

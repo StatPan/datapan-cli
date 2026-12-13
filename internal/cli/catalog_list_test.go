@@ -13,8 +13,18 @@ import (
 
 func TestCatalogListStopsWithoutPublishing(t *testing.T) {
 	for _, cmd := range []string{"import", "update"} {
-		for _, status := range []int{429, 200} {
-			t.Run(fmt.Sprintf("%s/%d", cmd, status), func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			status int
+			body   string
+			reason string
+		}{
+			{"429", 429, "private-body", "Retry-After: 17"},
+			{"quota", 200, `{"resultCode":23,"msg":"private-body"}`, "Retry-After: 17"},
+			{"premature-empty", 200, `{"data":[],"totalCount":123}`, "incomplete or inconsistent"},
+			{"changing-total", 200, `{"data":[],"totalCount":121}`, "inconsistent list total"},
+		} {
+			t.Run(cmd+"/"+tc.name, func(t *testing.T) {
 				path := filepath.Join(t.TempDir(), "registry.json")
 				const old = `[{"id":"old","title":"old","provider":"data.go.kr","operations":[]}]`
 				if err := os.WriteFile(path, []byte(old), 0600); err != nil {
@@ -35,7 +45,7 @@ func TestCatalogListStopsWithoutPublishing(t *testing.T) {
 							t.Fatalf("unexpected start: %d %v", calls, time.Since(start))
 						}
 						if calls == 122 {
-							return pacedTestResponse(status, `{"resultCode":23,"msg":"private-body"}`, "00017"), nil
+							return pacedTestResponse(tc.status, tc.body, "00017"), nil
 						}
 						return pacedTestResponse(200, fmt.Sprintf(`{"data":[{"list_id":"%d"}],"totalCount":123}`, calls), ""), nil
 					})
@@ -43,7 +53,7 @@ func TestCatalogListStopsWithoutPublishing(t *testing.T) {
 					if code != exitRequest || calls != 122 || stderr != "" || strings.Contains(out, "private") {
 						t.Fatalf("code=%d starts=%d stdout=%s stderr=%s", code, calls, out, stderr)
 					}
-					for _, want := range []string{`"ok": false`, `"failed_page": 122`, `"pages_fetched": 121`, `"retries": 0`, "Retry-After: 17", "quota"} {
+					for _, want := range []string{`"ok": false`, `"failed_page": 122`, `"pages_fetched": 121`, `"retries": 0`, `"rows_fetched": 121`, `"total_count": 123`, tc.reason} {
 						if !strings.Contains(out, want) {
 							t.Errorf("missing %s in %s", want, out)
 						}

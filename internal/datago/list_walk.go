@@ -61,8 +61,10 @@ func (w *listWalk) page(ctx context.Context, opts ImportOptions, page int) (Open
 		if err := w.wait(ctx); err != nil {
 			return OpenDataListResponse{}, max(0, attempt-1), err
 		}
-		w.next = time.Now().Add(time.Second)
 		resp, err := w.client.Do(req)
+		// DNS and TLS can delay a physical start after Do begins. Even on
+		// transport failure, its return is a conservative upper bound.
+		w.next = time.Now().Add(time.Second)
 		var payload OpenDataListResponse
 		// Honor an observed throttle even if an injected transport also reports an error.
 		if resp != nil && resp.StatusCode == http.StatusTooManyRequests {

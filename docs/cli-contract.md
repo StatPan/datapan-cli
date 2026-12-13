@@ -350,6 +350,8 @@ default `--max-pages 1000` guard so a bad upstream counter cannot loop forever.
 
 Both this command and `catalog update data-go-kr` start list requests at least
 one second apart per run, including page transitions and explicit retries.
+The next request waits at least one second after the previous HTTP call
+returns headers or fails, so slow connection setup cannot compress starts.
 They do not follow redirects or replay requests on reused connections. Longer
 linear `--retry-delay-ms` backoff and valid server retry delays still apply.
 Multi-page imports and updates default to a 30-minute overall budget; an
@@ -361,6 +363,10 @@ registry is emitted or applied. JSON failures retain `request_failed`, the
 failed page and progress counters. The error message can include a canonical
 `Retry-After` delay in seconds or HTTP date, never raw headers, provider error
 bodies or credential-bearing URLs.
+
+Full walks starting on page one also reject premature empty pages, changing
+totals, and contradictory page counts. Filtered lists use `matchCount` when
+provided. Bounded samples and walks starting later do not claim full coverage.
 
 `--enrich-link-details` may fetch data.go.kr detail pages for LINK rows whose
 list API metadata has no operation name, operation URL, or endpoint URL. It

@@ -434,6 +434,9 @@ func (e *verificationGatewayEvidence) readXML(d *xml.Decoder, start xml.StartEle
 			return
 		case xml.StartElement:
 			field := e.field(t.Name.Local)
+			if e.list && t.Name.Local == "error" && node == gatewayResponse {
+				field = "header"
+			}
 			if node.statusField(field) {
 				value, err := readVerificationXMLStatus(d, t)
 				if err != nil {
