@@ -147,6 +147,17 @@ func catalogRequirednessPointer(pointer, path, field string) bool {
 func (r *catalogAssertionRegistry) requirednessFor(candidate *datago.VerificationCandidate) (catalogRequirednessDiagnostic, bool) {
 	diagnostic := catalogRequirednessDiagnostic{DatasetID: candidate.Spec.ID, Operation: candidate.Operation.Name}
 	key, keyOK := catalogCandidateOperationKey(candidate.Spec, candidate.Operation)
+	var op catalogManifestOperation
+	var bound bool
+	if r != nil && r.provenanceBatch {
+		// A projected row cannot prove its own lack of metadata. Bind it
+		// before fallback, including when the projection stripped its key.
+		_, op, bound = r.boundOperation(candidate.Spec, candidate.Operation)
+		if r.batch == nil || !bound {
+			diagnostic.SkipReason = catalogRequirednessUnavailable
+			return diagnostic, false
+		}
+	}
 	var proof catalogRequirednessProof
 	var selected, canonicalHasFlags bool
 	if r != nil && keyOK {
@@ -165,7 +176,9 @@ func (r *catalogAssertionRegistry) requirednessFor(candidate *datago.Verificatio
 	usesMetadata := selected || canonicalHasFlags || datago.HasCatalogRequiredness(candidate.Operation) || cannotEstablishAbsence
 	var flags map[string]bool
 	if usesMetadata {
-		_, op, bound := r.boundOperation(candidate.Spec, candidate.Operation)
+		if !bound {
+			_, op, bound = r.boundOperation(candidate.Spec, candidate.Operation)
+		}
 		var valid bool
 		flags, diagnostic.Conditional, valid = proof.queryFlags()
 		if !selected || !bound || !valid || op.ID != proof.OperationID || op.Protocol != "REST" || op.Transport.Method != "GET" || candidate.DependencyClass != "data_go_kr_gateway" || r.requirednessScopes[key] == "" || r.requirednessScopes[key] != proof.Scope {

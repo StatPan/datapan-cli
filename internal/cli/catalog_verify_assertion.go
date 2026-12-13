@@ -32,6 +32,7 @@ type catalogAssertionRegistry struct {
 	operations         map[catalogOperationKey]catalogManifestOperation
 	canonical          map[catalogOperationKey]datago.Spec
 	batch              *catalogFreshnessBatch
+	provenanceBatch    bool
 	ready              bool
 	requiredness       catalogRequirednessIndex
 	requirednessScopes map[catalogOperationKey]string
@@ -84,6 +85,12 @@ func openCatalogAssertionRegistry(registryPath string, candidates []datago.Verif
 		return registry
 	}
 	registry.root = root
+	if batchDir != "" {
+		// Even an unlisted or unreadable sidecar is evidence that the shard
+		// should not be treated as an unbound legacy Registry.
+		_, err := root.Lstat(filepath.FromSlash(catalogRequirednessPath))
+		registry.provenanceBatch = !errors.Is(err, os.ErrNotExist)
+	}
 	metadata, err := registry.read("manifest.json", healthOperationPlanManifestMaxBytes)
 	if err != nil || preflightHealthReleaseManifestJSON(metadata) != nil {
 		return registry
@@ -95,6 +102,9 @@ func openCatalogAssertionRegistry(registryPath string, candidates []datago.Verif
 	registry.artifacts, err = datapanRegistryUniqueManifestArtifacts(manifest)
 	if err != nil {
 		return registry
+	}
+	if _, declared := registry.artifacts[catalogRequirednessPath]; batchDir != "" && declared {
+		registry.provenanceBatch = true
 	}
 	source := registry.artifacts[manifest.SourceRegistry]
 	operations := registry.artifacts[catalogOperationManifestPath]

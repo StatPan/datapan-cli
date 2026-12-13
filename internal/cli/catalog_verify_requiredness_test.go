@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -222,24 +223,42 @@ func TestCatalogRequirednessRegistry979RejectsChangedBatch(t *testing.T) {
 		t.Fatal("changed batch reached provider transport")
 		return nil, nil
 	})
-	args := []string{"catalog", "verify", "--registry", registry, "--ref", "15154966", "--operation", "문화_공연장 데이터 조회", "--json"}
 	tests := []struct{ name, input string }{
 		{"stripped_flags", ""},
 		{"contradictory_flag", strings.Replace(string(data), `"required": false`, `"required": true`, 1)},
+		{"missing_conditional_identity_and_parameters", ""},
+		{"wrong_conditional_identity_and_parameters", ""},
+		{"missing_conditional_source_and_parameters", ""},
+		{"missing_conditional_identity_parameters_and_plan", ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			// Mutate structurally below so the test does not depend on producer indentation.
 			changed := tc.input
-			if tc.name == "stripped_flags" {
+			dataset, operation := "15154966", "문화_공연장 데이터 조회"
+			if tc.input == "" {
 				var rows []map[string]any
 				if err := json.Unmarshal(data, &rows); err != nil {
 					t.Fatal(err)
 				}
 				for _, row := range rows {
 					for _, op := range row["operations"].([]any) {
-						for _, p := range op.(map[string]any)["request_params"].([]any) {
-							delete(p.(map[string]any), "required")
+						entry := op.(map[string]any)
+						if tc.name == "stripped_flags" {
+							for _, p := range entry["request_params"].([]any) {
+								delete(p.(map[string]any), "required")
+							}
+						} else if row["id"] == "15156866" {
+							dataset, operation = "15156866", "분리배출 장소정보 조회"
+							delete(entry, "request_params")
+							switch tc.name {
+							case "missing_conditional_source_and_parameters":
+								delete(entry, "source")
+							case "wrong_conditional_identity_and_parameters":
+								entry["source"].(map[string]any)["raw"].(map[string]any)["operation_seq"] = "65761"
+							default:
+								delete(entry["source"].(map[string]any)["raw"].(map[string]any), "operation_seq")
+							}
 						}
 					}
 				}
@@ -255,8 +274,15 @@ func TestCatalogRequirednessRegistry979RejectsChangedBatch(t *testing.T) {
 			if err := os.WriteFile(registry, []byte(changed), 0600); err != nil {
 				t.Fatal(err)
 			}
-			_, stdout, stderr := runTest(args, fakeEnv{"DATAPAN_DATA_GO_KR_KEY": catalogFixtureSecret}, noHTTP)
-			out := readRequirednessOutput(t, stdout, stderr)
+			if tc.name == "missing_conditional_identity_parameters_and_plan" {
+				if err := os.Remove(filepath.Join(sandbox, filepath.FromSlash(shard+catalogBatchName))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			args := []string{"catalog", "verify", "--registry", registry, "--ref", dataset, "--operation", operation, "--json"}
+			var stdout, stderr bytes.Buffer
+			Run(args, &stdout, &stderr, forbidCredentialLookup{t}, noHTTP)
+			out := readRequirednessOutput(t, stdout.String(), stderr.String())
 			if len(out.Report.Results) != 1 || out.Report.Results[0].Reason != catalogRequirednessUnavailable {
 				t.Fatalf("unexpected changed batch result: %v", out.Report.Results)
 			}
@@ -303,5 +329,79 @@ func TestCatalogRequirednessLegacyWire(t *testing.T) {
 	}
 	if got := fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(records, "\n")))); got != "16c4d74568925372c1d9872b6a090eb5960db4a3cdd54a35561066db923e95ef" {
 		t.Fatalf("wire changed from v0.1.45: %s", got)
+	}
+}
+
+type forbidCredentialLookup struct{ t *testing.T }
+
+func (e forbidCredentialLookup) LookupEnv(name string) (string, bool) {
+	for _, group := range credentialGroups {
+		if slices.Contains(group.EnvNames, name) {
+			e.t.Fatal("unbound producer operation reached credential lookup")
+		}
+	}
+	return "", false
+}
+
+func TestCatalogRequirednessProducerMustProveAbsence(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		provenance bool
+		mutation   string
+		blocked    bool
+	}{
+		{"bound_absent_only", true, "", false},
+		{"legacy_absent_only", false, "missing_key", false},
+		{"missing_key", true, "missing_key", true},
+		{"missing_batch_plan", true, "missing_batch_plan", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCatalogAssertionFixture(t, false)
+			if tc.provenance {
+				artifacts := f.manifest["artifacts"].([]releaseManifestArtifact)
+				f.manifest["artifacts"] = append(artifacts, releaseManifestArtifact{
+					Path: catalogRequirednessPath, Kind: "provenance", SHA256: catalogRequirednessSHA256, Bytes: 859593,
+				})
+				f.manifest["artifact_count"] = len(artifacts) + 1
+				writeCatalogFixture(t, f.root, "manifest.json", f.manifest)
+			}
+			switch tc.mutation {
+			case "missing_key":
+				data, err := os.ReadFile(f.registry)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var rows []map[string]any
+				if err := json.Unmarshal(data, &rows); err != nil {
+					t.Fatal(err)
+				}
+				entry := rows[0]["operations"].([]any)[0].(map[string]any)
+				delete(entry, "request_params")
+				delete(entry["source"].(map[string]any)["raw"].(map[string]any), "operation_seq")
+				path, err := filepath.Rel(f.root, f.registry)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeCatalogFixture(t, f.root, filepath.ToSlash(path), rows)
+			case "missing_batch_plan":
+				if err := os.Remove(filepath.Join(f.root, filepath.FromSlash(f.batchPath))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !tc.blocked {
+				result := runCatalogAssertionFixture(t, f, catalogFixturePayload("A-OK", false), http.StatusOK)
+				if result.Reason == catalogRequirednessUnavailable {
+					t.Fatal("metadata-free row did not retain the legacy request path")
+				}
+				return
+			}
+			var stdout, stderr bytes.Buffer
+			noHTTP := roundTripFunc(func(*http.Request) (*http.Response, error) { t.Fatal("batch escaped preflight"); return nil, nil })
+			Run([]string{"catalog", "verify", "--registry", f.registry, "--json"}, &stdout, &stderr, forbidCredentialLookup{t}, noHTTP)
+			out := readRequirednessOutput(t, stdout.String(), stderr.String())
+			if len(out.Report.Results) != 1 || out.Report.Results[0].Reason != catalogRequirednessUnavailable {
+				t.Fatalf("unbound producer row did not fail closed: %+v", out.Report.Results)
+			}
+		})
 	}
 }
