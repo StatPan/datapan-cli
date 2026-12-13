@@ -14,10 +14,10 @@ on `PATH`.
 
 ### Build and dependency security
 
-The planned release build uses Go 1.26.12 and updates `golang.org/x/net` to
+The release build uses Go 1.26.12 and updates `golang.org/x/net` to
 v0.55.0, `golang.org/x/sys` to v0.45.0, and `golang.org/x/text` to v0.41.0.
 Before packaging, both binaries are checked for at least Go 1.26.10 and
-`golang.org/x/text` v0.41.0. These changes depend on a separate pending change.
+`golang.org/x/text` v0.41.0.
 
 ### Documentation and release checks
 
