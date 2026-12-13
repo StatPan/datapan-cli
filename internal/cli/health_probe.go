@@ -29,13 +29,16 @@ func healthSingleRequestClient(client HTTPClient) HTTPClient {
 		c.rejectRedirects = true
 		return c
 	case *RealHTTPClient:
-		return RealHTTPClient{rejectRedirects: true}
+		if c == nil {
+			return RealHTTPClient{rejectRedirects: true}
+		}
+		return healthSingleRequestClient(*c)
 	case *http.Client:
 		if c == nil {
 			return RealHTTPClient{rejectRedirects: true}
 		}
 		copy := *c
-		copy.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		configureSingleRequestClient(&copy)
 		return &copy
 	default:
 		return client

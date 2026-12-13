@@ -123,14 +123,16 @@ func TestCatalogVerifyDeclaredProviderCodes(t *testing.T) {
 			d["source_refs"].([]any)[0].(map[string]any)["json_pointer"] = "#/response_contract/success_branches/1/documented_fields/0"
 			f.writeManifest(t)
 		}},
-		{name: "missing code", body: `{"ok":true}`, reason: "response_provider_code_unknown"},
+		// An unscoped resultMsg is itself incomplete gateway status evidence.
+		// Keep the redaction marker in ordinary data when testing missing bound codes.
+		{name: "missing code", omitBodyMarker: true, body: `{"ok":true,"bodyMarker":"body-marker local-fixture-key"}`, reason: "response_provider_code_unknown"},
 		{name: "wrong type", body: `{"ok":true,"resultCode":200}`, reason: "response_provider_code_unknown"},
 		{name: "implicit 200 rejected", body: `{"ok":true,"resultCode":"200"}`, reason: "response_provider_code_unknown"},
 		{name: "implicit C00 rejected", body: `{"ok":true,"resultCode":"C00"}`, reason: "response_provider_code_unknown"},
 		{name: "implicit 0000 rejected", body: `{"ok":true,"resultCode":"0000"}`, reason: "response_provider_code_unknown"},
 		{name: "implicit OK rejected", body: `{"ok":true,"resultCode":"OK"}`, reason: "response_provider_code_unknown"},
 		{name: "implicit 00 rejected for bound assertion", body: `{"ok":true,"resultCode":"00"}`, reason: "response_provider_code_unknown"},
-		{name: "wrong path", body: `{"ok":true,"response":{"resultCode":"PASS"}}`, reason: "response_provider_code_unknown"},
+		{name: "wrong path", omitBodyMarker: true, body: `{"ok":true,"response":{"resultCode":"PASS"},"bodyMarker":"body-marker local-fixture-key"}`, reason: "response_provider_code_unknown"},
 		{name: "wrong HTTP status", body: `{"ok":true,"resultCode":"PASS"}`, status: 503, reason: "response_status_not_accepted"},
 		{name: "duplicate payload key", body: `{"ok":false,"ok":true,"resultCode":"PASS"}`, reason: "response_payload_invalid"},
 		{name: "another operation", reason: catalogBindingUnavailable, change: func(t *testing.T, f *catalogAssertionFixture) {

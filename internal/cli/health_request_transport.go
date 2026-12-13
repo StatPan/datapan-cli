@@ -94,9 +94,10 @@ func executeHealthHTTPRequest(parent context.Context, client HTTPClient, shape h
 	defer cancel()
 	req = req.WithContext(ctx)
 
-	client = healthSingleRequestClient(client)
 	if shape.PublicTargetOnly {
 		client = healthOperationPlanHTTPClient(client)
+	} else {
+		client = healthSingleRequestClient(client)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
