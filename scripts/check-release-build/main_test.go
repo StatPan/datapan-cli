@@ -36,7 +36,8 @@ func TestValidateEvidence(t *testing.T) {
 		{"wrong command", "go1.26.12", "dp", []*debug.Module{module("v0.41.0")}, "command path"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			info := debug.BuildInfo{GoVersion: tc.goVersion, Path: commandPrefix + tc.path, Deps: tc.deps}
+			deps := append(append([]*debug.Module{}, tc.deps...), &debug.Module{Path: netModule, Version: minNet})
+			info := debug.BuildInfo{GoVersion: tc.goVersion, Path: commandPrefix + tc.path, Deps: deps}
 			out, err := json.Marshal(info)
 			if err != nil {
 				t.Fatal(err)
@@ -59,6 +60,37 @@ func TestValidateMissingOrInvalidMetadata(t *testing.T) {
 	for _, out := range []string{"", "null", "{", `{"GoVersion":42}`, `{} {}`} {
 		if _, _, err := validateEvidence([]byte(out), "dp"); err == nil {
 			t.Errorf("unexpected acceptance of %q", out)
+		}
+	}
+}
+
+func TestNetEvidence(t *testing.T) {
+	for _, command := range []string{"datapan", "dp"} {
+		for _, tc := range []struct {
+			name string
+			deps []*debug.Module
+			want string
+		}{
+			{"boundary", []*debug.Module{{Path: netModule, Version: "v0.62.0"}}, ""},
+			{"above", []*debug.Module{{Path: netModule, Version: "v0.63.0"}}, ""},
+			{"below", []*debug.Module{{Path: netModule, Version: "v0.61.9"}}, "x/net version"},
+			{"prerelease", []*debug.Module{{Path: netModule, Version: "v0.62.0-rc.1"}}, "x/net version"},
+			{"missing", nil, "missing golang.org/x/net"},
+			{"missing version", []*debug.Module{{Path: netModule}}, "x/net version"},
+			{"replaced", []*debug.Module{{Path: netModule, Version: "v0.62.0", Replace: &debug.Module{Path: "../net"}}}, "is replaced"},
+			{"duplicate", []*debug.Module{{Path: netModule, Version: "v0.62.0"}, {Path: netModule, Version: "v0.62.0"}}, "duplicate"},
+		} {
+			t.Run(command+"/"+tc.name, func(t *testing.T) {
+				deps := append([]*debug.Module{{Path: textModule, Version: minText}}, tc.deps...)
+				out, err := json.Marshal(debug.BuildInfo{GoVersion: minGo, Path: commandPrefix + command, Deps: deps})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _, err = validateEvidence(out, command)
+				if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+					t.Fatalf("error = %v, want %q", err, tc.want)
+				}
+			})
 		}
 	}
 }

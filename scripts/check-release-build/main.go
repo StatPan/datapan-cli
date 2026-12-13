@@ -19,6 +19,8 @@ const (
 	minGo         = "go1.26.10"
 	textModule    = "golang.org/x/text"
 	minText       = "v0.41.0"
+	netModule     = "golang.org/x/net"
+	minNet        = "v0.62.0"
 )
 
 // Accept only canonical stable releases, not prereleases, pseudo-versions,
@@ -37,10 +39,16 @@ func validateEvidence(evidence []byte, command string) (string, string, error) {
 		return "", "", fmt.Errorf("Go version %q must be a stable release >= %s", info.GoVersion, minGo)
 	}
 
-	var text *debug.Module
+	var text, net *debug.Module
 	for _, dep := range info.Deps {
 		if dep == nil {
 			return "", "", fmt.Errorf("invalid null dependency record")
+		}
+		if dep.Path == netModule {
+			if net != nil {
+				return "", "", fmt.Errorf("duplicate %s dependency", netModule)
+			}
+			net = dep
 		}
 		if dep.Path == textModule {
 			if text != nil {
@@ -57,6 +65,15 @@ func validateEvidence(evidence []byte, command string) (string, string, error) {
 	}
 	if !atLeastRelease(text.Version, minText, "v") {
 		return "", "", fmt.Errorf("%s version %q must be a stable release >= %s", textModule, text.Version, minText)
+	}
+	if net == nil {
+		return "", "", fmt.Errorf("missing %s dependency", netModule)
+	}
+	if net.Replace != nil {
+		return "", "", fmt.Errorf("%s dependency is replaced by %q", netModule, net.Replace.Path)
+	}
+	if !atLeastRelease(net.Version, minNet, "v") {
+		return "", "", fmt.Errorf("%s version %q must be a stable release >= %s", netModule, net.Version, minNet)
 	}
 	return info.GoVersion, text.Version, nil
 }
@@ -91,7 +108,7 @@ func checkBinary(binary, command string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("%s: verified %s and %s %s\n", binary, toolchain, textModule, text)
+	fmt.Printf("%s: verified %s, %s %s and %s >= %s\n", binary, toolchain, textModule, text, netModule, minNet)
 	return nil
 }
 
