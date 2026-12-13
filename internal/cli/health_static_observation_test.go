@@ -234,6 +234,14 @@ func TestHealthStaticUnverifiedResponsesFailClosed(t *testing.T) {
 		{"XML header-level reason", 200, strings.Replace(goodHealthStaticXML, `<header>`, `<header><returnReasonCode>30</returnReasonCode>`, 1), nil},
 		{"XML header-level error", 200, strings.Replace(goodHealthStaticXML, `<header>`, `<header><error>private-row</error>`, 1), nil},
 		{"XML header error attribute", 200, strings.Replace(goodHealthStaticXML, `<header>`, `<header returnReasonCode="30">`, 1), nil},
+		{"JSON direct body error", 200, strings.Replace(goodHealthStaticJSON, `"body":{`, `"body":{"error":"SERVICE_KEY_IS_NOT_REGISTERED_ERROR",`, 1), nil},
+		{"JSON nested body error envelope", 200, strings.Replace(goodHealthStaticJSON, `"body":{`, `"body":{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":30}},`, 1), nil},
+		{"JSON nested items error envelope", 200, strings.Replace(goodHealthStaticJSON, `[{"name":"private-row"}]`, `{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":30}}}`, 1), nil},
+		{"JSON scalar pagination error", 200, strings.Replace(goodHealthStaticJSON, `"body":{`, `"body":{"totalCount":{"error":"provider failure"},`, 1), nil},
+		{"XML direct body error", 200, strings.Replace(goodHealthStaticXML, `<body/>`, `<body><error>SERVICE_KEY_IS_NOT_REGISTERED_ERROR</error></body>`, 1), nil},
+		{"XML nested body error envelope", 200, strings.Replace(goodHealthStaticXML, `<body/>`, `<body><OpenAPI_ServiceResponse><cmmMsgHeader><returnReasonCode>30</returnReasonCode></cmmMsgHeader></OpenAPI_ServiceResponse></body>`, 1), nil},
+		{"XML nested items error envelope", 200, strings.Replace(goodHealthStaticXML, `<body/>`, `<body><items><OpenAPI_ServiceResponse><cmmMsgHeader><returnReasonCode>30</returnReasonCode></cmmMsgHeader></OpenAPI_ServiceResponse></items></body>`, 1), nil},
+		{"XML invalid pagination envelope", 200, strings.Replace(goodHealthStaticXML, `<body/>`, `<body><totalCount><error>provider failure</error></totalCount></body>`, 1), nil},
 		{"C00 XML restaurant", 200, strings.Replace(goodHealthStaticXML, `INFO-00`, `C00`, 1), nil},
 		{"row code", 200, `{"response":{"header":{},"body":{"row":{"resultCode":"00","resultMsg":"NORMAL SERVICE"}}}}`, nil},
 		{"xml row code", 200, `<response><header/><body><resultCode>00</resultCode><resultMsg>NORMAL SERVICE</resultMsg></body></response>`, nil},
@@ -275,9 +283,11 @@ func TestHealthStaticUnverifiedResponsesFailClosed(t *testing.T) {
 func TestHealthStaticProviderStatusDoesNotInspectRows(t *testing.T) {
 	jsonBody := strings.Replace(goodHealthStaticJSON, `{"name":"private-row"}`, `{"error":"row field","resultCode":"03","returnReasonCode":30}`, 1)
 	jsonBody = strings.Replace(jsonBody, `"00"`, `"info-00"`, 1)
-	xmlBody := strings.Replace(goodHealthStaticXML, `<body/>`, `<body><items><item error="row attribute"><resultCode>03</resultCode><returnReasonCode>30</returnReasonCode><error>row field</error></item></items></body>`, 1)
+	jsonBody = strings.Replace(jsonBody, `"body":{`, `"body":{"pageNo":1,"numOfRows":"1","totalCount":3,`, 1)
+	wrappedJSONBody := strings.Replace(jsonBody, `[{"error":"row field","resultCode":"03","returnReasonCode":30}]`, `{"item":{"error":"row field","resultCode":"03","returnReasonCode":30}}`, 1)
+	xmlBody := strings.Replace(goodHealthStaticXML, `<body/>`, `<body><items><item error="row attribute"><resultCode>03</resultCode><returnReasonCode>30</returnReasonCode><error>row field</error></item></items><pageNo>1</pageNo><numOfRows>1</numOfRows><totalCount>3</totalCount></body>`, 1)
 	xmlBody = strings.Replace(xmlBody, "INFO-00", "info-00", 1)
-	for name, body := range map[string]string{"JSON": jsonBody, "XML": xmlBody} {
+	for name, body := range map[string]string{"JSON": jsonBody, "JSON wrapper": wrappedJSONBody, "XML": xmlBody} {
 		t.Run(name, func(t *testing.T) {
 			if !healthStaticProviderVerified(healthHTTPResponse{StatusCode: http.StatusOK, Body: []byte(body)}, 5) {
 				t.Fatal("accepted lowercase provider code was overridden by unrelated row fields")

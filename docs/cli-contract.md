@@ -655,9 +655,10 @@ path, with `pageNo=1` and `numOfRows=1`, a 10-second deadline, and a 1 MiB
 response limit. It does not follow redirects or retry. Callers must serialize calls
 and start them at least one second apart for this host. A transport success
 alone is not verification: the CLI requires HTTP 200 and a positive provider
-status without conflicting envelope or header indicators. On positive
-provider evidence, stdout contains only
-a `datapan.health-static-observation.v1` JSON object with `schema_version`,
+status without conflicting indicators in the response wrapper, header, or
+body containers. Item rows are not interpreted as provider status. On positive
+provider evidence, stdout contains only a
+`datapan.health-static-observation.v1` JSON object with `schema_version`,
 `plan_sha256`, `shard_index`, `membership_digest`, `request_started`,
 `response_observed`, and `terminal_state`. On failure, the command exits
 nonzero with an empty stdout and a redacted diagnostic. The CLI writes no
