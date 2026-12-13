@@ -20,9 +20,8 @@ import (
 
 const (
 	verifyStartSpacing = time.Second
-	verifySustained429 = 2
 	verifyHTTP429      = "http_429"
-	verifyStopped429   = "sustained_http_429"
+	verifyGatewayError = "data_go_kr_gateway_error"
 	verifyStoppedQuota = "data_go_kr_quota_exhausted"
 	verifyWaitTimeout  = "politeness_wait_timeout"
 )
@@ -56,17 +55,16 @@ type verificationPacer struct {
 }
 
 type verificationHost struct {
-	gate        chan struct{}
-	lastStart   time.Time
-	nextStart   time.Time
-	consecutive int
-	report      datago.VerificationPolitenessHost
+	gate      chan struct{}
+	lastStart time.Time
+	nextStart time.Time
+	report    datago.VerificationPolitenessHost
 }
 
 type verificationLimitOutcome struct {
 	host   string
 	reason string
-	status int // Zero when no throttled response was received for this result.
+	status int // Zero when no limiting response was received for this result.
 }
 
 func newVerificationPacer(client HTTPClient, clock verificationClock) *verificationPacer {
@@ -113,7 +111,7 @@ func (c *verificationPacedCandidate) Do(req *http.Request) (*http.Response, erro
 	if outcome.reason != "" {
 		outcome.host = key
 		c.mu.Lock()
-		// If an adapter attempts another request after receiving a throttle,
+		// If an adapter attempts another request after receiving a limiting response,
 		// preserve the observed failure rather than upgrading it to a skip.
 		if c.mark.status == 0 {
 			c.mark = outcome
@@ -142,88 +140,68 @@ func (p *verificationPacer) do(req *http.Request, host *verificationHost) (*http
 		return nil, verificationLimitOutcome{reason: host.report.StopReason}, nil
 	}
 
-	var first429 bool
-	for {
-		if err := p.waitToStart(ctx, host.nextStart); err != nil {
-			if first429 {
-				return nil, verificationLimitOutcome{reason: verifyHTTP429, status: http.StatusTooManyRequests}, nil
-			}
-			if !host.nextStart.IsZero() && p.clock.now().Before(host.nextStart) {
-				return nil, verificationLimitOutcome{reason: verifyWaitTimeout}, err
-			}
-			return nil, verificationLimitOutcome{}, err
+	if err := p.waitToStart(ctx, host.nextStart); err != nil {
+		if !host.nextStart.IsZero() && p.clock.now().Before(host.nextStart) {
+			return nil, verificationLimitOutcome{reason: verifyWaitTimeout}, err
 		}
-		start := p.clock.now()
-		if host.report.Attempts > 0 {
-			spacing := start.Sub(host.lastStart).Milliseconds()
-			if host.report.MinStartSpacingMS == nil || spacing < *host.report.MinStartSpacingMS {
-				host.report.MinStartSpacingMS = &spacing
-			}
+		return nil, verificationLimitOutcome{}, err
+	}
+	start := p.clock.now()
+	if host.report.Attempts > 0 {
+		spacing := start.Sub(host.lastStart).Milliseconds()
+		if host.report.MinStartSpacingMS == nil || spacing < *host.report.MinStartSpacingMS {
+			host.report.MinStartSpacingMS = &spacing
 		}
-		host.lastStart = start
-		host.report.Attempts++
-		sent = true
-		resp, err := p.client.Do(req)
-		observedAt := p.clock.now()
-		// Waiting from response/error observation also covers a slow dial:
-		// dispatch timestamps alone cannot guarantee spacing on the wire.
-		host.nextStart = observedAt.Add(verifyStartSpacing)
-		if err != nil || resp == nil {
-			closeVerificationResponse(resp)
-			host.consecutive = 0
-			if first429 {
-				return nil, verificationLimitOutcome{reason: verifyHTTP429, status: http.StatusTooManyRequests}, nil
-			}
-			if err == nil {
-				err = errors.New("verification request returned no response")
-			}
-			return nil, verificationLimitOutcome{}, err
+	}
+	host.lastStart = start
+	host.report.Attempts++
+	sent = true
+	resp, err := p.client.Do(req)
+	observedAt := p.clock.now()
+	// Waiting from response/error observation also covers a slow dial:
+	// dispatch timestamps alone cannot guarantee spacing on the wire.
+	host.nextStart = observedAt.Add(verifyStartSpacing)
+	if resp == nil {
+		if err == nil {
+			err = errors.New("verification request returned no response")
 		}
-		retryAt, retryAfter := verificationRetryAt(resp.Header.Get("Retry-After"), observedAt)
-		if retryAfter != "" {
-			host.report.RetryAfter = retryAfter
+		return nil, verificationLimitOutcome{}, err
+	}
+	retryAt, retryAfter := verificationRetryAt(resp.Header.Get("Retry-After"), observedAt)
+	if retryAfter != "" {
+		host.report.RetryAfter = retryAfter
+	}
+	if retryAt.After(host.nextStart) {
+		host.nextStart = retryAt
+	}
+	status := resp.StatusCode
+	if status == http.StatusTooManyRequests {
+		host.report.HTTP429Responses = 1
+		host.report.StopReason = verifyHTTP429
+		closeVerificationResponse(resp)
+		return nil, verificationLimitOutcome{reason: verifyHTTP429, status: status}, nil
+	}
+	if err != nil {
+		closeVerificationResponse(resp)
+		return nil, verificationLimitOutcome{}, err
+	}
+	if verificationGatewayHost(host.report.Host) {
+		signal, err := inspectVerificationGateway(resp)
+		if inspectedAt := p.clock.now().Add(verifyStartSpacing); inspectedAt.After(host.nextStart) {
+			host.nextStart = inspectedAt
 		}
-		if retryAt.After(host.nextStart) {
-			host.nextStart = retryAt
-		}
-		status := resp.StatusCode
-		var quota bool
-		if verificationQuotaHost(host.report.Host) {
-			quota, err = inspectVerificationQuota(resp)
-			if inspectedAt := p.clock.now().Add(verifyStartSpacing); inspectedAt.After(host.nextStart) {
-				host.nextStart = inspectedAt
-			}
-		}
-		if status == http.StatusTooManyRequests {
-			host.report.HTTP429Responses++
-			host.consecutive++
-		} else {
-			host.consecutive = 0
-		}
-		if quota {
+		switch signal {
+		case verificationGatewayQuota:
 			host.report.StopReason = verifyStoppedQuota
-		} else if host.consecutive >= verifySustained429 {
-			host.report.StopReason = verifyStopped429
-		}
-		if host.report.StopReason != "" {
-			closeVerificationResponse(resp)
-			return nil, verificationLimitOutcome{reason: host.report.StopReason, status: status}, nil
-		}
-		if status == http.StatusTooManyRequests {
-			closeVerificationResponse(resp)
-			// Retry at most once, and only when there is no body to replay.
-			if err == nil && !first429 && (req.Method == http.MethodGet || req.Method == http.MethodHead) && (req.Body == nil || req.Body == http.NoBody) {
-				first429 = true
-				continue
-			}
-			return nil, verificationLimitOutcome{reason: verifyHTTP429, status: status}, nil
+			return nil, verificationLimitOutcome{reason: verifyStoppedQuota, status: status}, nil
+		case verificationGatewayFailure:
+			return nil, verificationLimitOutcome{reason: verifyGatewayError, status: status}, nil
 		}
 		if err != nil {
-			closeVerificationResponse(resp)
 			return nil, verificationLimitOutcome{}, err
 		}
-		return resp, verificationLimitOutcome{}, nil
 	}
+	return resp, verificationLimitOutcome{}, nil
 }
 
 func closeVerificationResponse(resp *http.Response) {

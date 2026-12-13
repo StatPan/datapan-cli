@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -43,94 +44,92 @@ func pacedTestCall(t *testing.T, paced *verificationPacedCandidate, ctx context.
 	return status, row[0]
 }
 
-func TestVerificationPacerSpacesPhysicalAttemptsAndStopsOnlyTheHost(t *testing.T) {
-	base := time.Now().Truncate(time.Second)
-	now := base
-	var starts []time.Duration
-	p := newVerificationPacer(roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		if req.URL.Hostname() == "other.test" {
-			return pacedTestResponse(200, "ok", ""), nil
-		}
-		starts = append(starts, now.Sub(base))
-		switch len(starts) {
-		case 1:
-			now = now.Add(250 * time.Millisecond) // response takes longer than dispatch
-			return pacedTestResponse(429, "private-throttle", "2"), nil
-		case 2:
-			return pacedTestResponse(429, "private-throttle", "99"), nil
-		default:
-			t.Fatal("stopped host received another physical request")
-			return nil, nil
-		}
-	}), verificationClock{now: func() time.Time { return now }, wait: func(_ context.Context, d time.Duration) error {
-		// Deliberately wake early once: the gate must recheck the clock.
-		if d > time.Second {
-			d = time.Second
-		}
-		now = now.Add(d)
-		return nil
-	}})
-	paced := &verificationPacedCandidate{pacer: p}
-	ctx := context.Background()
-	_, stop := pacedTestCall(t, paced, ctx, http.MethodGet, "https://Provider.Test:443/secret-path?serviceKey=secret-value")
-	_, blocked := pacedTestCall(t, paced, ctx, http.MethodGet, "http://provider.test.:8080/private-path")
-	other, _ := pacedTestCall(t, paced, ctx, http.MethodGet, "https://other.test/")
-	wantStarts := []time.Duration{0, 2250 * time.Millisecond}
-	if !reflect.DeepEqual(starts, wantStarts) || other != 200 || stop.Status != "failed" || stop.Reason != verifyStopped429 || stop.HTTPStatus != 429 || blocked.Status != "skipped" || blocked.Reason != verifyStopped429 {
-		t.Fatalf("starts=%v stop=%+v blocked=%+v other=%d", starts, stop, blocked, other)
-	}
-	if stop.URL != "" || stop.Params != nil || stop.BodyShape != "" || blocked.URL != "" {
-		t.Fatal("pacing failure leaked diagnostic values")
-	}
-	report := p.report()
-	host := report.Hosts[1]
-	if report.Attempts != 3 || report.HostCount != 2 || report.Skipped != 1 || host.Host != "provider.test" || host.Attempts != 2 || host.HTTP429Responses != 2 || host.RetryAfter != "99" || host.StopReason != verifyStopped429 || host.MinStartSpacingMS == nil || *host.MinStartSpacingMS != 2250 {
-		t.Fatalf("incorrect physical accounting: %+v", report)
+func TestVerificationPacerFirst429StopsOnlyTheHost(t *testing.T) {
+	for _, tc := range []struct{ method, header, wantHeader string }{
+		{http.MethodGet, "0002", "2"},
+		{http.MethodHead, "", ""},
+		{http.MethodGet, "https://example.test/?secret=abc", ""},
+	} {
+		t.Run(tc.method+"/"+tc.wantHeader+"/"+tc.header, func(t *testing.T) {
+			base := time.Now()
+			calls := 0
+			p := newVerificationPacer(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if req.URL.Hostname() == "other.test" {
+					return pacedTestResponse(200, "ok", ""), nil
+				}
+				if calls != 1 || req.Method != tc.method {
+					t.Fatalf("unexpected same-host request %d, method %s", calls, req.Method)
+				}
+				return pacedTestResponse(429, `{"response":{"header":{"resultCode":"22"}}}`, tc.header), nil
+			}), verificationClock{now: func() time.Time { return base }, wait: func(_ context.Context, d time.Duration) error {
+				t.Fatalf("stopped hosts must not wait or retry: %v", d)
+				return nil
+			}})
+			paced := &verificationPacedCandidate{pacer: p}
+			ctx := context.Background()
+			_, stop := pacedTestCall(t, paced, ctx, tc.method, "https://APIS.Data.Go.Kr:443/secret-path?serviceKey=secret-value")
+			_, blocked := pacedTestCall(t, paced, ctx, http.MethodGet, "http://apis.data.go.kr.:8080/private-path")
+			other, _ := pacedTestCall(t, paced, ctx, http.MethodGet, "https://other.test/")
+			if calls != 2 || other != 200 || stop.Status != "failed" || stop.Reason != verifyHTTP429 || stop.HTTPStatus != 429 || blocked.Status != "skipped" || blocked.Reason != verifyHTTP429 {
+				t.Fatalf("calls=%d stop=%+v blocked=%+v other=%d", calls, stop, blocked, other)
+			}
+			if stop.URL != "" || stop.Params != nil || stop.BodyShape != "" || blocked.URL != "" {
+				t.Fatal("pacing failure leaked diagnostic values")
+			}
+			report := p.report()
+			host := report.Hosts[0]
+			if report.Attempts != 2 || report.HostCount != 2 || report.Skipped != 1 || host.Host != "apis.data.go.kr" || host.Attempts != 1 || host.HTTP429Responses != 1 || host.RetryAfter != tc.wantHeader || host.StopReason != verifyHTTP429 || host.MinStartSpacingMS != nil {
+				t.Fatalf("incorrect physical accounting: %+v", report)
+			}
+		})
 	}
 }
 
-func TestVerificationPacerRetryAfterDateTimeoutAnd429Reset(t *testing.T) {
-	base := time.Now().Truncate(time.Second)
+func TestVerificationPacerRetryAfterSpacingAndDeadline(t *testing.T) {
+	base := time.Now().Add(time.Minute).Truncate(time.Second)
 	now := base
+	date := base.Add(5 * time.Second).UTC().Format(http.TimeFormat)
 	var starts []time.Duration
 	p := newVerificationPacer(roundTripFunc(func(_ *http.Request) (*http.Response, error) {
 		starts = append(starts, now.Sub(base))
 		switch len(starts) {
 		case 1:
-			return pacedTestResponse(429, "", base.Add(5*time.Second).UTC().Format(http.TimeFormat)), nil
+			return pacedTestResponse(503, "", date), nil
 		case 2:
-			return pacedTestResponse(200, "ok", "garbage-secret-url"), nil
-		case 3:
-			return pacedTestResponse(429, "", "0"), nil
+			now = now.Add(250 * time.Millisecond) // count from response, not dispatch
+			return pacedTestResponse(200, "ok", "2"), nil
 		default:
-			return pacedTestResponse(204, "", ""), nil
+			return pacedTestResponse(204, "", "garbage-secret-url"), nil
 		}
 	}), verificationClock{now: func() time.Time { return now }, wait: func(_ context.Context, d time.Duration) error {
-		now = now.Add(d)
+		// Wake early: the gate must recheck the clock instead of dispatching.
+		now = now.Add(min(d, time.Second))
 		return nil
 	}})
 	paced := &verificationPacedCandidate{pacer: p}
 	const endpoint = "https://provider.test/"
 	short, cancel := context.WithDeadline(context.Background(), base.Add(3*time.Second))
 	defer cancel()
-	_, first := pacedTestCall(t, paced, short, http.MethodGet, endpoint)
+	first, _ := pacedTestCall(t, paced, short, http.MethodGet, endpoint)
 	_, blocked := pacedTestCall(t, paced, short, http.MethodGet, endpoint)
-	if first.Status != "failed" || first.Reason != verifyHTTP429 || blocked.Status != "skipped" || blocked.Reason != verifyWaitTimeout || len(starts) != 1 || !now.Equal(base) {
-		t.Fatalf("should not call or wait beyond the deadline: first=%+v blocked=%+v starts=%v now=%v", first, blocked, starts, now.Sub(base))
+	if first != 503 || blocked.Status != "skipped" || blocked.Reason != verifyWaitTimeout || len(starts) != 1 || !now.Equal(base) || p.report().Hosts[0].RetryAfter != date {
+		t.Fatalf("should not call or wait beyond the deadline: first=%d blocked=%+v starts=%v now=%v", first, blocked, starts, now.Sub(base))
 	}
 	status, _ := pacedTestCall(t, paced, context.Background(), http.MethodGet, endpoint)
 	recovered, _ := pacedTestCall(t, paced, context.Background(), http.MethodGet, endpoint)
-	want := []time.Duration{0, 5 * time.Second, 6 * time.Second, 7 * time.Second}
-	if !reflect.DeepEqual(starts, want) || status != 200 || recovered != 204 || p.report().Hosts[0].StopReason != "" || p.report().Hosts[0].RetryAfter != "0" {
-		t.Fatalf("isolated 429 failed to recover: starts=%v ordinary=%d recovered=%d", starts, status, recovered)
+	want := []time.Duration{0, 5 * time.Second, 7250 * time.Millisecond}
+	host := p.report().Hosts[0]
+	if !reflect.DeepEqual(starts, want) || status != 200 || recovered != 204 || host.StopReason != "" || host.RetryAfter != "2" || host.MinStartSpacingMS == nil || *host.MinStartSpacingMS != 2250 || host.HTTP429Responses != 0 {
+		t.Fatalf("wrong non-429 spacing or evidence: starts=%v ordinary=%d recovered=%d report=%+v", starts, status, recovered, host)
 	}
 	for _, value := range []string{"-1", "+1", "1.5", "https://example.test/?secret=abc"} {
-		if got, _ := verificationRetryAt(value, base); !got.IsZero() {
-			t.Errorf("malformed Retry-After accepted: %v", got)
+		if got, safe := verificationRetryAt(value, base); !got.IsZero() || safe != "" {
+			t.Errorf("malformed Retry-After accepted: %v / %q", got, safe)
 		}
 	}
-	if got, _ := verificationRetryAt("10000000000000000000000000000", base); !got.After(base.Add(100 * 365 * 24 * time.Hour)) {
-		t.Errorf("overflowing Retry-After must never silently shorten: %v", got)
+	if got, safe := verificationRetryAt("10000000000000000000000000000", base); !got.After(base.Add(100*365*24*time.Hour)) || safe != "" {
+		t.Errorf("overflowing Retry-After must delay without copying raw digits: %v / %q", got, safe)
 	}
 }
 
@@ -165,28 +164,32 @@ func TestVerificationPacerSerializesHostWithoutBlockingAnother(t *testing.T) {
 	}
 }
 
-func TestVerificationQuotaEnvelopeMixedAndNegativeControls(t *testing.T) {
+func TestVerificationGatewayEnvelopeMixedAndNegativeControls(t *testing.T) {
 	for _, tc := range []struct {
 		body string
-		want bool
+		want verificationGatewaySignal
 	}{
-		{`{"response":{"header":{"resultCode":"00"}},"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":22}}}`, true},
-		{`{"response":{"header":{"resultCode":"00"},"body":{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":22}}}}}`, true},
-		{`<response><body><OpenAPI_ServiceResponse><cmmMsgHeader><returnReasonCode>22</returnReasonCode></cmmMsgHeader></OpenAPI_ServiceResponse></body></response>`, true},
-		{`{"response":{"body":{"returnReasonCode":22}}}`, false},
-		{`{"response":{"header":{"resultCode":"22","resultMsg":"LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR"}}}`, true},
-		{`{"response":{"header":{"returnReasonCode":"22","returnReasonCode":"00","resultCode":"00"}}}`, true},
-		{`{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnAuthMsg":"LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR"}}}`, true},
-		{`<response xmlns:api="urn:synthetic"><header><resultCode>00</resultCode></header><api:cmmMsgHeader><api:returnReasonCode>22</api:returnReasonCode></api:cmmMsgHeader></response>`, true},
-		{`<OpenAPI_ServiceResponse><cmmMsgHeader><returnAuthMsg>LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR</returnAuthMsg></cmmMsgHeader></OpenAPI_ServiceResponse>`, true},
-		{`{"response":{"header":{"resultCode":"22","returnReasonCode":"30"},"body":{"items":[{"returnReasonCode":22}]}}}`, false},
-		{`<response><body><items><item><returnReasonCode>22</returnReasonCode></item></items></body></response>`, false},
-		{`{"response":{"header":{"message":"returnReasonCode: 22"}}}`, false},
-		{`{"response":{"header":{"returnReasonCode":22.4}}}`, false},
-		{`{"array":[!,`, false},
+		{`{"response":{"header":{"resultCode":"00"}},"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":22}}}`, verificationGatewayQuota},
+		{`{"response":{"header":{"resultCode":"00"},"body":{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":22}}}}}`, verificationGatewayQuota},
+		{`{"response":{"body":{"items":[{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":22}}}]}}}`, verificationGatewayQuota},
+		{`<response><body><OpenAPI_ServiceResponse><cmmMsgHeader><returnReasonCode>22</returnReasonCode></cmmMsgHeader></OpenAPI_ServiceResponse></body></response>`, verificationGatewayQuota},
+		{`<response><body><items><OpenAPI_ServiceResponse><cmmMsgHeader><returnReasonCode>22</returnReasonCode></cmmMsgHeader></OpenAPI_ServiceResponse></items></body></response>`, verificationGatewayQuota},
+		{`{"response":{"header":{"resultCode":"22"}}}`, verificationGatewayQuota},
+		{`{"response":{"header":{"resultCode":"00","resultMsg":"LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR"}}}`, verificationGatewayQuota},
+		{`{"response":{"header":{"returnReasonCode":"22","returnReasonCode":"00","resultCode":"00"}}}`, verificationGatewayQuota},
+		{`{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":"30","returnAuthMsg":"LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR"}}}`, verificationGatewayQuota},
+		{`<response xmlns:api="urn:synthetic"><header><resultCode>00</resultCode></header><api:cmmMsgHeader><api:returnReasonCode>22</api:returnReasonCode></api:cmmMsgHeader></response>`, verificationGatewayQuota},
+		{`<OpenAPI_ServiceResponse><cmmMsgHeader><returnAuthMsg>LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR</returnAuthMsg></cmmMsgHeader></OpenAPI_ServiceResponse>`, verificationGatewayQuota},
+		{`{"response":{"header":{"resultCode":"00"},"body":{"items":{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":"30"}}}}}}`, verificationGatewayFailure},
+		{`<response><header><resultCode>00</resultCode></header><body><items><OpenAPI_ServiceResponse><cmmMsgHeader><returnReasonCode>30</returnReasonCode></cmmMsgHeader></OpenAPI_ServiceResponse></items></body></response>`, verificationGatewayFailure},
+		{`{"response":{"body":{"returnReasonCode":22}}}`, verificationGatewayNone},
+		{`{"response":{"header":{"resultCode":"00"},"body":{"items":[{"returnReasonCode":22,"resultMsg":"LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR"}]}}}`, verificationGatewayNone},
+		{`<response><body><items><item><returnReasonCode>22</returnReasonCode><resultMsg>LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR</resultMsg></item></items></body></response>`, verificationGatewayNone},
+		{`{"response":{"header":{"message":"returnReasonCode: 22"}}}`, verificationGatewayNone},
+		{`{"array":[!,`, verificationGatewayNone},
 	} {
-		if got := verificationQuotaEnvelope([]byte(tc.body)); got != tc.want {
-			t.Errorf("quota=%v want=%v for %s", got, tc.want, tc.body)
+		if got := verificationGatewayEnvelope([]byte(tc.body)); got != tc.want {
+			t.Errorf("signal=%v want=%v for %s", got, tc.want, tc.body)
 		}
 	}
 }
@@ -319,10 +322,107 @@ func TestCatalogVerifyPolitenessCoversAdapterProbeAndGateway(t *testing.T) {
 		t.Fatal(err)
 	}
 	report := out.Report
-	if code != exitRequest || stderr != "" || !reflect.DeepEqual(hosts, []string{"openapi.q-net.or.kr", "probe.test", "apis.data.go.kr"}) || report.Summary.Verified != 1 || report.Summary.Failed != 2 || report.Summary.Skipped != 2 || report.Results[0].Reason != verifyHTTP429 || report.Results[1].Reason != verifyWaitTimeout || report.Results[3].Reason != verifyWaitTimeout || report.Politeness.Attempts != 3 || report.Politeness.Skipped != 2 {
+	if code != exitRequest || stderr != "" || !reflect.DeepEqual(hosts, []string{"openapi.q-net.or.kr", "probe.test", "apis.data.go.kr"}) || report.Summary.Verified != 1 || report.Summary.Failed != 2 || report.Summary.Skipped != 2 || report.Results[0].Reason != verifyHTTP429 || report.Results[1].Reason != verifyHTTP429 || report.Results[3].Reason != verifyWaitTimeout || report.Politeness.Attempts != 3 || report.Politeness.Skipped != 2 {
 		t.Fatalf("adapter/probe pacing failed: exit=%d hosts=%v stdout=%s stderr=%s", code, hosts, stdout, stderr)
 	}
 	if strings.Contains(stdout, "synthetic-adapter-key") || strings.Contains(stdout, "redaction-negative-control") {
 		t.Fatal("adapter/probe report leaked provider values")
+	}
+}
+
+type verificationTestTransport func(*http.Request) (*http.Response, error)
+
+func (f verificationTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestCatalogVerifyPolitenessCommand(t *testing.T) {
+	const good = `{"response":{"header":{"resultCode":"00"}}}`
+	const quotaMessage = `{"response":{"header":{"resultCode":"00","resultMsg":"LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR"}}}`
+	const jsonQuota = `{"response":{"header":{"resultCode":"00"},"body":{"items":{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":22}}}}}}`
+	const xmlQuota = `<response><header><resultCode>00</resultCode></header><body><items><OpenAPI_ServiceResponse><cmmMsgHeader><returnReasonCode>22</returnReasonCode></cmmMsgHeader></OpenAPI_ServiceResponse></items></body></response>`
+	const jsonError = `{"response":{"header":{"resultCode":"00"},"body":{"items":{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":"30","errMsg":"private-body-value"}}}}}}`
+	const xmlError = `<response><header><resultCode>00</resultCode></header><body><items><OpenAPI_ServiceResponse><cmmMsgHeader><returnReasonCode>30</returnReasonCode><errMsg>private-body-value</errMsg></cmmMsgHeader></OpenAPI_ServiceResponse></items></body></response>`
+	const bareItem = `<response><header><resultCode>00</resultCode></header><body><items><item><returnReasonCode>22</returnReasonCode></item></items></body></response>`
+	for _, tc := range []struct {
+		name, body, retryAfter, safeHeader, rowReason, stop string
+		status, minGapMS                                    int
+	}{
+		{"429 without header", "private-body-value", "", "", verifyHTTP429, verifyHTTP429, 429, 0},
+		{"429 with header", quotaMessage, "3600", "3600", verifyHTTP429, verifyHTTP429, 429, 0},
+		{"JSON quota in items", jsonQuota, "", "", verifyStoppedQuota, verifyStoppedQuota, 200, 0},
+		{"XML quota in items", xmlQuota, "", "", verifyStoppedQuota, verifyStoppedQuota, 200, 0},
+		{"quota result message", quotaMessage, "", "", verifyStoppedQuota, verifyStoppedQuota, 200, 0},
+		{"JSON mixed code 30", jsonError, "", "", verifyGatewayError, "", 200, 1000},
+		{"XML mixed code 30", xmlError, "", "", verifyGatewayError, "", 200, 1000},
+		{"bare XML item not a quota signal", bareItem, "", "", "", "", 200, 1000},
+		{"redirect with non-429 retry-after", "private-body-value", "2", "2", "HTTP 307", "", 307, 2000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			registry := filepath.Join(t.TempDir(), "registry.json")
+			fixture := `[
+				{"id":"100","title":"first","provider":"data.go.kr","operations":[{"name":"list","endpoint":"https://api.odcloud.kr/first?private=private-query-value","request_params":[{"name":"serviceKey"}]}]},
+				{"id":"101","title":"next","provider":"data.go.kr","operations":[{"name":"list","endpoint":"https://api.odcloud.kr/next","request_params":[{"name":"serviceKey"}]}]}
+			]`
+			if err := os.WriteFile(registry, []byte(fixture), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var starts []time.Time
+			client := &http.Client{Transport: verificationTestTransport(func(req *http.Request) (*http.Response, error) {
+				starts = append(starts, time.Now())
+				wantPath := "/first"
+				if len(starts) == 2 {
+					wantPath = "/next"
+				}
+				if req.URL.Hostname() != "api.odcloud.kr" || req.URL.Path != wantPath || len(starts) > 2 {
+					return nil, fmt.Errorf("unexpected request %d or redirect target", len(starts))
+				}
+				if req.URL.Query().Get("serviceKey") != "synthetic-command-key" {
+					t.Error("missing synthetic credential")
+				}
+				if len(starts) == 2 {
+					return pacedTestResponse(200, good, ""), nil
+				}
+				resp := pacedTestResponse(tc.status, tc.body, tc.retryAfter)
+				if tc.status == 307 {
+					resp.Header.Set("Location", "https://redirect.invalid/private-location-value")
+				}
+				return resp, nil
+			})}
+			code, stdout, stderr := runTest([]string{"catalog", "verify", "--registry", registry, "--timeout", "6s", "--json"}, fakeEnv{"DATAPAN_DATA_GO_KR_KEY": "synthetic-command-key"}, client)
+			var out struct{ Report datago.VerificationReport }
+			if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+				t.Fatal(err)
+			}
+			report := out.Report
+			if len(report.Results) != 2 || report.Politeness == nil || len(report.Politeness.Hosts) != 1 || stderr != "" {
+				t.Fatalf("invalid receipt exit=%d: %s %s", code, stdout, stderr)
+			}
+			first, next, host := report.Results[0], report.Results[1], report.Politeness.Hosts[0]
+			wantExit, wantFirst, wantNext := exitOK, "verified", "verified"
+			wantAttempts, want429, wantSkipped := 2, 0, 0
+			if tc.rowReason != "" {
+				wantExit, wantFirst = exitRequest, "failed"
+			}
+			if tc.stop != "" {
+				wantAttempts, wantSkipped, wantNext = 1, 1, "skipped"
+			}
+			if tc.status == 429 {
+				want429 = 1
+			}
+			if code != wantExit || first.Status != wantFirst || first.Reason != tc.rowReason || first.HTTPStatus != tc.status || next.Status != wantNext || (tc.stop != "" && next.Reason != tc.stop) || len(starts) != wantAttempts || host.Attempts != wantAttempts || host.Skipped != wantSkipped || host.HTTP429Responses != want429 || host.StopReason != tc.stop || host.RetryAfter != tc.safeHeader {
+				t.Fatalf("wrong command behavior exit=%d calls=%d: %s", code, len(starts), stdout)
+			}
+			if tc.minGapMS > 0 && (host.MinStartSpacingMS == nil || *host.MinStartSpacingMS < int64(tc.minGapMS) || starts[1].Sub(starts[0]) < time.Duration(tc.minGapMS)*time.Millisecond) {
+				t.Fatalf("physical spacing not enforced or recorded: starts=%v host=%+v", starts, host)
+			}
+			for _, forbidden := range []string{"synthetic-command-key", "private-body-value", "private-location-value"} {
+				if strings.Contains(stdout+stderr, forbidden) {
+					t.Fatalf("report exposed %s", forbidden)
+				}
+			}
+			if (tc.stop != "" || tc.rowReason == verifyGatewayError) && (first.URL != "" || strings.Contains(stdout, "private-query-value")) {
+				t.Fatal("gateway error or stop exposed request URL")
+			}
+		})
 	}
 }
