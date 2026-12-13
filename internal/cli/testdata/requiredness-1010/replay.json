@@ -53,6 +53,30 @@
       },
       "all_false_candidates": 877,
       "approval_required": 6246
+    },
+    {
+      "sha256": "776af713079f6c8b6a413c61c1efa8fbc0213566e46c92c70ac8f2d66d41a855",
+      "schema_version": "datapan.official-request-requiredness.frozen.v1",
+      "counts": {
+        "additional_candidate": 3138,
+        "already_materialized": 231,
+        "bulk_detail_receipt_rejected": 14,
+        "conditional_requirement_review_needed": 2,
+        "historical_source_rights_explicitly_restricted": 108,
+        "inline_operation_or_capture_unverified": 27,
+        "malformed_inline_swagger": 7,
+        "no_inline_swagger": 1626,
+        "official_source_rights_not_admitted": 778,
+        "requiredness_catalogue_access_unverified": 3,
+        "requiredness_operation_identity_changed": 163,
+        "requiredness_parameter_name_ambiguous": 6,
+        "requiredness_swagger_operation_unbound": 9,
+        "swagger_endpoint_mismatch": 52,
+        "swagger_portal_request_table_conflict_or_ambiguous": 52,
+        "swagger_request_table_incomplete_or_ambiguous": 30
+      },
+      "all_false_candidates": 1479,
+      "approval_required": 6246
     }
   ],
   "rows": [

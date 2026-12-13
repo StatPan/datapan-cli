@@ -57,7 +57,7 @@ func readRequiredness1010(t *testing.T) requiredness1010Fixture {
 	for _, row := range fixture.Rows {
 		names = append(names, row.Name)
 	}
-	if !slices.Equal(names, []string{"all_false_first", "mixed", "partial", "unresolved", "all_false_second"}) || len(fixture.Snapshots) != 2 {
+	if !slices.Equal(names, []string{"all_false_first", "mixed", "partial", "unresolved", "all_false_second"}) || len(fixture.Snapshots) != 3 {
 		t.Fatal("incomplete replay fixture")
 	}
 	return fixture
@@ -145,31 +145,36 @@ func TestCatalogRequiredness1010Rotation(t *testing.T) {
 	for _, row := range loadRequiredness1010(t) {
 		t.Run(row.Name, func(t *testing.T) {
 			f := row.rotation(t)
-			code, out := runRequiredness1010Rotation(t, f)
-			if code == exitOK {
-				t.Fatalf("blocked rotation returned success: %s", out)
-			}
-			report, err := readVerificationReport(f.report)
-			var receipt rotationReceipt
-			wire, receiptErr := os.ReadFile(f.receipt)
-			if err != nil || receiptErr != nil || json.Unmarshal(wire, &receipt) != nil {
-				t.Fatalf("diagnostic report/receipt missing: %v, %v; %s", err, receiptErr, out)
-			}
-			want := "missing_required_params"
-			if row.Proof != nil {
-				want = catalogRequirednessUnavailable // Current CLI only trusts the historical proof.
-			}
-			data, err := os.ReadFile(f.report)
-			if err != nil || receipt.VerificationSHA != catalogScopeSHA(data) || receipt.PlanDigest != f.env[rotationDigestEnv] ||
-				len(report.Results) != 1 || len(receipt.Results) != 1 || report.Summary != (datago.VerificationSummary{Total: 1, Skipped: 1}) {
-				t.Fatalf("unexpected evidence: %+v; %+v", report, receipt)
-			}
-			r, delivery := report.Results[0], receipt.Results[0]
-			if r.Status != "skipped" || r.Reason != want || len(r.Params) != 0 || r.URL != "" ||
-				delivery.Dispatched || delivery.UsedParamsDigest != "" || delivery.OpID != f.wire["operations"].([]any)[0].(map[string]any)["op_id"] {
-				t.Fatalf("unexpected rotation result: %+v; %+v", r, delivery)
-			}
+			assert1010Skipped(t, f, row.Proof != nil)
 		})
+	}
+}
+
+func assert1010Skipped(t *testing.T, f *rotationFixture, flags bool) {
+	t.Helper()
+	code, out := runRequiredness1010Rotation(t, f)
+	if code == exitOK {
+		t.Fatalf("blocked rotation returned success: %s", out)
+	}
+	report, err := readVerificationReport(f.report)
+	var receipt rotationReceipt
+	wire, receiptErr := os.ReadFile(f.receipt)
+	if err != nil || receiptErr != nil || json.Unmarshal(wire, &receipt) != nil {
+		t.Fatalf("diagnostic report/receipt missing: %v, %v; %s", err, receiptErr, out)
+	}
+	want := "missing_required_params"
+	if flags {
+		want = catalogRequirednessUnavailable // Current CLI only trusts the historical proof.
+	}
+	data, err := os.ReadFile(f.report)
+	if err != nil || receipt.VerificationSHA != catalogScopeSHA(data) || receipt.PlanDigest != f.env[rotationDigestEnv] ||
+		len(report.Results) != 1 || len(receipt.Results) != 1 || report.Summary != (datago.VerificationSummary{Total: 1, Skipped: 1}) {
+		t.Fatalf("unexpected evidence: %+v; %+v", report, receipt)
+	}
+	r, delivery := report.Results[0], receipt.Results[0]
+	if r.Status != "skipped" || r.Reason != want || len(r.Params) != 0 || r.URL != "" ||
+		delivery.Dispatched || delivery.UsedParamsDigest != "" || delivery.OpID != f.wire["operations"].([]any)[0].(map[string]any)["op_id"] {
+		t.Fatalf("unexpected rotation result: %+v; %+v", r, delivery)
 	}
 }
 
@@ -336,10 +341,14 @@ func TestCatalogRequiredness1010FlagsAreNotValues(t *testing.T) {
 // Always exercise the counterfactual. Only the reviewed historical pin can
 // tolerate the known gap, and only while the real rotation stays blocked.
 // Never roll these baseline constants forward with a production pin update.
+const reviewedPath = "contracts/official-request-requiredness/49090621613.json"
+const reviewedSHA = "5145af7fb9b17fe5a7a6c3bd7b53deac5f0c2720283124bf04aab0860bab9c65"
+
+func historical1010Pin() bool {
+	return catalogRequirednessPath == reviewedPath && catalogRequirednessSHA256 == reviewedSHA && os.Getenv("DATAPAN_TEST_1010_REPIN_GATE") != "1"
+}
+
 func TestCatalogRequiredness1010RepinAcceptance(t *testing.T) {
-	const reviewedPath = "contracts/official-request-requiredness/49090621613.json"
-	const reviewedSHA = "5145af7fb9b17fe5a7a6c3bd7b53deac5f0c2720283124bf04aab0860bab9c65"
-	historical := catalogRequirednessPath == reviewedPath && catalogRequirednessSHA256 == reviewedSHA && os.Getenv("DATAPAN_TEST_1010_REPIN_GATE") != "1"
 	for _, row := range loadRequiredness1010(t) {
 		if row.Name != "all_false_first" && row.Name != "all_false_second" {
 			continue
@@ -362,11 +371,11 @@ func TestCatalogRequiredness1010RepinAcceptance(t *testing.T) {
 			}
 			row.admitProof(t, assertions, candidate)
 			diagnostic, eligible := assertions.requirednessFor(&candidate)
-			if historical && eligible && diagnostic.SkipReason == "" && candidate.SkipReason == "" && diagnostic.ProofSHA256 != "" {
+			if historical1010Pin() && eligible && diagnostic.SkipReason == "" && candidate.SkipReason == "" && diagnostic.ProofSHA256 != "" {
 				t.Log("historical pin only: flags-only admission would bypass approval; repin blocked")
 				return
 			}
-			if diagnostic.SkipReason != "approval_required" || (eligible && candidate.SkipReason != "approval_required") {
+			if eligible || diagnostic.SkipReason != "approval_required" {
 				t.Fatalf("REPIN BLOCKED: %s:%s requires manifest approval; eligible=%t diagnostic=%q candidate=%q", candidate.Spec.ID, candidate.Operation.Name, eligible, diagnostic.SkipReason, candidate.SkipReason)
 			}
 		})
@@ -432,4 +441,39 @@ func apply1010Flags(t *testing.T, op map[string]any, p catalogRequirednessProof)
 		t.Fatal("unmatched flags")
 	}
 	return allFalse
+}
+
+// Valid derived inputs clear the legacy missing-parameter reason. Consequently
+// an approval decision must deny eligibility, not merely set a transient skip.
+func TestCatalogRequiredness1010ValidDerivedOverlay(t *testing.T) {
+	row := loadRequiredness1010(t)[0]
+	assertions, c := row.preflight(t)
+	params := map[string]string{}
+	for name := range row.Proof.Parameters {
+		params[name] = "synthetic-placeholder"
+	}
+	overlay := rotationOperation{Kind: rotationDerived, Params: params}
+	control := c
+	if !rotationDerivedEndpoint(c.Operation.Endpoint) || !rotationCandidateInputs(&control, overlay) || control.SkipReason != "" {
+		t.Fatal("control overlay must clear all missing inputs")
+	}
+	f := row.rotation(t)
+	binding := f.wire["operations"].([]any)[0].(map[string]any)
+	binding["binding_kind"] = rotationDerived
+	binding["default_params"] = params
+	binding["evidence_refs"] = []string{rotationTestDigest("a"), rotationTestDigest("b")}
+	f.writePlan(t)
+	assert1010Skipped(t, f, true)
+	row.admitProof(t, assertions, c)
+	diagnostic, eligible := assertions.requirednessFor(&c)
+	if !rotationCandidateInputs(&c, overlay) {
+		t.Fatal("matched overlay was not applicable after admission")
+	}
+	if historical1010Pin() && eligible && diagnostic.SkipReason == "" && c.SkipReason == "" {
+		t.Log("known unsafe admission: derived overlay clears the candidate skip")
+		return
+	}
+	if eligible || diagnostic.SkipReason != "approval_required" {
+		t.Fatalf("REPIN BLOCKED: derived inputs must not override approval: eligible=%t reason=%q", eligible, diagnostic.SkipReason)
+	}
 }
