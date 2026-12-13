@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -6354,11 +6355,95 @@ func TestCatalogVerifyMissingAuthKeepsExitAuth(t *testing.T) {
 	}
 }
 
+func verificationContractFieldsJSON(datasetID string) string {
+	return fmt.Sprintf(`
+		"identity_key": "data_go_kr:%[1]s:1",
+		"contract_binding": {
+			"schema_version": "datapan.runtime-evidence-contract-binding.v1",
+			"identity_key": "data_go_kr:%[1]s:1",
+			"source_id": "data_go_kr",
+			"dataset_id": "%[1]s",
+			"upstream_api_id": "api-%[1]s",
+			"operation_key": "1",
+			"source_identity_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+			"method_action_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+			"parameter_contract_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+			"contract_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+			"source_snapshot_sha256": "5555555555555555555555555555555555555555555555555555555555555555",
+			"operation_manifest_sha256": "6666666666666666666666666666666666666666666666666666666666666666",
+			"run_id": "run-1",
+			"plan_sha256": "7777777777777777777777777777777777777777777777777777777777777777"
+		}`, datasetID)
+}
+
+func assertVerificationRows(t *testing.T, data []byte, rows ...string) {
+	t.Helper()
+	var report struct {
+		Results []map[string]any `json:"results"`
+	}
+	gotDecoder := json.NewDecoder(bytes.NewReader(data))
+	gotDecoder.UseNumber()
+	if err := gotDecoder.Decode(&report); err != nil {
+		t.Fatal(err)
+	}
+	var want []map[string]any
+	wantDecoder := json.NewDecoder(strings.NewReader("[" + strings.Join(rows, ",") + "]"))
+	wantDecoder.UseNumber()
+	if err := wantDecoder.Decode(&want); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(report.Results, want) {
+		t.Fatalf("unexpected verification rows\ngot: %s\nwant: %s", data, strings.Join(rows, "\n"))
+	}
+}
+
+func TestVerificationReportSchemaRejectsUnexpectedProperties(t *testing.T) {
+	schema := compileRepositorySchemaForTest(t, "datapan.verification.v1.schema.json")
+	instance, err := jsonschema.UnmarshalJSON(strings.NewReader(`{
+		"generated_at": "2026-06-24T00:00:00Z",
+		"provider": "data.go.kr",
+		"limit": 1,
+		"truncated": false,
+		"filtered_count": 1,
+		"summary": {"total": 1, "verified": 1, "failed": 0, "skipped": 0, "unknown": 0},
+		"results": [{
+			"dataset_id": "100", "title": "A", "operation": "목록", "provider": "data.go.kr",
+			"dependency_class": "data_go_kr_gateway", "status": "verified",
+			` + verificationContractFieldsJSON("100") + `
+		}]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := schema.Validate(instance); err != nil {
+		t.Fatalf("expected bound report to pass schema validation: %v", err)
+	}
+	row := instance.(map[string]any)["results"].([]any)[0].(map[string]any)
+	row["unexpected"] = true
+	if err := schema.Validate(instance); err == nil {
+		t.Fatal("schema accepted an unexpected result property")
+	}
+	delete(row, "unexpected")
+	row["contract_binding"].(map[string]any)["unexpected"] = true
+	if err := schema.Validate(instance); err == nil {
+		t.Fatal("schema accepted an unexpected binding property")
+	}
+}
+
 func TestCatalogVerifyMergeReports(t *testing.T) {
 	dir := t.TempDir()
 	first := filepath.Join(dir, "first.json")
 	second := filepath.Join(dir, "second.json")
 	output := filepath.Join(dir, "merged.json")
+	boundRow := `{
+		"dataset_id":"100","title":"A","operation":"목록","provider":"data.go.kr",
+		"endpoint_host":"api.example","dependency_class":"data_go_kr_gateway","status":"verified",
+		"verified_at":"2026-06-24T00:00:00Z","http_status":200,"semantic_status":"ok",
+		"provider_status":{"ok":true,"source":"response","code":"00"},
+		"params":{"pageNo":"1"},"body_shape":"object","duration_ms":17,
+		` + verificationContractFieldsJSON("100") + `
+	}`
+	legacyRow := `{"dataset_id":"200","title":"B","operation":"상세","provider":"epost","endpoint_host":"openapi.epost.go.kr","dependency_class":"external_endpoint","status":"skipped","reason":"epost_missing_required_params"}`
 	if err := osWriteFile(first, []byte(`{
 		"generated_at":"2026-06-24T00:00:00Z",
 		"provider":"data.go.kr",
@@ -6366,7 +6451,7 @@ func TestCatalogVerifyMergeReports(t *testing.T) {
 		"limit":1,
 		"filtered_count":1,
 		"summary":{"total":1,"verified":1,"failed":0,"skipped":0,"unknown":0},
-		"results":[{"dataset_id":"100","title":"A","operation":"목록","provider":"data.go.kr","dependency_class":"data_go_kr_gateway","status":"verified"}]
+		"results":[`+boundRow+`]
 	}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -6377,7 +6462,7 @@ func TestCatalogVerifyMergeReports(t *testing.T) {
 		"limit":1,
 		"filtered_count":1,
 		"summary":{"total":1,"verified":0,"failed":0,"skipped":1,"unknown":0},
-		"results":[{"dataset_id":"200","title":"B","operation":"상세","provider":"epost","endpoint_host":"openapi.epost.go.kr","dependency_class":"external_endpoint","status":"skipped","reason":"epost_missing_required_params"}]
+		"results":[`+legacyRow+`]
 	}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -6394,11 +6479,11 @@ func TestCatalogVerifyMergeReports(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`"filtered_count": 2`, `"dataset_id": "100"`, `"dataset_id": "200"`, `"reason": "epost_missing_required_params"`} {
-		if !strings.Contains(string(data), want) {
-			t.Fatalf("expected %q in merged report: %s", want, string(data))
-		}
+	if !strings.Contains(string(data), `"filtered_count": 2`) {
+		t.Fatalf("expected two filtered results in merged report: %s", data)
 	}
+	assertVerificationRows(t, data, boundRow, legacyRow)
+	validateSchemaBytesForTest(t, compileRepositorySchemaForTest(t, "datapan.verification.v1.schema.json"), data)
 }
 
 func TestCatalogUpdateDryRunDoesNotReplaceRegistry(t *testing.T) {
@@ -6542,6 +6627,11 @@ func TestCatalogVerifyInputWritesFilteredReport(t *testing.T) {
 	dir := t.TempDir()
 	input := dir + "/verification.json"
 	output := dir + "/failed.json"
+	failedRow := `{
+		"dataset_id": "200", "title": "실패", "operation": "목록", "provider": "data.go.kr",
+		"dependency_class": "data_go_kr_gateway", "status": "failed", "reason": "provider_error",
+		` + verificationContractFieldsJSON("200") + `
+	}`
 	if err := osWriteFile(input, []byte(`{
 		"generated_at": "2026-06-24T00:00:00Z",
 		"provider": "data.go.kr",
@@ -6551,7 +6641,7 @@ func TestCatalogVerifyInputWritesFilteredReport(t *testing.T) {
 		"summary": {"total": 2, "verified": 1, "failed": 1, "skipped": 0, "unknown": 0},
 		"results": [
 			{"dataset_id": "100", "title": "성공", "operation": "목록", "provider": "data.go.kr", "dependency_class": "data_go_kr_gateway", "status": "verified"},
-			{"dataset_id": "200", "title": "실패", "operation": "목록", "provider": "data.go.kr", "dependency_class": "data_go_kr_gateway", "status": "failed", "reason": "provider_error"}
+			`+failedRow+`
 		]
 	}`)); err != nil {
 		t.Fatal(err)
@@ -6568,15 +6658,19 @@ func TestCatalogVerifyInputWritesFilteredReport(t *testing.T) {
 		`"filters":`,
 		`"status": "failed"`,
 		`"filtered_count": 1`,
-		`"dataset_id": "200"`,
 	} {
 		if !strings.Contains(string(data), want) {
 			t.Fatalf("expected %q in filtered report: %s", want, data)
 		}
 	}
-	if strings.Contains(string(data), `"dataset_id": "100"`) {
-		t.Fatalf("filtered report included non-failed result: %s", data)
+	assertVerificationRows(t, data, failedRow)
+	var response struct {
+		Report json.RawMessage `json:"report"`
 	}
+	if err := json.Unmarshal([]byte(stdout), &response); err != nil {
+		t.Fatal(err)
+	}
+	assertVerificationRows(t, response.Report, failedRow)
 }
 
 func TestCatalogVerifySummaryRollsUpReport(t *testing.T) {
@@ -6660,6 +6754,11 @@ func TestCatalogReleaseDraftWritesLayout(t *testing.T) {
 	]`)); err != nil {
 		t.Fatal(err)
 	}
+	verificationRow := `{
+		"dataset_id": "100", "title": "기관_A", "operation": "목록", "provider": "data.go.kr",
+		"dependency_class": "external_endpoint", "status": "skipped", "reason": "external_provider_adapter_missing",
+		` + verificationContractFieldsJSON("100") + `
+	}`
 	if err := osWriteFile(verificationPath, []byte(`{
 		"generated_at": "2026-06-24T00:00:00Z",
 		"provider": "data.go.kr",
@@ -6667,15 +6766,19 @@ func TestCatalogReleaseDraftWritesLayout(t *testing.T) {
 		"truncated": false,
 		"filtered_count": 1,
 		"summary": {"total": 1, "verified": 0, "failed": 0, "skipped": 1, "unknown": 0},
-		"results": [
-			{"dataset_id": "100", "title": "기관_A", "operation": "목록", "provider": "data.go.kr", "dependency_class": "external_endpoint", "status": "skipped", "reason": "external_provider_adapter_missing"}
-		]
+		"results": [`+verificationRow+`]
 	}`)); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(paths.ReportsDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	probeRow := `{
+		"dataset_id": "999", "title": "미적응 외부", "operation": "목록", "provider": "data.go.kr",
+		"endpoint_host": "external.example", "dependency_class": "external_endpoint",
+		"status": "failed", "reason": "unadapted_probe_http_404", "http_status": 404,
+		` + verificationContractFieldsJSON("999") + `
+	}`
 	if err := osWriteFile(paths.UnadaptedProbePath, []byte(`{
 		"generated_at": "2026-06-24T00:01:00Z",
 		"provider": "data.go.kr",
@@ -6685,9 +6788,7 @@ func TestCatalogReleaseDraftWritesLayout(t *testing.T) {
 		"truncated": false,
 		"filtered_count": 1,
 		"summary": {"total": 1, "verified": 0, "failed": 1, "skipped": 0, "unknown": 0},
-		"results": [
-			{"dataset_id": "999", "title": "미적응 외부", "operation": "목록", "provider": "data.go.kr", "endpoint_host": "external.example", "dependency_class": "external_endpoint", "status": "failed", "reason": "unadapted_probe_http_404", "http_status": 404}
-		]
+		"results": [`+probeRow+`]
 	}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -6772,6 +6873,18 @@ func TestCatalogReleaseDraftWritesLayout(t *testing.T) {
 		if _, err := osReadFile(path); err != nil {
 			t.Fatalf("expected release artifact %s: %v", path, err)
 		}
+	}
+	for _, report := range []struct{ path, row string }{
+		{paths.VerificationPath, verificationRow},
+		{paths.UnadaptedProbePath, probeRow},
+	} {
+		t.Run(filepath.Base(report.path), func(t *testing.T) {
+			data, err := osReadFile(report.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertVerificationRows(t, data, report.row)
+		})
 	}
 	provenance, err := osReadFile(outputDir + "/provenance/data-go-kr.md")
 	if err != nil {
