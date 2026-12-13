@@ -4198,7 +4198,7 @@ func TestCatalogImportRequestFailureJSON(t *testing.T) {
 	}
 	for _, want := range []string{
 		`"error": "request_failed"`,
-		`HTTP 503 portal unavailable`,
+		`HTTP 503`,
 		`"failed_page": 1`,
 		`"pages_fetched": 0`,
 	} {

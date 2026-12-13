@@ -5,11 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"net/netip"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -174,7 +172,7 @@ func (p *verificationPacer) do(req *http.Request, host *verificationHost, before
 		}
 		return nil, verificationLimitOutcome{}, err
 	}
-	retryAt, retryAfter := verificationRetryAt(resp.Header.Get("Retry-After"), observedAt)
+	retryAt, retryAfter := datago.RetryAt(resp.Header.Get("Retry-After"), observedAt)
 	if retryAfter != "" {
 		host.report.RetryAfter = retryAfter
 	}
@@ -193,17 +191,17 @@ func (p *verificationPacer) do(req *http.Request, host *verificationHost, before
 		return nil, verificationLimitOutcome{}, err
 	}
 	if verificationGatewayHost(host.report.Host) {
-		signal, err := inspectVerificationGateway(resp, req.URL.String())
+		signal, err := datago.InspectVerificationGateway(resp, req.URL.String(), maxCallResponseBytes)
 		if inspectedAt := p.clock.now().Add(verifyStartSpacing); inspectedAt.After(host.nextStart) {
 			host.nextStart = inspectedAt
 		}
 		switch signal {
-		case verificationGatewayQuota:
+		case datago.GatewayQuota:
 			host.report.StopReason = verifyStoppedQuota
 			return nil, verificationLimitOutcome{reason: verifyStoppedQuota, status: status}, nil
-		case verificationGatewayAmbiguous:
+		case datago.GatewayAmbiguous:
 			return nil, verificationLimitOutcome{reason: verifyGatewayAmbiguous, status: status}, nil
-		case verificationGatewayFailure:
+		case datago.GatewayFailure:
 			return nil, verificationLimitOutcome{reason: verifyGatewayError, status: status}, nil
 		}
 		if err != nil {
@@ -236,23 +234,6 @@ func (p *verificationPacer) waitToStart(ctx context.Context, next time.Time) err
 		}
 		return nil
 	}
-}
-
-func verificationRetryAt(value string, now time.Time) (time.Time, string) {
-	value = strings.TrimSpace(value)
-	if value != "" && strings.Trim(value, "0123456789") == "" {
-		seconds, err := strconv.ParseUint(value, 10, 64)
-		if err != nil || seconds > uint64(math.MaxInt64/int64(time.Second)) {
-			// Keep the delay effective without copying unbounded digits to the report.
-			return now.Add(time.Duration(math.MaxInt64)), ""
-		}
-		return now.Add(time.Duration(seconds) * time.Second), strconv.FormatUint(seconds, 10)
-	}
-	date, err := http.ParseTime(value)
-	if err != nil {
-		return time.Time{}, ""
-	}
-	return date, date.UTC().Format(http.TimeFormat)
 }
 
 // finishCandidate replaces only pacing-affected rows, before the next candidate.
@@ -328,4 +309,9 @@ func printVerificationPoliteness(out io.Writer, report *datago.VerificationPolit
 		}
 		fmt.Fprintln(out)
 	}
+}
+
+// ODcloud is a data.go.kr gateway in the Registry dependency classifier.
+func verificationGatewayHost(host string) bool {
+	return host == "data.go.kr" || host == "api.odcloud.kr" || strings.HasSuffix(host, ".data.go.kr")
 }

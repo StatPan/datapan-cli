@@ -153,8 +153,9 @@ func FetchDataGoKrOpenDataList(ctx context.Context, client HTTPClient, opts Impo
 	if opts.All {
 		result.MaxPages = opts.MaxPages
 	}
+	walk := newListWalk(client)
 	for page := opts.Page; ; page++ {
-		resp, retries, err := fetchOpenDataListPageWithRetry(ctx, client, opts, page)
+		resp, retries, err := walk.page(ctx, opts, page)
 		result.Retries += retries
 		if err != nil {
 			result.FailedPage = page
@@ -276,26 +277,6 @@ func EnrichRegistryLinkDetailOperations(ctx context.Context, client HTTPClient, 
 	return NewRegistry(specs), result, nil
 }
 
-func fetchOpenDataListPageWithRetry(ctx context.Context, client HTTPClient, opts ImportOptions, page int) (OpenDataListResponse, int, error) {
-	var lastErr error
-	for attempt := 0; attempt <= opts.Retries; attempt++ {
-		resp, err := fetchOpenDataListPage(ctx, client, opts, page)
-		if err == nil {
-			return resp, attempt, nil
-		}
-		lastErr = err
-		if attempt >= opts.Retries {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return OpenDataListResponse{}, attempt, ctx.Err()
-		case <-time.After(opts.RetryDelay * time.Duration(attempt+1)):
-		}
-	}
-	return OpenDataListResponse{}, opts.Retries, lastErr
-}
-
 func NormalizeOpenDataRows(rows []OpenDataListRow) ([]Spec, int) {
 	byID := map[string]*Spec{}
 	operations := 0
@@ -354,10 +335,10 @@ func EncodeRegistry(w io.Writer, specs []Spec) error {
 	return enc.Encode(specs)
 }
 
-func fetchOpenDataListPage(ctx context.Context, client HTTPClient, opts ImportOptions, page int) (OpenDataListResponse, error) {
+func openDataListRequest(ctx context.Context, opts ImportOptions, page int) (*http.Request, error) {
 	u, err := url.Parse(DataGoKrOpenDataListURL)
 	if err != nil {
-		return OpenDataListResponse{}, err
+		return nil, err
 	}
 	q := u.Query()
 	q.Set("page", strconv.Itoa(page))
@@ -374,24 +355,7 @@ func fetchOpenDataListPage(ctx context.Context, client HTTPClient, opts ImportOp
 	}
 	u.RawQuery = QueryWithServiceKey(q, opts.ServiceKey)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return OpenDataListResponse{}, err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return OpenDataListResponse{}, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return OpenDataListResponse{}, fmt.Errorf("data.go.kr catalog import failed: HTTP %d %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	var payload OpenDataListResponse
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return OpenDataListResponse{}, err
-	}
-	return payload, nil
+	return http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 }
 
 func fetchLinkDetailOperationURLs(ctx context.Context, client HTTPClient, row OpenDataListRow) ([]string, error) {

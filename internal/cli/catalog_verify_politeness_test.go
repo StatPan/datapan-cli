@@ -125,11 +125,11 @@ func TestVerificationPacerRetryAfterSpacingAndDeadline(t *testing.T) {
 		t.Fatalf("wrong non-429 spacing or evidence: starts=%v ordinary=%d recovered=%d report=%+v", starts, status, recovered, host)
 	}
 	for _, value := range []string{"-1", "+1", "1.5", "https://example.test/?secret=abc"} {
-		if got, safe := verificationRetryAt(value, base); !got.IsZero() || safe != "" {
+		if got, safe := datago.RetryAt(value, base); !got.IsZero() || safe != "" {
 			t.Errorf("malformed Retry-After accepted: %v / %q", got, safe)
 		}
 	}
-	if got, safe := verificationRetryAt("10000000000000000000000000000", base); !got.After(base.Add(100*365*24*time.Hour)) || safe != "" {
+	if got, safe := datago.RetryAt("10000000000000000000000000000", base); !got.After(base.Add(100*365*24*time.Hour)) || safe != "" {
 		t.Errorf("overflowing Retry-After must delay without copying raw digits: %v / %q", got, safe)
 	}
 }
@@ -162,38 +162,6 @@ func TestVerificationPacerSerializesHostWithoutBlockingAnother(t *testing.T) {
 	close(blocked)
 	if err := <-first; err != nil || status != 200 || second.Status != "failed" || firstCount.Load() != 1 {
 		t.Fatalf("per-host gate or cancellation failed: err=%v status=%d second=%+v", err, status, second)
-	}
-}
-
-func TestVerificationGatewayEnvelopeMixedAndNegativeControls(t *testing.T) {
-	for _, tc := range []struct {
-		body string
-		want verificationGatewaySignal
-	}{
-		{`{"response":{"header":{"resultCode":"00"}},"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":22}}}`, verificationGatewayQuota},
-		{`{"response":{"header":{"resultCode":"00"},"body":{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":22}}}}}`, verificationGatewayQuota},
-		{`{"response":{"body":{"items":[{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":22}}}]}}}`, verificationGatewayQuota},
-		{`<response><body><OpenAPI_ServiceResponse><cmmMsgHeader><returnReasonCode>22</returnReasonCode></cmmMsgHeader></OpenAPI_ServiceResponse></body></response>`, verificationGatewayQuota},
-		{`<response><body><items><OpenAPI_ServiceResponse><cmmMsgHeader><returnReasonCode>22</returnReasonCode></cmmMsgHeader></OpenAPI_ServiceResponse></items></body></response>`, verificationGatewayQuota},
-		{`{"response":{"header":{"resultCode":"22"}}}`, verificationGatewayQuota},
-		{`{"response":{"header":{"resultCode":"00","resultMsg":"LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR"}}}`, verificationGatewayQuota},
-		{`{"response":{"header":{"returnReasonCode":"22","returnReasonCode":"00","resultCode":"00"}}}`, verificationGatewayQuota},
-		{`{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":"30","returnAuthMsg":"LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR"}}}`, verificationGatewayQuota},
-		{`<response xmlns:api="urn:synthetic"><header><resultCode>00</resultCode></header><api:cmmMsgHeader><api:returnReasonCode>22</api:returnReasonCode></api:cmmMsgHeader></response>`, verificationGatewayQuota},
-		{`<OpenAPI_ServiceResponse><cmmMsgHeader><returnAuthMsg>LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR</returnAuthMsg></cmmMsgHeader></OpenAPI_ServiceResponse>`, verificationGatewayQuota},
-		{`{"response":{"header":{"resultCode":"00"},"body":{"items":{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":"30"}}}}}}`, verificationGatewayAmbiguous},
-		{`<response><header><resultCode>00</resultCode></header><body><items><OpenAPI_ServiceResponse><cmmMsgHeader><returnReasonCode>30</returnReasonCode></cmmMsgHeader></OpenAPI_ServiceResponse></items></body></response>`, verificationGatewayAmbiguous},
-		{`{"response":{"body":{"returnReasonCode":22}}}`, verificationGatewayAmbiguous},
-		{`{"response":{"header":{"resultCode":"00"},"body":{"items":[{"returnReasonCode":22,"resultMsg":"LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR"}]}}}`, verificationGatewayNone},
-		{`<response><body><items><item><returnReasonCode>22</returnReasonCode><resultMsg>LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR</resultMsg></item></items></body></response>`, verificationGatewayAmbiguous},
-		{`{"response":{"header":{"resultCode":"C00"}}}`, verificationGatewayNone},
-		{`{"response":{"header":{"resultCode":"30","resultCode":"00","resultMsg":"LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR"}}}`, verificationGatewayQuota},
-		{`{"response":{"header":{"message":"returnReasonCode: 22"}}}`, verificationGatewayAmbiguous},
-		{`{"array":[!,`, verificationGatewayAmbiguous},
-	} {
-		if got := readVerificationGatewayEnvelope([]byte(tc.body)).signal(); got != tc.want {
-			t.Errorf("signal=%v want=%v for %s", got, tc.want, tc.body)
-		}
 	}
 }
 

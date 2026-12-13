@@ -347,6 +347,21 @@ combined with `--json`, because `--json` reserves stdout for one summary object.
 `--all` fetches pages until the upstream `totalCount` has been reached. `--pages
 N` remains available for bounded samples and CI smoke tests. `--all` uses a
 default `--max-pages 1000` guard so a bad upstream counter cannot loop forever.
+
+Both this command and `catalog update data-go-kr` start list requests at least
+one second apart per run, including page transitions and explicit retries.
+They do not follow redirects or replay requests on reused connections. Longer
+linear `--retry-delay-ms` backoff and valid server retry delays still apply.
+Multi-page imports and updates default to a 30-minute overall budget; an
+explicit import `--timeout` overrides it. Each list page is limited to 32 MiB.
+
+HTTP 429 or a gateway quota signal (including JSON/XML codes 22, 23, 429 or
+throttling messages) stops the walk even with `--retries 3`. No partial
+registry is emitted or applied. JSON failures retain `request_failed`, the
+failed page and progress counters. The error message can include a canonical
+`Retry-After` delay in seconds or HTTP date, never raw headers, provider error
+bodies or credential-bearing URLs.
+
 `--enrich-link-details` may fetch data.go.kr detail pages for LINK rows whose
 list API metadata has no operation name, operation URL, or endpoint URL. It
 must only materialize external 활용 links tied to data.go.kr's

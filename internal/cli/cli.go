@@ -132,7 +132,7 @@ func (c RealHTTPClient) Do(req *http.Request) (*http.Response, error) {
 		client.Transport = newHealthPublicHTTPTransport()
 	}
 	if c.rejectRedirects {
-		configureSingleRequestClient(client)
+		datago.ConfigureSingleRequestClient(client)
 	}
 	return client.Do(req)
 }
@@ -1085,6 +1085,9 @@ func (a app) catalogImport(args []string, jsonOut bool) int {
 	if err != nil {
 		return a.fail(exitUsage, "%v", err)
 	}
+	if int64(retryDelayMS) > math.MaxInt64/int64(time.Millisecond) {
+		return a.fail(exitUsage, "--retry-delay-ms exceeds the supported duration")
+	}
 	query, args, err := consumeString(args, "--query", "")
 	if err != nil {
 		return a.fail(exitUsage, "%v", err)
@@ -1107,7 +1110,7 @@ func (a app) catalogImport(args []string, jsonOut bool) int {
 	if err != nil {
 		return a.fail(exitUsage, "%v", err)
 	}
-	timeout, args, err := consumeDuration(args, "--timeout", catalogImportTimeout(enrichLinkDetails, enrichLimit))
+	timeout, args, err := consumeDuration(args, "--timeout", catalogListTimeout(all || pages > 1, enrichLinkDetails, enrichLimit))
 	if err != nil {
 		return a.fail(exitUsage, "%v", err)
 	}
@@ -1133,7 +1136,7 @@ func (a app) catalogImport(args []string, jsonOut bool) int {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	rows, result, err := datago.FetchDataGoKrOpenDataList(ctx, a.http, datago.ImportOptions{
+	rows, result, err := datago.FetchDataGoKrOpenDataList(ctx, healthSingleRequestClient(a.http), datago.ImportOptions{
 		ServiceKey: key,
 		Page:       page,
 		PerPage:    perPage,
@@ -1266,6 +1269,9 @@ func (a app) catalogUpdate(args []string, jsonOut bool) int {
 	if err != nil {
 		return a.fail(exitUsage, "%v", err)
 	}
+	if int64(retryDelayMS) > math.MaxInt64/int64(time.Millisecond) {
+		return a.fail(exitUsage, "--retry-delay-ms exceeds the supported duration")
+	}
 	enrichLimit, args, err := consumeInt(args, "--enrich-limit", 0)
 	if err != nil {
 		return a.fail(exitUsage, "%v", err)
@@ -1291,9 +1297,9 @@ func (a app) catalogUpdate(args []string, jsonOut bool) int {
 	if err != nil {
 		return a.catalogDiffFailure(jsonOut, "existing", registryPath, err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), catalogImportTimeout(enrichLinkDetails, enrichLimit))
+	ctx, cancel := context.WithTimeout(context.Background(), catalogListTimeout(true, enrichLinkDetails, enrichLimit))
 	defer cancel()
-	rows, result, err := datago.FetchDataGoKrOpenDataList(ctx, a.http, datago.ImportOptions{
+	rows, result, err := datago.FetchDataGoKrOpenDataList(ctx, healthSingleRequestClient(a.http), datago.ImportOptions{
 		ServiceKey: key,
 		Page:       1,
 		PerPage:    perPage,
@@ -1513,6 +1519,14 @@ func countRegistryOperations(specs []datago.Spec) int {
 		total += len(spec.Operations)
 	}
 	return total
+}
+
+// A full 1,000-page walk needs at least 999 seconds for pacing alone.
+func catalogListTimeout(paginated, enrich bool, limit int) time.Duration {
+	if paginated {
+		return 30 * time.Minute
+	}
+	return catalogImportTimeout(enrich, limit)
 }
 
 func catalogImportTimeout(enrichLinkDetails bool, enrichLimit int) time.Duration {
