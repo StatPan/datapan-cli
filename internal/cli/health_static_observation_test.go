@@ -221,9 +221,20 @@ func TestHealthStaticUnverifiedResponsesFailClosed(t *testing.T) {
 		err    error
 	}{
 		{"redirect", 302, "", nil}, {"http failure with success body", 403, goodHealthStaticJSON, nil},
+		{"accepted with success body", 202, goodHealthStaticJSON, nil},
+		{"partial with success body", 206, goodHealthStaticXML, nil},
 		{"empty", 200, "", nil}, {"html", 200, "<html>private-row</html>", nil},
 		{"http-only", 200, `{"response":{"header":{},"body":{}}}`, nil},
 		{"conflicting JSON envelope", 200, strings.Replace(goodHealthStaticJSON, `{"response"`, `{"error":"provider failure","response"`, 1), nil},
+		{"response-level result code", 200, strings.Replace(goodHealthStaticJSON, `"response":{`, `"response":{"resultCode":"03",`, 1), nil},
+		{"response-level error", 200, strings.Replace(goodHealthStaticJSON, `"response":{`, `"response":{"error":"private-row",`, 1), nil},
+		{"header-level return reason", 200, strings.Replace(goodHealthStaticJSON, `"header":{`, `"header":{"returnReasonCode":30,`, 1), nil},
+		{"header-level error", 200, strings.Replace(goodHealthStaticJSON, `"header":{`, `"header":{"error":"private-row",`, 1), nil},
+		{"XML response-level reason", 200, strings.Replace(goodHealthStaticXML, `<response>`, `<response><returnReasonCode>30</returnReasonCode>`, 1), nil},
+		{"XML header-level reason", 200, strings.Replace(goodHealthStaticXML, `<header>`, `<header><returnReasonCode>30</returnReasonCode>`, 1), nil},
+		{"XML header-level error", 200, strings.Replace(goodHealthStaticXML, `<header>`, `<header><error>private-row</error>`, 1), nil},
+		{"XML header error attribute", 200, strings.Replace(goodHealthStaticXML, `<header>`, `<header returnReasonCode="30">`, 1), nil},
+		{"C00 XML restaurant", 200, strings.Replace(goodHealthStaticXML, `INFO-00`, `C00`, 1), nil},
 		{"row code", 200, `{"response":{"header":{},"body":{"row":{"resultCode":"00","resultMsg":"NORMAL SERVICE"}}}}`, nil},
 		{"xml row code", 200, `<response><header/><body><resultCode>00</resultCode><resultMsg>NORMAL SERVICE</resultMsg></body></response>`, nil},
 		{"malformed xml", 200, goodHealthStaticXML + "<", nil},
@@ -248,10 +259,28 @@ func TestHealthStaticUnverifiedResponsesFailClosed(t *testing.T) {
 					Header: http.Header{"Location": {"https://private.example/"}},
 				}, nil
 			})
-			code, stdout, stderr := runTest(healthStaticArgs(reviewedHealthStaticFixture, reviewedHealthStaticDigest, 0),
+			shard := 0
+			if test.name == "C00 XML restaurant" {
+				shard = 4
+			}
+			code, stdout, stderr := runTest(healthStaticArgs(reviewedHealthStaticFixture, reviewedHealthStaticDigest, shard),
 				fakeEnv{healthStaticCredentialEnv: mockHealthStaticKey}, client)
 			if code != exitRequest || calls != 1 || stdout != "" || stderr != "health observation did not verify provider success\n" {
 				t.Fatalf("not fail-closed: %d %d %s %s", code, calls, stdout, stderr)
+			}
+		})
+	}
+}
+
+func TestHealthStaticProviderStatusDoesNotInspectRows(t *testing.T) {
+	jsonBody := strings.Replace(goodHealthStaticJSON, `{"name":"private-row"}`, `{"error":"row field","resultCode":"03","returnReasonCode":30}`, 1)
+	jsonBody = strings.Replace(jsonBody, `"00"`, `"info-00"`, 1)
+	xmlBody := strings.Replace(goodHealthStaticXML, `<body/>`, `<body><items><item error="row attribute"><resultCode>03</resultCode><returnReasonCode>30</returnReasonCode><error>row field</error></item></items></body>`, 1)
+	xmlBody = strings.Replace(xmlBody, "INFO-00", "info-00", 1)
+	for name, body := range map[string]string{"JSON": jsonBody, "XML": xmlBody} {
+		t.Run(name, func(t *testing.T) {
+			if !healthStaticProviderVerified(healthHTTPResponse{StatusCode: http.StatusOK, Body: []byte(body)}, 5) {
+				t.Fatal("accepted lowercase provider code was overridden by unrelated row fields")
 			}
 		})
 	}

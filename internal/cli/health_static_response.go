@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"encoding/xml"
+	"net/http"
 	"strings"
 	"unicode/utf8"
 )
@@ -12,7 +13,7 @@ import (
 // provider envelope's header, never a code found in an arbitrary result row.
 func healthStaticProviderVerified(response healthHTTPResponse, shard int) bool {
 	body := bytes.TrimSpace(bytes.TrimPrefix(response.Body, []byte("\xef\xbb\xbf")))
-	if response.StatusCode < 200 || response.StatusCode >= 300 || len(body) == 0 ||
+	if response.StatusCode != http.StatusOK || len(body) == 0 ||
 		strings.Contains(response.ContentType, "html") || !utf8.Valid(body) {
 		return false
 	}
@@ -25,8 +26,11 @@ func healthStaticProviderVerified(response healthHTTPResponse, shard int) bool {
 		var document map[string]json.RawMessage
 		var envelope map[string]json.RawMessage
 		var header map[string]json.RawMessage
+		// Only the reviewed envelope and header fields can provide status.
+		// Reject alternate indicators (including mixed success and error)
+		// outside the body; never inspect row fields as provider status.
 		if json.Unmarshal(body, &document) != nil || len(document) != 1 || json.Unmarshal(document["response"], &envelope) != nil ||
-			json.Unmarshal(envelope["header"], &header) != nil ||
+			len(envelope) != 2 || json.Unmarshal(envelope["header"], &header) != nil || len(header) != 2 ||
 			!bytes.HasPrefix(bytes.TrimSpace(envelope["body"]), []byte{'{'}) ||
 			json.Unmarshal(header["resultMsg"], &message) != nil {
 			return false
@@ -52,7 +56,7 @@ func healthStaticProviderVerified(response healthHTTPResponse, shard int) bool {
 	default:
 		return false
 	}
-	switch strings.TrimSpace(code) {
+	switch strings.ToUpper(strings.TrimSpace(code)) {
 	case "00", "0", "INFO-00", "NORMAL_SERVICE":
 		return true
 	case "C00":
@@ -70,9 +74,14 @@ func healthStaticXMLHeader(body []byte) (code, message string, ok bool) {
 	}
 	root := xml.Name{Local: "response"}
 	header := xml.Name{Local: "header"}
-	if len(healthXMLSelect(doc, []xml.Name{root, header}, nil)) != 1 ||
+	headers := healthXMLSelect(doc, []xml.Name{root, header}, nil)
+	if len(headers) != 1 ||
 		len(healthXMLSelect(doc, []xml.Name{root, {Local: "body"}}, nil)) != 1 ||
-		len(doc.Nodes[doc.Root].Children) != 2 || len(bytes.TrimSpace(doc.Nodes[doc.Root].Text)) != 0 {
+		doc.Nodes[doc.Root].HasAttributes || len(doc.Nodes[doc.Root].Children) != 2 || len(bytes.TrimSpace(doc.Nodes[doc.Root].Text)) != 0 {
+		return "", "", false
+	}
+	headerNode := doc.Nodes[headers[0]]
+	if headerNode.HasAttributes || len(headerNode.Children) != 2 || len(bytes.TrimSpace(headerNode.Text)) != 0 {
 		return "", "", false
 	}
 	text := func(field string) (string, bool) {
@@ -81,7 +90,7 @@ func healthStaticXMLHeader(body []byte) (code, message string, ok bool) {
 			return "", false
 		}
 		node := doc.Nodes[matches[0]]
-		if len(node.Children) != 0 || len(node.Text) > 256 {
+		if node.HasAttributes || len(node.Children) != 0 || len(node.Text) > 256 {
 			return "", false
 		}
 		return string(node.Text), true
