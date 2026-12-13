@@ -11,14 +11,11 @@ second apart, including retries. It does not follow redirects. It stops per host
 on the first HTTP 429 without retry, or on data.go.kr gateway body quota signals
 (code 22, 23, 429, or quota wording), regardless of other signals. It records a
 valid `Retry-After` when present and reports counts, spacing, and the stop reason.
-Duplicate, mixed, conflicting, null, or malformed gateway status signals never
-verify and are reported as `ambiguous_result_code`. (#224)
+In the absence of a quota signal, duplicate, mixed, conflicting, null, or malformed gateway status signals never verify and are reported as `ambiguous_result_code`. (#224)
 
 ### Provider result codes
 
-Provider result codes are interpreted per operation using digest-bound, typed,
-reviewed Registry v2 assertions. There are no global aliases, and observations
-alone do not promote assertions. (#223)
+For operations with a declared response assertion, `catalog verify` evaluates provider result codes against the digest-bound, typed, reviewed Registry v2 contract. No new global aliases are introduced, and observation-only assertions cannot establish success. (#223)
 
 ## Health probe receipt contract
 
