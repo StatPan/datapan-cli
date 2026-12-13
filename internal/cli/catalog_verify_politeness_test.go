@@ -181,17 +181,17 @@ func TestVerificationGatewayEnvelopeMixedAndNegativeControls(t *testing.T) {
 		{`{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":"30","returnAuthMsg":"LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR"}}}`, verificationGatewayQuota},
 		{`<response xmlns:api="urn:synthetic"><header><resultCode>00</resultCode></header><api:cmmMsgHeader><api:returnReasonCode>22</api:returnReasonCode></api:cmmMsgHeader></response>`, verificationGatewayQuota},
 		{`<OpenAPI_ServiceResponse><cmmMsgHeader><returnAuthMsg>LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR</returnAuthMsg></cmmMsgHeader></OpenAPI_ServiceResponse>`, verificationGatewayQuota},
-		{`{"response":{"header":{"resultCode":"00"},"body":{"items":{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":"30"}}}}}}`, verificationGatewayFailure},
-		{`<response><header><resultCode>00</resultCode></header><body><items><OpenAPI_ServiceResponse><cmmMsgHeader><returnReasonCode>30</returnReasonCode></cmmMsgHeader></OpenAPI_ServiceResponse></items></body></response>`, verificationGatewayFailure},
-		{`{"response":{"body":{"returnReasonCode":22}}}`, verificationGatewayNone},
+		{`{"response":{"header":{"resultCode":"00"},"body":{"items":{"OpenAPI_ServiceResponse":{"cmmMsgHeader":{"returnReasonCode":"30"}}}}}}`, verificationGatewayAmbiguous},
+		{`<response><header><resultCode>00</resultCode></header><body><items><OpenAPI_ServiceResponse><cmmMsgHeader><returnReasonCode>30</returnReasonCode></cmmMsgHeader></OpenAPI_ServiceResponse></items></body></response>`, verificationGatewayAmbiguous},
+		{`{"response":{"body":{"returnReasonCode":22}}}`, verificationGatewayAmbiguous},
 		{`{"response":{"header":{"resultCode":"00"},"body":{"items":[{"returnReasonCode":22,"resultMsg":"LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR"}]}}}`, verificationGatewayNone},
-		{`<response><body><items><item><returnReasonCode>22</returnReasonCode><resultMsg>LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR</resultMsg></item></items></body></response>`, verificationGatewayNone},
+		{`<response><body><items><item><returnReasonCode>22</returnReasonCode><resultMsg>LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR</resultMsg></item></items></body></response>`, verificationGatewayAmbiguous},
 		{`{"response":{"header":{"resultCode":"C00"}}}`, verificationGatewayNone},
 		{`{"response":{"header":{"resultCode":"30","resultCode":"00","resultMsg":"LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR"}}}`, verificationGatewayQuota},
-		{`{"response":{"header":{"message":"returnReasonCode: 22"}}}`, verificationGatewayNone},
-		{`{"array":[!,`, verificationGatewayNone},
+		{`{"response":{"header":{"message":"returnReasonCode: 22"}}}`, verificationGatewayAmbiguous},
+		{`{"array":[!,`, verificationGatewayAmbiguous},
 	} {
-		if got := verificationGatewayEnvelope([]byte(tc.body)); got != tc.want {
+		if got := readVerificationGatewayEnvelope([]byte(tc.body)).signal(); got != tc.want {
 			t.Errorf("signal=%v want=%v for %s", got, tc.want, tc.body)
 		}
 	}
@@ -354,12 +354,21 @@ func TestCatalogVerifyPolitenessCommand(t *testing.T) {
 		{"JSON quota in items", jsonQuota, "", "", verifyStoppedQuota, verifyStoppedQuota, 200, 0},
 		{"XML quota in items", xmlQuota, "", "", verifyStoppedQuota, verifyStoppedQuota, 200, 0},
 		{"XML quota in header attribute", `<response><header returnReasonCode="22"><resultCode>00</resultCode></header></response>`, "", "", verifyStoppedQuota, verifyStoppedQuota, 200, 0},
+		{"attribute-only XML 30", `<response><header resultCode="30"/></response>`, "", "", verifyGatewayError, "", 200, 1000},
+		{"decimal JSON quota", `{"response":{"header":{"resultCode":"00","returnReasonCode":22.0}}}`, "", "", verifyStoppedQuota, verifyStoppedQuota, 200, 0},
+		{"exponent JSON quota", `{"response":{"header":{"resultCode":"00","returnReasonCode":2.2e1}}}`, "", "", verifyStoppedQuota, verifyStoppedQuota, 200, 0},
+		{"body quota code 23", `<response><header><resultCode>23</resultCode></header></response>`, "", "", verifyStoppedQuota, verifyStoppedQuota, 200, 0},
+		{"body quota code 429", `{"response":{"header":{"resultCode":4.29e2}}}`, "", "", verifyStoppedQuota, verifyStoppedQuota, 200, 0},
+		{"quota wording dominates malformed status", `{"response":{"header":{"resultCode":{},"resultMsg":"Too many requests: private-body-value"}}}`, "", "", verifyStoppedQuota, verifyStoppedQuota, 200, 0},
+		{"near quota does not stop host", `{"response":{"header":{"resultCode":"00","returnReasonCode":22.000000000000001}}}`, "", "", verifyGatewayAmbiguous, "", 200, 1000},
+		{"duplicate null result code", `{"response":{"header":{"resultCode":"30","resultCode":null}}}`, "", "", verifyGatewayAmbiguous, "", 200, 1000},
+		{"gateway status missing", `{"response":{"header":{"resultMsg":"private-body-value"}}}`, "", "", verifyGatewayAmbiguous, "", 200, 1000},
 		{"quota result message", quotaMessage, "", "", verifyStoppedQuota, verifyStoppedQuota, 200, 0},
-		{"JSON mixed code 30", jsonError, "", "", verifyGatewayError, "", 200, 1000},
-		{"JSON conflicting envelope codes", `{"resultCode":"00","response":{"header":{"resultCode":"30"}}}`, "", "", verifyGatewayError, "", 200, 1000},
-		{"JSON duplicate result code", `{"response":{"header":{"resultCode":"30","resultCode":"00"}}}`, "", "", verifyGatewayError, "", 200, 1000},
+		{"JSON mixed code 30", jsonError, "", "", verifyGatewayAmbiguous, "", 200, 1000},
+		{"JSON conflicting envelope codes", `{"resultCode":"00","response":{"header":{"resultCode":"30"}}}`, "", "", verifyGatewayAmbiguous, "", 200, 1000},
+		{"JSON duplicate result code", `{"response":{"header":{"resultCode":"30","resultCode":"00"}}}`, "", "", verifyGatewayAmbiguous, "", 200, 1000},
 		{"XML bare item attribute not a quota signal", `<response><header><resultCode>00</resultCode></header><body><items><item returnReasonCode="22"/></items></body></response>`, "", "", "", "", 200, 1000},
-		{"XML mixed code 30", xmlError, "", "", verifyGatewayError, "", 200, 1000},
+		{"XML mixed code 30", xmlError, "", "", verifyGatewayAmbiguous, "", 200, 1000},
 		{"bare XML item not a quota signal", bareItem, "", "", "", "", 200, 1000},
 		{"redirect with non-429 retry-after", "private-body-value", "2", "2", "HTTP 307", "", 307, 2000},
 	} {
@@ -427,7 +436,7 @@ func TestCatalogVerifyPolitenessCommand(t *testing.T) {
 					t.Fatalf("report exposed %s", forbidden)
 				}
 			}
-			if (tc.stop != "" || tc.rowReason == verifyGatewayError) && (first.URL != "" || strings.Contains(stdout, "private-query-value")) {
+			if (tc.stop != "" || (tc.rowReason == verifyGatewayError || tc.rowReason == verifyGatewayAmbiguous)) && (first.URL != "" || strings.Contains(stdout, "private-query-value")) {
 				t.Fatal("gateway error or stop exposed request URL")
 			}
 		})

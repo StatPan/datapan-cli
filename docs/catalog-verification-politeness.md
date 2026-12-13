@@ -16,14 +16,20 @@ own contracts.
   host. The operation timeout includes pacing. If pacing would exceed that
   timeout, the client does not issue the request early.
 - The first HTTP 429 stops that host for the run. No method is retried, with
-  or without `Retry-After`. An explicit `data.go.kr` gateway quota code 22 or
-  `LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR` also stops the host on the
-  first observation, including for `api.odcloud.kr`. JSON and XML gateway error
-  envelopes can take precedence over successful fields, including explicit
-  `OpenAPI_ServiceResponse.cmmMsgHeader` inside `response.body` or its `items`.
-  Bare fields in data items do not signal a host stop. Other explicit gateway
-  errors (such as code 30) fail only the affected row. Unrelated hosts keep
-  their own counters and gates.
+  or without `Retry-After`. On `data.go.kr` gateways (including `api.odcloud.kr`),
+  body codes 22, 23 and 429 and explicit quota wording in recognized status fields
+  also stop the host. Numeric and text forms such as `22`, `22.0` and `2.2e1`
+  are compared exactly; nearby values are not rounded into a quota code. Body
+  quota signals take precedence over all other status fields, but an HTTP 429
+  always has stop reason `http_429`.
+- The gateway examines recognized JSON/XML status envelopes, including named
+  `OpenAPI_ServiceResponse.cmmMsgHeader` entries in `response.body` or its
+  `items`, and attributes on recognized XML headers. Bare item fields do not
+  count. Duplicate codes (even equal), mixed or malformed codes, or missing
+  required envelope codes fail the row without stopping the host. Single
+  consistent codes retain endpoint-specific response classification; ordinary
+  data without a status envelope is not treated as a malformed envelope.
+  Unrelated hosts keep their own counters and gates.
 
 Live verification adds optional `politeness` evidence to the v1 report,
 identical in `--json` output and the report saved with `--output`. It records
@@ -40,7 +46,9 @@ merged reports.
 
 The row that observes a stopping response is `failed`; later requests blocked
 by that host's stop are `skipped` with the same fixed reason. A row with a
-non-quota gateway error receives `data_go_kr_gateway_error`. A new operation
+non-quota gateway error receives `data_go_kr_gateway_error` when detected by
+the gateway gate. A row with ambiguous status receives `ambiguous_result_code`.
+A new operation
 that cannot start within its own pacing budget is `skipped` with
 `politeness_wait_timeout`. Rows affected by these reasons omit URLs, parameters
 and provider text. Pre-existing skip and failure reasons still apply when an

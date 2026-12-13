@@ -19,11 +19,12 @@ import (
 )
 
 const (
-	verifyStartSpacing = time.Second
-	verifyHTTP429      = "http_429"
-	verifyGatewayError = "data_go_kr_gateway_error"
-	verifyStoppedQuota = "data_go_kr_quota_exhausted"
-	verifyWaitTimeout  = "politeness_wait_timeout"
+	verifyStartSpacing     = time.Second
+	verifyHTTP429          = "http_429"
+	verifyGatewayError     = "data_go_kr_gateway_error"
+	verifyGatewayAmbiguous = "ambiguous_result_code"
+	verifyStoppedQuota     = "data_go_kr_quota_exhausted"
+	verifyWaitTimeout      = "politeness_wait_timeout"
 )
 
 type verificationClock struct {
@@ -186,7 +187,7 @@ func (p *verificationPacer) do(req *http.Request, host *verificationHost) (*http
 		return nil, verificationLimitOutcome{}, err
 	}
 	if verificationGatewayHost(host.report.Host) {
-		signal, err := inspectVerificationGateway(resp)
+		signal, err := inspectVerificationGateway(resp, req.URL.String())
 		if inspectedAt := p.clock.now().Add(verifyStartSpacing); inspectedAt.After(host.nextStart) {
 			host.nextStart = inspectedAt
 		}
@@ -194,6 +195,8 @@ func (p *verificationPacer) do(req *http.Request, host *verificationHost) (*http
 		case verificationGatewayQuota:
 			host.report.StopReason = verifyStoppedQuota
 			return nil, verificationLimitOutcome{reason: verifyStoppedQuota, status: status}, nil
+		case verificationGatewayAmbiguous:
+			return nil, verificationLimitOutcome{reason: verifyGatewayAmbiguous, status: status}, nil
 		case verificationGatewayFailure:
 			return nil, verificationLimitOutcome{reason: verifyGatewayError, status: status}, nil
 		}
