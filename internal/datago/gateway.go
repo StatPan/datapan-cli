@@ -1,4 +1,4 @@
-package cli
+package datago
 
 import (
 	"bytes"
@@ -9,56 +9,58 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-
-	"github.com/StatPan/datapan-cli/internal/datago"
 )
 
-type verificationGatewaySignal int
+type GatewaySignal int
 
 // Stronger signals win independently of field order. In particular, a quota
 // stop takes precedence over any other gateway failure in the same response.
 const (
-	verificationGatewayNone verificationGatewaySignal = iota
-	verificationGatewayFailure
-	verificationGatewayAmbiguous
-	verificationGatewayQuota
+	GatewayNone GatewaySignal = iota
+	GatewayFailure
+	GatewayAmbiguous
+	GatewayQuota
 )
 
 // Inspect the same bounded body the regular executor can consume, before its
 // normal classifier can mistake a mixed success/error envelope for success.
-func inspectVerificationGateway(resp *http.Response, endpoint string) (verificationGatewaySignal, error) {
+func InspectVerificationGateway(resp *http.Response, endpoint string, maxCallResponseBytes int64) (GatewaySignal, error) {
 	if resp.Body == nil {
-		return verificationGatewayNone, errors.New("provider response body is missing")
+		return GatewayNone, errors.New("provider response body is missing")
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxCallResponseBytes+1))
 	_ = resp.Body.Close()
 	resp.Body = nil
 	evidence := readVerificationGatewayEnvelope(data)
 	signal := evidence.signal()
-	if signal == verificationGatewayQuota || signal != verificationGatewayNone && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+	if signal == GatewayQuota || signal != GatewayNone && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return signal, nil
 	}
 	if err != nil {
-		return verificationGatewayNone, errors.New("provider response read failed")
+		return GatewayNone, errors.New("provider response read failed")
 	}
 	if int64(len(data)) > maxCallResponseBytes {
-		return verificationGatewayNone, errors.New("provider response exceeds local response ceiling")
+		return GatewayNone, errors.New("provider response exceeds local response ceiling")
 	}
 	if evidence.count == 1 && !gatewayOrdinarySuccess(evidence.code) && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		// Bind legacy success to the single scoped code. The legacy parser
 		// can ignore XML attributes or select fields outside the envelope.
-		ok, _, _, status := datago.ClassifyEndpointResponse(endpoint, resp.StatusCode, resp.Header.Get("Content-Type"), data)
+		ok, _, _, status := ClassifyEndpointResponse(endpoint, resp.StatusCode, resp.Header.Get("Content-Type"), data)
 		if ok && !evidence.matchesLegacy(status) {
-			return verificationGatewayFailure, nil
+			return GatewayFailure, nil
 		}
 	}
 	resp.Body = io.NopCloser(bytes.NewReader(data))
-	return verificationGatewayNone, nil
+	return GatewayNone, nil
 }
 
 func readVerificationGatewayEnvelope(body []byte) verificationGatewayEvidence {
+	return readGatewayEnvelope(body, false)
+}
+
+func readGatewayEnvelope(body []byte, list bool) verificationGatewayEvidence {
 	body = bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(body), []byte("\xef\xbb\xbf")))
-	var evidence verificationGatewayEvidence
+	evidence := verificationGatewayEvidence{list: list}
 	if len(body) == 0 {
 		return evidence
 	}
@@ -79,7 +81,10 @@ func readVerificationGatewayEnvelope(body []byte) verificationGatewayEvidence {
 				break
 			}
 			if root, ok := token.(xml.StartElement); ok {
-				field := root.Name.Local
+				field := evidence.field(root.Name.Local)
+				if list && root.Name.Local == "error" {
+					field = "header"
+				}
 				switch node := gatewayDocument.child(field); {
 				case gatewayDocument.statusField(field):
 					value, err := readVerificationXMLStatus(d, root)
@@ -185,6 +190,7 @@ func (n verificationGatewayNode) statusField(field string) bool {
 }
 
 type verificationGatewayEvidence struct {
+	list            bool
 	quota           bool
 	invalid         bool
 	explicitFailure bool
@@ -192,20 +198,20 @@ type verificationGatewayEvidence struct {
 	code            string
 }
 
-func (e verificationGatewayEvidence) signal() verificationGatewaySignal {
+func (e verificationGatewayEvidence) signal() GatewaySignal {
 	switch {
 	case e.quota:
-		return verificationGatewayQuota
+		return GatewayQuota
 	case e.invalid, e.count > 1:
-		return verificationGatewayAmbiguous
+		return GatewayAmbiguous
 	case e.explicitFailure:
-		return verificationGatewayFailure
+		return GatewayFailure
 	default:
-		return verificationGatewayNone
+		return GatewayNone
 	}
 }
 
-func (e verificationGatewayEvidence) matchesLegacy(status *datago.ProviderStatus) bool {
+func (e verificationGatewayEvidence) matchesLegacy(status *ProviderStatus) bool {
 	if status == nil {
 		return false
 	}
@@ -253,7 +259,7 @@ func gatewayErrorMessage(message string) bool {
 func (e *verificationGatewayEvidence) observe(node verificationGatewayNode, field, value string, xmlAttribute bool) {
 	value = strings.TrimSpace(value)
 	words := gatewayStatusWords(value)
-	if gatewayQuotaMessage(words) {
+	if gatewayQuotaMessage(words) || e.list && listThrottleWords(words) {
 		e.quota = true
 	}
 	if !gatewayCodeField(field) {
@@ -345,10 +351,14 @@ func (e *verificationGatewayEvidence) readJSON(d *json.Decoder, node verificatio
 			return
 		}
 		field, _ := key.(string)
+		field = e.field(field)
 		var value json.RawMessage
 		if d.Decode(&value) != nil {
 			e.invalid = true
 			return
+		}
+		if e.list && field == "errMsg" && len(value) > 0 && value[0] == '{' {
+			field = "header"
 		}
 		if child := node.child(field); child != gatewayUnrecognized {
 			e.readJSON(json.NewDecoder(bytes.NewReader(value)), child)
@@ -400,6 +410,7 @@ func (e *verificationGatewayEvidence) readXML(d *xml.Decoder, start xml.StartEle
 	scope := verificationGatewayScope{before: e.count}
 	defer e.finishScope(node, &scope)
 	for _, attr := range start.Attr {
+		attr.Name.Local = e.field(attr.Name.Local)
 		if attr.Name.Space != "xmlns" && node.statusField(attr.Name.Local) {
 			scope.record(attr.Name.Local)
 			e.observe(node, attr.Name.Local, attr.Value, true)
@@ -412,10 +423,20 @@ func (e *verificationGatewayEvidence) readXML(d *xml.Decoder, start xml.StartEle
 			return
 		}
 		switch t := token.(type) {
+		case xml.CharData:
+			if e.list && (node == gatewayHeader || node == gatewayResponse) {
+				words := gatewayStatusWords(string(t))
+				if gatewayQuotaMessage(words) || listThrottleWords(words) {
+					e.quota = true
+				}
+			}
 		case xml.EndElement:
 			return
 		case xml.StartElement:
-			field := t.Name.Local
+			field := e.field(t.Name.Local)
+			if e.list && t.Name.Local == "error" && node == gatewayResponse {
+				field = "header"
+			}
 			if node.statusField(field) {
 				value, err := readVerificationXMLStatus(d, t)
 				if err != nil {
@@ -457,9 +478,4 @@ func readVerificationXMLStatus(d *xml.Decoder, start xml.StartElement) (string, 
 			return "", nil
 		}
 	}
-}
-
-// ODcloud is a data.go.kr gateway in the Registry dependency classifier.
-func verificationGatewayHost(host string) bool {
-	return host == "data.go.kr" || host == "api.odcloud.kr" || strings.HasSuffix(host, ".data.go.kr")
 }

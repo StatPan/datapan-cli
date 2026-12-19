@@ -69,10 +69,10 @@ type LinkDetailEnrichmentResult struct {
 }
 
 type OpenDataListResponse struct {
-	CurrentCount int               `json:"currentCount"`
+	CurrentCount *int              `json:"currentCount"`
 	Data         []OpenDataListRow `json:"data"`
-	MatchCount   int               `json:"matchCount"`
-	Page         int               `json:"page"`
+	MatchCount   *int              `json:"matchCount"`
+	Page         *int              `json:"page"`
 	PerPage      int               `json:"perPage"`
 	TotalCount   int               `json:"totalCount"`
 }
@@ -153,8 +153,32 @@ func FetchDataGoKrOpenDataList(ctx context.Context, client HTTPClient, opts Impo
 	if opts.All {
 		result.MaxPages = opts.MaxPages
 	}
+	walk := newListWalk(client)
+	// A sample or suffix does not claim to contain the entire upstream list.
+	full := opts.All && opts.Page == 1
+	filtered := opts.Query != "" || opts.Org != "" || opts.Category != ""
+	expected := -1
 	for page := opts.Page; ; page++ {
-		resp, retries, err := fetchOpenDataListPageWithRetry(ctx, client, opts, page)
+		resp, retries, err := walk.page(ctx, opts, page)
+		if err == nil && full {
+			count := resp.TotalCount
+			if filtered && resp.MatchCount != nil {
+				count = *resp.MatchCount
+			}
+			if expected < 0 {
+				expected = count
+			}
+			switch {
+			case count != expected || (result.PagesFetched > 0 && resp.TotalCount != result.TotalCount) || count < 0 || count > resp.TotalCount:
+				err = fmt.Errorf("inconsistent list total")
+			case resp.CurrentCount != nil && *resp.CurrentCount != len(resp.Data):
+				err = fmt.Errorf("inconsistent list page count")
+			case resp.Page != nil && *resp.Page != page:
+				err = fmt.Errorf("unexpected list page")
+			case len(resp.Data) > expected-len(rows) || (len(resp.Data) == 0 && len(rows) < expected):
+				err = fmt.Errorf("incomplete or inconsistent list: expected %d rows", expected)
+			}
+		}
 		result.Retries += retries
 		if err != nil {
 			result.FailedPage = page
@@ -164,11 +188,15 @@ func FetchDataGoKrOpenDataList(ctx context.Context, client HTTPClient, opts Impo
 		result.RowsFetched += len(resp.Data)
 		result.TotalCount = resp.TotalCount
 		rows = append(rows, resp.Data...)
-		if len(resp.Data) == 0 || len(rows) >= resp.TotalCount {
+		target := resp.TotalCount
+		if full {
+			target = expected
+		}
+		if len(resp.Data) == 0 || len(rows) >= target {
 			break
 		}
 		if opts.All && result.PagesFetched >= opts.MaxPages {
-			return rows, result, fmt.Errorf("data.go.kr catalog import stopped after %d pages before reaching total_count %d; increase --max-pages", opts.MaxPages, resp.TotalCount)
+			return nil, result, fmt.Errorf("data.go.kr catalog import stopped after %d pages before reaching total_count %d; increase --max-pages", opts.MaxPages, resp.TotalCount)
 		}
 		if !opts.All && page+1 >= opts.Page+opts.Pages {
 			break
@@ -276,26 +304,6 @@ func EnrichRegistryLinkDetailOperations(ctx context.Context, client HTTPClient, 
 	return NewRegistry(specs), result, nil
 }
 
-func fetchOpenDataListPageWithRetry(ctx context.Context, client HTTPClient, opts ImportOptions, page int) (OpenDataListResponse, int, error) {
-	var lastErr error
-	for attempt := 0; attempt <= opts.Retries; attempt++ {
-		resp, err := fetchOpenDataListPage(ctx, client, opts, page)
-		if err == nil {
-			return resp, attempt, nil
-		}
-		lastErr = err
-		if attempt >= opts.Retries {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return OpenDataListResponse{}, attempt, ctx.Err()
-		case <-time.After(opts.RetryDelay * time.Duration(attempt+1)):
-		}
-	}
-	return OpenDataListResponse{}, opts.Retries, lastErr
-}
-
 func NormalizeOpenDataRows(rows []OpenDataListRow) ([]Spec, int) {
 	byID := map[string]*Spec{}
 	operations := 0
@@ -354,10 +362,10 @@ func EncodeRegistry(w io.Writer, specs []Spec) error {
 	return enc.Encode(specs)
 }
 
-func fetchOpenDataListPage(ctx context.Context, client HTTPClient, opts ImportOptions, page int) (OpenDataListResponse, error) {
+func openDataListRequest(ctx context.Context, opts ImportOptions, page int) (*http.Request, error) {
 	u, err := url.Parse(DataGoKrOpenDataListURL)
 	if err != nil {
-		return OpenDataListResponse{}, err
+		return nil, err
 	}
 	q := u.Query()
 	q.Set("page", strconv.Itoa(page))
@@ -374,24 +382,7 @@ func fetchOpenDataListPage(ctx context.Context, client HTTPClient, opts ImportOp
 	}
 	u.RawQuery = QueryWithServiceKey(q, opts.ServiceKey)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return OpenDataListResponse{}, err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return OpenDataListResponse{}, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return OpenDataListResponse{}, fmt.Errorf("data.go.kr catalog import failed: HTTP %d %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	var payload OpenDataListResponse
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return OpenDataListResponse{}, err
-	}
-	return payload, nil
+	return http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 }
 
 func fetchLinkDetailOperationURLs(ctx context.Context, client HTTPClient, row OpenDataListRow) ([]string, error) {
