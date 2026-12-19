@@ -1,0 +1,818 @@
+{
+  "frozen_plan_sha256": "fc4a63bbbb68539205bfe484d8e3fe6e2d6260b9d05f5d784ee3fd4e5ea99fc4",
+  "base_registry_sha256": "68dd80aa372f9e0afcf30972f2a8799d18c014951af998b5e9f470ecc51ea8b9",
+  "base_manifest_sha256": "bde9de6189933eff7d269bbf95a37cd8baa0c61f570fe47b13d1c2dfc896eeb7",
+  "snapshots": [
+    {
+      "sha256": "70aa280c965cab7ac36ed173b0c66deadd37b996c2a65a8fbec74b24a5dc4720",
+      "schema_version": "datapan.official-request-requiredness.frozen.v1",
+      "counts": {
+        "official_source_rights_not_admitted": 409,
+        "no_inline_swagger": 1516,
+        "exact_full_request_table_unverified": 29,
+        "additional_candidate": 1118,
+        "requiredness_parameter_name_ambiguous": 6,
+        "canonical_manifest_binding_mismatch": 57,
+        "requiredness_operation_identity_changed": 163,
+        "inline_operation_or_capture_unverified": 26,
+        "swagger_endpoint_mismatch": 20,
+        "no_official_document_receipt": 2546,
+        "requiredness_catalogue_access_unverified": 3,
+        "bulk_detail_receipt_rejected": 4,
+        "swagger_portal_request_table_conflict_or_ambiguous": 1,
+        "malformed_inline_swagger": 3,
+        "requiredness_swagger_operation_unbound": 4,
+        "conditional_requirement_review_needed": 2,
+        "already_materialized": 231,
+        "historical_source_rights_explicitly_restricted": 108
+      },
+      "all_false_candidates": 624,
+      "approval_required": 6246
+    },
+    {
+      "sha256": "2bd1a74db4b76464d71c35df5f998b927a2eaf7f78e8146444867f03bbd32a30",
+      "schema_version": "datapan.official-request-requiredness.frozen.v1",
+      "counts": {
+        "official_source_rights_not_admitted": 494,
+        "no_inline_swagger": 1549,
+        "exact_full_request_table_unverified": 58,
+        "additional_candidate": 1706,
+        "requiredness_parameter_name_ambiguous": 6,
+        "requiredness_operation_identity_changed": 163,
+        "inline_operation_or_capture_unverified": 27,
+        "swagger_endpoint_mismatch": 51,
+        "no_official_document_receipt": 1821,
+        "requiredness_catalogue_access_unverified": 3,
+        "bulk_detail_receipt_rejected": 4,
+        "swagger_portal_request_table_conflict_or_ambiguous": 7,
+        "malformed_inline_swagger": 7,
+        "requiredness_swagger_operation_unbound": 9,
+        "conditional_requirement_review_needed": 2,
+        "already_materialized": 231,
+        "historical_source_rights_explicitly_restricted": 108
+      },
+      "all_false_candidates": 877,
+      "approval_required": 6246
+    },
+    {
+      "sha256": "776af713079f6c8b6a413c61c1efa8fbc0213566e46c92c70ac8f2d66d41a855",
+      "schema_version": "datapan.official-request-requiredness.frozen.v1",
+      "counts": {
+        "additional_candidate": 3138,
+        "already_materialized": 231,
+        "bulk_detail_receipt_rejected": 14,
+        "conditional_requirement_review_needed": 2,
+        "historical_source_rights_explicitly_restricted": 108,
+        "inline_operation_or_capture_unverified": 27,
+        "malformed_inline_swagger": 7,
+        "no_inline_swagger": 1626,
+        "official_source_rights_not_admitted": 778,
+        "requiredness_catalogue_access_unverified": 3,
+        "requiredness_operation_identity_changed": 163,
+        "requiredness_parameter_name_ambiguous": 6,
+        "requiredness_swagger_operation_unbound": 9,
+        "swagger_endpoint_mismatch": 52,
+        "swagger_portal_request_table_conflict_or_ambiguous": 52,
+        "swagger_request_table_incomplete_or_ambiguous": 30
+      },
+      "all_false_candidates": 1479,
+      "approval_required": 6246
+    }
+  ],
+  "rows": [
+    {
+      "name": "all_false_first",
+      "registry": {
+        "id": "15000563",
+        "provider": "data.go.kr",
+        "source": {
+          "raw": {
+            "is_charged": "무료",
+            "is_confirmed_for_dev_nm": "자동승인",
+            "is_confirmed_for_prod_nm": "자동승인",
+            "is_deleted": "N",
+            "is_list_deleted": "N",
+            "ownership_grounds": "",
+            "share_scope_nm": "행정/공공/민간"
+          }
+        },
+        "operations": [
+          {
+            "endpoint": "https://apis.data.go.kr/B552657/ErmctInfoInqireService/getEmrrmSrsillDissMsgInqire",
+            "name": "응급실 및 중증질환 메시지 조회",
+            "request_params": [
+              {
+                "label": "공공데이터포털에서 받은 인증키",
+                "name": "ServiceKey"
+              },
+              {
+                "label": "페이지번호",
+                "name": "pageNo"
+              },
+              {
+                "label": "한 페이지 결과 수",
+                "name": "numOfRows"
+              },
+              {
+                "label": "기관ID",
+                "name": "HPID"
+              },
+              {
+                "label": "기관명",
+                "name": "QN"
+              },
+              {
+                "label": "주소(시도)",
+                "name": "Q0"
+              },
+              {
+                "label": "주소(시군구)",
+                "name": "Q1"
+              }
+            ],
+            "source": {
+              "system": "data.go.kr",
+              "url": "https://www.data.go.kr/catalog/15000563/openapi.json",
+              "raw": {
+                "api_type": "REST",
+                "id": "uddi:850401a1-f6dc-4ec5-8c6d-c4667c561d7e_201703161519",
+                "is_charged": "무료",
+                "is_confirmed_for_dev_nm": "자동승인",
+                "is_confirmed_for_prod_nm": "자동승인",
+                "is_deleted": "N",
+                "is_list_deleted": "N",
+                "list_id": "15000563",
+                "operation_nm": "응급실 및 중증질환 메시지 조회",
+                "operation_seq": "17451",
+                "operation_url": "https://apis.data.go.kr/B552657/ErmctInfoInqireService/getEmrrmSrsillDissMsgInqire",
+                "ownership_grounds": "",
+                "share_scope_nm": "행정/공공/민간"
+              }
+            }
+          }
+        ]
+      },
+      "manifest": {
+        "operation_id": "0ed589c7c8eb761939414474d76056cd81b9bd0f7cbc4419ab7826704271fe79",
+        "protocol": "REST",
+        "provenance": {
+          "provider": "data.go.kr",
+          "dataset_id": "15000563",
+          "operation_name": "응급실 및 중증질환 메시지 조회",
+          "source_system": "data.go.kr",
+          "source_url": "https://www.data.go.kr/catalog/15000563/openapi.json",
+          "upstream_operation_key": "17451"
+        },
+        "transport": {
+          "endpoint": "https://apis.data.go.kr/B552657/ErmctInfoInqireService/getEmrrmSrsillDissMsgInqire",
+          "method": "GET",
+          "action": null,
+          "method_evidence": "registry_default_get"
+        },
+        "call_readiness": {
+          "status": "approval_required",
+          "reason": "non_auth_request_parameters_require_explicit_value_approval"
+        },
+        "eligibility": {
+          "status": "approval_required",
+          "excluded_reason": "required_parameter_approval"
+        }
+      },
+      "coverage": {
+        "70aa280c965cab7ac36ed173b0c66deadd37b996c2a65a8fbec74b24a5dc4720": {
+          "identity": "data_go_kr:15000563:17451",
+          "slots": [
+            "HPID",
+            "QN",
+            "Q0",
+            "Q1"
+          ],
+          "status": "additional_candidate"
+        },
+        "2bd1a74db4b76464d71c35df5f998b927a2eaf7f78e8146444867f03bbd32a30": {
+          "identity": "data_go_kr:15000563:17451",
+          "slots": [
+            "HPID",
+            "QN",
+            "Q0",
+            "Q1"
+          ],
+          "status": "additional_candidate"
+        }
+      },
+      "proof": {
+        "dataset_id": "15000563",
+        "new_parameters": [
+          "HPID",
+          "Q0",
+          "Q1",
+          "QN"
+        ],
+        "operation_id": "0ed589c7c8eb761939414474d76056cd81b9bd0f7cbc4419ab7826704271fe79",
+        "operation_seq": "17451",
+        "parameters": {
+          "HPID": {
+            "location": "query",
+            "pointer": "#/paths/~1getEmrrmSrsillDissMsgInqire/parameters/3/required",
+            "required": false
+          },
+          "Q0": {
+            "location": "query",
+            "pointer": "#/paths/~1getEmrrmSrsillDissMsgInqire/parameters/5/required",
+            "required": false
+          },
+          "Q1": {
+            "location": "query",
+            "pointer": "#/paths/~1getEmrrmSrsillDissMsgInqire/parameters/6/required",
+            "required": false
+          },
+          "QN": {
+            "location": "query",
+            "pointer": "#/paths/~1getEmrrmSrsillDissMsgInqire/parameters/4/required",
+            "required": false
+          }
+        },
+        "scope_sha256": "cf23e8e723ae66443abb8e5f36d89f182f0b0c49547fa5c30ab116cf860c1acc",
+        "source": {
+          "kind": "inline_swagger",
+          "official_operation_id": "getEmrrmSrsillDissMsgInqire",
+          "operation_pointer": "#/paths/~1getEmrrmSrsillDissMsgInqire/get",
+          "page": {
+            "retrieved_at": "2026-12-13T12:52:51Z",
+            "rights_byte_range": [
+              1384,
+              3494
+            ],
+            "sha256": "563a592e8d494f8ffffc76538c8f2d9aba977443e8e77771e2de8360aa0cc032",
+            "swagger_byte_range": [
+              175706,
+              232270
+            ],
+            "url": "https://www.data.go.kr/data/15000563/openapi.do"
+          }
+        }
+      }
+    },
+    {
+      "name": "mixed",
+      "registry": {
+        "id": "15005710",
+        "provider": "data.go.kr",
+        "source": {
+          "raw": {
+            "is_charged": "무료",
+            "is_confirmed_for_dev_nm": "자동승인",
+            "is_confirmed_for_prod_nm": "자동승인",
+            "is_deleted": "N",
+            "is_list_deleted": "N",
+            "ownership_grounds": "",
+            "share_scope_nm": "행정/공공/민간"
+          }
+        },
+        "operations": [
+          {
+            "endpoint": "https://apis.data.go.kr/B552015/NpsSbscrbInfoProvdServiceV2/getSbscrbSttusInfoSearchV2",
+            "name": "가입현황 정보조회",
+            "request_params": [
+              {
+                "label": "시도(행정자치부 법정동 주소코드 참조)",
+                "name": "ldongAddrMgplDgCd"
+              },
+              {
+                "label": "시군구(행정자치부 법정동 주소코드 참조)",
+                "name": "ldongAddrMgplSgguCd"
+              },
+              {
+                "label": "읍면동(행정자치부 법정동 주소코드 참조)",
+                "name": "ldongAddrMgplSgguEmdCd"
+              },
+              {
+                "label": "가입자 연령",
+                "name": "jnngpAge"
+              },
+              {
+                "label": "M:남자, F:여자",
+                "name": "sexDvcd"
+              },
+              {
+                "label": "0:사업장, 1:지역, 2:임의계속, 5:임의가입",
+                "name": "jnngBrkdJnngpClssCd"
+              },
+              {
+                "label": "페이지번호",
+                "name": "pageNo"
+              },
+              {
+                "label": "한 페이지 결과 수",
+                "name": "numOfRows"
+              },
+              {
+                "label": "공공데이터포털에서 발급받은 인증키",
+                "name": "serviceKey"
+              },
+              {
+                "label": "응답자료형식",
+                "name": "dataType"
+              }
+            ],
+            "source": {
+              "system": "data.go.kr",
+              "url": "https://www.data.go.kr/catalog/15005710/openapi.json",
+              "raw": {
+                "api_type": "REST",
+                "id": "uddi:c6b0a7f0-8874-4b16-be0e-832a8715139e_202504211950",
+                "is_charged": "무료",
+                "is_confirmed_for_dev_nm": "자동승인",
+                "is_confirmed_for_prod_nm": "자동승인",
+                "is_deleted": "N",
+                "is_list_deleted": "N",
+                "list_id": "15005710",
+                "operation_nm": "가입현황 정보조회",
+                "operation_seq": "61973",
+                "operation_url": "https://apis.data.go.kr/B552015/NpsSbscrbInfoProvdServiceV2/getSbscrbSttusInfoSearchV2",
+                "ownership_grounds": "",
+                "share_scope_nm": "행정/공공/민간"
+              }
+            }
+          }
+        ]
+      },
+      "manifest": {
+        "operation_id": "c59ae5f9e7d41d65d8305acb338c3da37de0a0d59f8383d672db5fd7b05ae658",
+        "protocol": "REST",
+        "provenance": {
+          "provider": "data.go.kr",
+          "dataset_id": "15005710",
+          "operation_name": "가입현황 정보조회",
+          "source_system": "data.go.kr",
+          "source_url": "https://www.data.go.kr/catalog/15005710/openapi.json",
+          "upstream_operation_key": "61973"
+        },
+        "transport": {
+          "endpoint": "https://apis.data.go.kr/B552015/NpsSbscrbInfoProvdServiceV2/getSbscrbSttusInfoSearchV2",
+          "method": "GET",
+          "action": null,
+          "method_evidence": "registry_default_get"
+        },
+        "call_readiness": {
+          "status": "approval_required",
+          "reason": "non_auth_request_parameters_require_explicit_value_approval"
+        },
+        "eligibility": {
+          "status": "approval_required",
+          "excluded_reason": "required_parameter_approval"
+        }
+      },
+      "coverage": {
+        "70aa280c965cab7ac36ed173b0c66deadd37b996c2a65a8fbec74b24a5dc4720": {
+          "identity": "data_go_kr:15005710:61973",
+          "slots": [
+            "ldongAddrMgplDgCd",
+            "ldongAddrMgplSgguCd",
+            "ldongAddrMgplSgguEmdCd",
+            "jnngpAge",
+            "sexDvcd",
+            "jnngBrkdJnngpClssCd"
+          ],
+          "status": "additional_candidate"
+        },
+        "2bd1a74db4b76464d71c35df5f998b927a2eaf7f78e8146444867f03bbd32a30": {
+          "identity": "data_go_kr:15005710:61973",
+          "slots": [
+            "ldongAddrMgplDgCd",
+            "ldongAddrMgplSgguCd",
+            "ldongAddrMgplSgguEmdCd",
+            "jnngpAge",
+            "sexDvcd",
+            "jnngBrkdJnngpClssCd"
+          ],
+          "status": "additional_candidate"
+        }
+      },
+      "proof": {
+        "dataset_id": "15005710",
+        "new_parameters": [
+          "jnngBrkdJnngpClssCd",
+          "jnngpAge",
+          "ldongAddrMgplDgCd",
+          "ldongAddrMgplSgguCd",
+          "ldongAddrMgplSgguEmdCd",
+          "sexDvcd"
+        ],
+        "operation_id": "c59ae5f9e7d41d65d8305acb338c3da37de0a0d59f8383d672db5fd7b05ae658",
+        "operation_seq": "61973",
+        "parameters": {
+          "jnngBrkdJnngpClssCd": {
+            "location": "query",
+            "pointer": "#/paths/~1getSbscrbSttusInfoSearchV2/parameters/5/required",
+            "required": false
+          },
+          "jnngpAge": {
+            "location": "query",
+            "pointer": "#/paths/~1getSbscrbSttusInfoSearchV2/parameters/3/required",
+            "required": true
+          },
+          "ldongAddrMgplDgCd": {
+            "location": "query",
+            "pointer": "#/paths/~1getSbscrbSttusInfoSearchV2/parameters/0/required",
+            "required": true
+          },
+          "ldongAddrMgplSgguCd": {
+            "location": "query",
+            "pointer": "#/paths/~1getSbscrbSttusInfoSearchV2/parameters/1/required",
+            "required": false
+          },
+          "ldongAddrMgplSgguEmdCd": {
+            "location": "query",
+            "pointer": "#/paths/~1getSbscrbSttusInfoSearchV2/parameters/2/required",
+            "required": false
+          },
+          "sexDvcd": {
+            "location": "query",
+            "pointer": "#/paths/~1getSbscrbSttusInfoSearchV2/parameters/4/required",
+            "required": false
+          }
+        },
+        "scope_sha256": "b96ef1edea14544359a0c1affa0b11e4f28a3930b269e0e395c502c353ec9128",
+        "source": {
+          "kind": "inline_swagger",
+          "official_operation_id": "getSbscrbSttusInfoSearchV2",
+          "operation_pointer": "#/paths/~1getSbscrbSttusInfoSearchV2/get",
+          "page": {
+            "retrieved_at": "2026-12-13T12:53:32Z",
+            "rights_byte_range": [
+              1469,
+              3593
+            ],
+            "sha256": "6bbd8076344b0837dd1397433f3e0e0bd3ad80f962bd19c5091cd58ef572784d",
+            "swagger_byte_range": [
+              175911,
+              188116
+            ],
+            "url": "https://www.data.go.kr/data/15005710/openapi.do"
+          }
+        }
+      }
+    },
+    {
+      "name": "partial",
+      "registry": {
+        "id": "15000563",
+        "provider": "data.go.kr",
+        "source": {
+          "raw": {
+            "is_charged": "무료",
+            "is_confirmed_for_dev_nm": "자동승인",
+            "is_confirmed_for_prod_nm": "자동승인",
+            "is_deleted": "N",
+            "is_list_deleted": "N",
+            "ownership_grounds": "",
+            "share_scope_nm": "행정/공공/민간"
+          }
+        },
+        "operations": [
+          {
+            "endpoint": "https://apis.data.go.kr/B552657/ErmctInfoInqireService/getSrsillDissAceptncPosblInfoInqire",
+            "name": "중증질환자 수용가능정보 조회",
+            "request_params": [
+              {
+                "label": "주소(시도)",
+                "name": "STAGE1"
+              },
+              {
+                "label": "주소(시군구)",
+                "name": "STAGE2"
+              },
+              {
+                "label": "mkioskty(중증질환) Y(가능)한 병원 찾기",
+                "name": "SM_TYPE"
+              },
+              {
+                "label": "페이지 번호",
+                "name": "pageNo"
+              },
+              {
+                "label": "목록 건수",
+                "name": "numOfRows"
+              }
+            ],
+            "source": {
+              "system": "data.go.kr",
+              "url": "https://www.data.go.kr/catalog/15000563/openapi.json",
+              "raw": {
+                "api_type": "REST",
+                "id": "uddi:850401a1-f6dc-4ec5-8c6d-c4667c561d7e_201703161519",
+                "is_charged": "무료",
+                "is_confirmed_for_dev_nm": "자동승인",
+                "is_confirmed_for_prod_nm": "자동승인",
+                "is_deleted": "N",
+                "is_list_deleted": "N",
+                "list_id": "15000563",
+                "operation_nm": "중증질환자 수용가능정보 조회",
+                "operation_seq": "17444",
+                "operation_url": "https://apis.data.go.kr/B552657/ErmctInfoInqireService/getSrsillDissAceptncPosblInfoInqire",
+                "ownership_grounds": "",
+                "share_scope_nm": "행정/공공/민간"
+              }
+            }
+          }
+        ]
+      },
+      "manifest": {
+        "operation_id": "bfbf376a2446d69174f72a6e7efa23e2a65ab25c6c0564a7a5bf8c29898da5c3",
+        "protocol": "REST",
+        "provenance": {
+          "provider": "data.go.kr",
+          "dataset_id": "15000563",
+          "operation_name": "중증질환자 수용가능정보 조회",
+          "source_system": "data.go.kr",
+          "source_url": "https://www.data.go.kr/catalog/15000563/openapi.json",
+          "upstream_operation_key": "17444"
+        },
+        "transport": {
+          "endpoint": "https://apis.data.go.kr/B552657/ErmctInfoInqireService/getSrsillDissAceptncPosblInfoInqire",
+          "method": "GET",
+          "action": null,
+          "method_evidence": "registry_default_get"
+        },
+        "call_readiness": {
+          "status": "approval_required",
+          "reason": "non_auth_request_parameters_require_explicit_value_approval"
+        },
+        "eligibility": {
+          "status": "approval_required",
+          "excluded_reason": "required_parameter_approval"
+        }
+      },
+      "coverage": {
+        "70aa280c965cab7ac36ed173b0c66deadd37b996c2a65a8fbec74b24a5dc4720": {
+          "diagnostics": [
+            "exact_full_request_table_unverified"
+          ],
+          "identity": "data_go_kr:15000563:17444",
+          "slots": [
+            "STAGE1",
+            "STAGE2",
+            "SM_TYPE"
+          ],
+          "status": "exact_full_request_table_unverified"
+        },
+        "2bd1a74db4b76464d71c35df5f998b927a2eaf7f78e8146444867f03bbd32a30": {
+          "diagnostics": [
+            "exact_full_request_table_unverified"
+          ],
+          "identity": "data_go_kr:15000563:17444",
+          "slots": [
+            "STAGE1",
+            "STAGE2",
+            "SM_TYPE"
+          ],
+          "status": "exact_full_request_table_unverified"
+        }
+      }
+    },
+    {
+      "name": "unresolved",
+      "registry": {
+        "id": "15040631",
+        "provider": "data.go.kr",
+        "source": {
+          "raw": {
+            "is_charged": "무료",
+            "is_confirmed_for_dev_nm": "자동승인",
+            "is_confirmed_for_prod_nm": "자동승인",
+            "is_deleted": "N",
+            "is_list_deleted": "N",
+            "ownership_grounds": "",
+            "share_scope_nm": "행정/공공/민간"
+          }
+        },
+        "operations": [
+          {
+            "endpoint": "https://apis.data.go.kr/1390804/Nihhs_Extract/selectExtractList",
+            "name": "추출물목록",
+            "request_params": [
+              {
+                "label": "공공데이터포털에서 받은 인증키",
+                "name": "ServiceKey"
+              },
+              {
+                "label": "식물명,2 : 분과,3 : 사용부위,4 : 추출조건",
+                "name": "searchType"
+              },
+              {
+                "label": "검색어",
+                "name": "searchWord"
+              },
+              {
+                "label": "선택페이지 번호",
+                "name": "currentPage"
+              }
+            ],
+            "source": {
+              "system": "data.go.kr",
+              "url": "https://www.data.go.kr/catalog/15040631/openapi.json",
+              "raw": {
+                "api_type": "REST",
+                "id": "uddi:100028e6-2aec-49f9-b176-b74a5014d966",
+                "is_charged": "무료",
+                "is_confirmed_for_dev_nm": "자동승인",
+                "is_confirmed_for_prod_nm": "자동승인",
+                "is_deleted": "N",
+                "is_list_deleted": "N",
+                "list_id": "15040631",
+                "operation_nm": "추출물목록",
+                "operation_seq": "23008",
+                "operation_url": "https://apis.data.go.kr/1390804/Nihhs_Extract/selectExtractList",
+                "ownership_grounds": "",
+                "share_scope_nm": "행정/공공/민간"
+              }
+            }
+          }
+        ]
+      },
+      "manifest": {
+        "operation_id": "1406c691a434c482e81b6459a4034a66ae3c28f4c8117bc0a0b537e072a1edb7",
+        "protocol": "REST",
+        "provenance": {
+          "provider": "data.go.kr",
+          "dataset_id": "15040631",
+          "operation_name": "추출물목록",
+          "source_system": "data.go.kr",
+          "source_url": "https://www.data.go.kr/catalog/15040631/openapi.json",
+          "upstream_operation_key": "23008"
+        },
+        "transport": {
+          "endpoint": "https://apis.data.go.kr/1390804/Nihhs_Extract/selectExtractList",
+          "method": "GET",
+          "action": null,
+          "method_evidence": "registry_default_get"
+        },
+        "call_readiness": {
+          "status": "approval_required",
+          "reason": "non_auth_request_parameters_require_explicit_value_approval"
+        },
+        "eligibility": {
+          "status": "approval_required",
+          "excluded_reason": "required_parameter_approval"
+        }
+      },
+      "coverage": {
+        "70aa280c965cab7ac36ed173b0c66deadd37b996c2a65a8fbec74b24a5dc4720": {
+          "identity": "data_go_kr:15040631:23008",
+          "slots": [
+            "searchType",
+            "searchWord",
+            "currentPage"
+          ],
+          "status": "no_official_document_receipt"
+        },
+        "2bd1a74db4b76464d71c35df5f998b927a2eaf7f78e8146444867f03bbd32a30": {
+          "identity": "data_go_kr:15040631:23008",
+          "slots": [
+            "searchType",
+            "searchWord",
+            "currentPage"
+          ],
+          "status": "no_official_document_receipt"
+        }
+      }
+    },
+    {
+      "name": "all_false_second",
+      "registry": {
+        "id": "15112081",
+        "provider": "data.go.kr",
+        "source": {
+          "raw": {
+            "is_charged": "무료",
+            "is_confirmed_for_dev_nm": "자동승인",
+            "is_confirmed_for_prod_nm": "자동승인",
+            "is_deleted": "N",
+            "is_list_deleted": "N",
+            "ownership_grounds": "",
+            "share_scope_nm": "행정/공공/민간"
+          }
+        },
+        "operations": [
+          {
+            "endpoint": "https://apis.data.go.kr/5390000/uiryeongcdphysical/uiryeongphysicalListNew",
+            "name": "체육시설 현황 목록",
+            "request_params": [
+              {
+                "label": "명칭",
+                "name": "uiryeongphysicalTitle"
+              },
+              {
+                "label": "시작 페이지(기본1)",
+                "name": "pageNo"
+              },
+              {
+                "label": "페이지 크기(기본10)",
+                "name": "numOfRows"
+              }
+            ],
+            "source": {
+              "system": "data.go.kr",
+              "url": "https://www.data.go.kr/catalog/15112081/openapi.json",
+              "raw": {
+                "api_type": "REST",
+                "id": "uddi:a0fb63f3-aad3-454f-9f44-daf30dbd76a2_202304101337",
+                "is_charged": "무료",
+                "is_confirmed_for_dev_nm": "자동승인",
+                "is_confirmed_for_prod_nm": "자동승인",
+                "is_deleted": "N",
+                "is_list_deleted": "N",
+                "list_id": "15112081",
+                "operation_nm": "체육시설 현황 목록",
+                "operation_seq": "51956",
+                "operation_url": "https://apis.data.go.kr/5390000/uiryeongcdphysical/uiryeongphysicalListNew",
+                "ownership_grounds": "",
+                "share_scope_nm": "행정/공공/민간"
+              }
+            }
+          }
+        ]
+      },
+      "manifest": {
+        "operation_id": "8cd0c75a19180e4e36ca08e1446189cdf165a4aa2801b88ef8594a266273255f",
+        "protocol": "REST",
+        "provenance": {
+          "provider": "data.go.kr",
+          "dataset_id": "15112081",
+          "operation_name": "체육시설 현황 목록",
+          "source_system": "data.go.kr",
+          "source_url": "https://www.data.go.kr/catalog/15112081/openapi.json",
+          "upstream_operation_key": "51956"
+        },
+        "transport": {
+          "endpoint": "https://apis.data.go.kr/5390000/uiryeongcdphysical/uiryeongphysicalListNew",
+          "method": "GET",
+          "action": null,
+          "method_evidence": "registry_default_get"
+        },
+        "call_readiness": {
+          "status": "approval_required",
+          "reason": "non_auth_request_parameters_require_explicit_value_approval"
+        },
+        "eligibility": {
+          "status": "approval_required",
+          "excluded_reason": "required_parameter_approval"
+        }
+      },
+      "coverage": {
+        "70aa280c965cab7ac36ed173b0c66deadd37b996c2a65a8fbec74b24a5dc4720": {
+          "identity": "data_go_kr:15112081:51956",
+          "slots": [
+            "uiryeongphysicalTitle"
+          ],
+          "status": "no_official_document_receipt"
+        },
+        "2bd1a74db4b76464d71c35df5f998b927a2eaf7f78e8146444867f03bbd32a30": {
+          "identity": "data_go_kr:15112081:51956",
+          "slots": [
+            "uiryeongphysicalTitle"
+          ],
+          "status": "additional_candidate"
+        }
+      },
+      "proof": {
+        "dataset_id": "15112081",
+        "new_parameters": [
+          "uiryeongphysicalTitle"
+        ],
+        "operation_id": "8cd0c75a19180e4e36ca08e1446189cdf165a4aa2801b88ef8594a266273255f",
+        "operation_seq": "51956",
+        "parameters": {
+          "uiryeongphysicalTitle": {
+            "corroborating_pointers": [
+              "#/swaggerOprtinVOs/0/reqList/0/paramtrDivision"
+            ],
+            "location": "query",
+            "pointer": "#/paths/~1uiryeongphysicalListNew/parameters/0/required",
+            "required": false
+          }
+        },
+        "scope_sha256": "d6a9ebfdc0274b9494a76959f9beb8134addf10a0e6c8e8d1d02bd8050a4aebe",
+        "source": {
+          "kind": "inline_swagger",
+          "official_operation_id": "uiryeongphysicalListNew",
+          "operation_pointer": "#/paths/~1uiryeongphysicalListNew/get",
+          "page": {
+            "retrieved_at": "2026-12-13T13:29:41Z",
+            "rights_byte_range": [
+              1447,
+              3522
+            ],
+            "sha256": "6e9f984376b693e7fe085d41fbe155df068e31d0cfc7020186099c9c4bbc62ed",
+            "swagger_byte_range": [
+              174402,
+              183958
+            ],
+            "url": "https://www.data.go.kr/data/15112081/openapi.do"
+          }
+        }
+      }
+    }
+  ]
+}
