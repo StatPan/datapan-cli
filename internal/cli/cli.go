@@ -1122,17 +1122,19 @@ func (a app) catalogImport(args []string, jsonOut bool) int {
 	}
 	keyName, key, ok := a.resolveKeyValue()
 	if !ok {
+		docsURL := canonicalInstallLink("error", "missing_auth")
 		if jsonOut {
 			if code := a.writeJSON(map[string]any{
 				"ok":                false,
 				"error":             "missing_auth",
 				"accepted_env_vars": datago.KeyEnvNames,
+				"docs_url":          docsURL,
 			}); code != exitOK {
 				return code
 			}
 			return exitAuth
 		}
-		return a.fail(exitAuth, "missing data.go.kr API key; set one of: %s", strings.Join(datago.KeyEnvNames, ", "))
+		return a.fail(exitAuth, "missing data.go.kr API key; set one of: %s\ndocs: %s", strings.Join(datago.KeyEnvNames, ", "), docsURL)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -1281,17 +1283,19 @@ func (a app) catalogUpdate(args []string, jsonOut bool) int {
 	}
 	keyName, key, ok := a.resolveKeyValue()
 	if !ok {
+		docsURL := canonicalInstallLink("error", "missing_auth")
 		if jsonOut {
 			if code := a.writeJSON(map[string]any{
 				"ok":                false,
 				"error":             "missing_auth",
 				"accepted_env_vars": datago.KeyEnvNames,
+				"docs_url":          docsURL,
 			}); code != exitOK {
 				return code
 			}
 			return exitAuth
 		}
-		return a.fail(exitAuth, "missing data.go.kr API key; set one of: %s", strings.Join(datago.KeyEnvNames, ", "))
+		return a.fail(exitAuth, "missing data.go.kr API key; set one of: %s\ndocs: %s", strings.Join(datago.KeyEnvNames, ", "), docsURL)
 	}
 	oldReg, oldExists, err := loadRegistryOrEmpty(registryPath)
 	if err != nil {
@@ -3394,25 +3398,39 @@ func decodeRegistryBytes(data []byte) ([]datago.Spec, error) {
 func (a app) catalogInstallFailure(jsonOut bool, err error) int {
 	var distributionErr registryDistributionError
 	if errors.As(err, &distributionErr) {
+		docsURL := canonicalInstallLink("error", "registry_distribution_failed")
+		statusURL := canonicalStatusLink("error", "registry_distribution_failed")
 		if jsonOut {
-			if code := a.writeJSON(map[string]any{"ok": false, "error": "registry_distribution_failed", "category": distributionErr.Category, "message": err.Error(), "next_actions": []string{distributionErr.Action}}); code != exitOK {
+			if code := a.writeJSON(map[string]any{
+				"ok":           false,
+				"error":        "registry_distribution_failed",
+				"category":     distributionErr.Category,
+				"message":      err.Error(),
+				"next_actions": []string{distributionErr.Action},
+				"docs_url":     docsURL,
+				"status_url":   statusURL,
+			}); code != exitOK {
 				return code
 			}
 			return exitRequest
 		}
-		return a.fail(exitRequest, "%v\ncategory: %s\nnext: %s", err, distributionErr.Category, distributionErr.Action)
+		return a.fail(exitRequest, "%v\ncategory: %s\nnext: %s\ndocs: %s\nstatus: %s", err, distributionErr.Category, distributionErr.Action, docsURL, statusURL)
 	}
+	docsURL := canonicalInstallLink("error", "install_request_failed")
+	statusURL := canonicalStatusLink("error", "install_request_failed")
 	if jsonOut {
 		if code := a.writeJSON(map[string]any{
-			"ok":      false,
-			"error":   "request_failed",
-			"message": err.Error(),
+			"ok":         false,
+			"error":      "request_failed",
+			"message":    err.Error(),
+			"docs_url":   docsURL,
+			"status_url": statusURL,
 		}); code != exitOK {
 			return code
 		}
 		return exitRequest
 	}
-	return a.fail(exitRequest, "%v", err)
+	return a.fail(exitRequest, "%v\ndocs: %s", err, docsURL)
 }
 
 type catalogOverviewReport struct {
@@ -7082,6 +7100,7 @@ func showPayload(spec datago.Spec, trust registryTrustContext, verificationIndex
 	return map[string]any{
 		"ok":             true,
 		"spec":           spec,
+		"dataset_url":    canonicalDatasetLink(spec.ID, "cli", "show"),
 		"access":         showAccessSummary(spec),
 		"operations":     showOperationSummaries(spec),
 		"verification":   verificationContextsForSpec(verificationIndex, spec),
@@ -13202,31 +13221,37 @@ func (a app) mapError(err error, jsonOut bool) int {
 	}
 	var auth errAuth
 	if errors.As(err, &auth) {
+		docsURL := canonicalInstallLink("error", "missing_auth")
 		if jsonOut {
 			if code := a.writeJSON(map[string]any{
 				"ok":                false,
 				"error":             "missing_auth",
 				"accepted_env_vars": datago.KeyEnvNames,
 				"registry_trust":    a.localRegistryTrust(),
+				"docs_url":          docsURL,
 			}); code != exitOK {
 				return code
 			}
 			return exitAuth
 		}
-		return a.fail(exitAuth, "missing data.go.kr API key; set one of: %s", strings.Join(datago.KeyEnvNames, ", "))
+		return a.fail(exitAuth, "missing data.go.kr API key; set one of: %s\ndocs: %s", strings.Join(datago.KeyEnvNames, ", "), docsURL)
 	}
+	docsURL := canonicalInstallLink("error", "request_failed")
+	statusURL := canonicalStatusLink("error", "request_failed")
 	if jsonOut {
 		if code := a.writeJSON(map[string]any{
 			"ok":             false,
 			"error":          "request_failed",
 			"message":        err.Error(),
 			"registry_trust": a.localRegistryTrust(),
+			"docs_url":       docsURL,
+			"status_url":     statusURL,
 		}); code != exitOK {
 			return code
 		}
 		return exitRequest
 	}
-	return a.fail(exitRequest, "%v", err)
+	return a.fail(exitRequest, "%v\ndocs: %s", err, docsURL)
 }
 
 func (a app) writeJSON(payload any) int {
@@ -13315,7 +13340,12 @@ Usage:
   datapan version [--json]
 
 Accepted data.go.kr key env vars:
-  DATAPAN_DATA_GO_KR_KEY, DATA_PORTAL_API_KEY, DATA_GO_KR_SERVICE_KEY`)
+  DATAPAN_DATA_GO_KR_KEY, DATA_PORTAL_API_KEY, DATA_GO_KR_SERVICE_KEY
+
+Links:
+  Install & docs: ` + canonicalInstallLink("cli", "help") + `
+  Datasets:       ` + canonicalDatasetLink("", "cli", "help") + `
+  Status:         ` + canonicalStatusLink("cli", "help"))
 }
 
 func (a app) commandHelp(args []string) int {
@@ -13329,6 +13359,7 @@ func (a app) commandHelp(args []string) int {
 		return a.fail(exitUsage, "unknown help topic %q\n\nRun `datapan help`.", strings.Join(args, " "))
 	}
 	fmt.Fprintln(a.stdout, text)
+	fmt.Fprintf(a.stdout, "\nDocs: %s\n", canonicalInstallLink("cli", "help_"+helpTopicSlug(key)))
 	return exitOK
 }
 
