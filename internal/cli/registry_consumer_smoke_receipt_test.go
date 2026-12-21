@@ -287,3 +287,48 @@ func TestObservedRegistryConsumerSmokeReceiptAdmissionFailsClosed(t *testing.T) 
 		})
 	}
 }
+
+func TestValidateObservedRegistryConsumerSmokeReceiptFile(t *testing.T) {
+	schemaPath := filepath.Join("..", "..", "schemas", "datapan.registry-consumer-smoke-receipt.v1.schema.json")
+	fixturePath := filepath.Join("testdata", "registry-consumer-smoke-receipt", "compatible-fixture.json")
+	reference := time.Date(2026, 7, 22, 0, 10, 0, 0, time.UTC)
+
+	base, err := os.ReadFile(fixturePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeObserved := func(name, observedAt string) string {
+		var payload map[string]any
+		if err := json.Unmarshal(base, &payload); err != nil {
+			t.Fatal(err)
+		}
+		payload["evidence_class"] = "observed"
+		payload["completion_evidence"] = true
+		payload["observed_at"] = observedAt
+		payload["install"] = map[string]any{"execution": "completed", "result": "succeeded", "network_access": "published_registry_only"}
+		payload["doctor"] = map[string]any{"execution": "completed", "result": "compatible", "reason_code": "compatible"}
+		payload["outcome"] = map[string]any{"status": "compatible", "reason_code": "compatible"}
+		payload["rollback"] = map[string]any{"state": "not_required"}
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(out, encoded, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	freshPath := writeObserved("fresh.json", "2026-07-22T00:05:00Z")
+	if err := ValidateObservedRegistryConsumerSmokeReceiptFile(schemaPath, freshPath, reference, 600*time.Second); err != nil {
+		t.Fatalf("expected fresh observed receipt to pass: %v", err)
+	}
+	if err := ValidateObservedRegistryConsumerSmokeReceiptFile(schemaPath, fixturePath, reference, 600*time.Second); err == nil || !strings.Contains(err.Error(), `rejects "fixture" evidence`) {
+		t.Fatalf("expected fixture receipt rejection, got: %v", err)
+	}
+	stalePath := writeObserved("stale.json", "2026-07-21T23:59:59Z")
+	if err := ValidateObservedRegistryConsumerSmokeReceiptFile(schemaPath, stalePath, reference, 600*time.Second); err == nil || !strings.Contains(err.Error(), "stale") {
+		t.Fatalf("expected stale receipt rejection, got: %v", err)
+	}
+}

@@ -58,7 +58,9 @@ jobs:
 
       - name: Check Registry journey script help
         shell: pwsh
-        run: ./scripts/smoke-registry-journey.ps1 -Datapan ./README.md -Help
+        run: |
+          ./scripts/smoke-registry-journey.ps1 -Datapan ./README.md -Help
+          ./scripts/smoke-consumer-proof.ps1 -Help
 
       - name: Build datapan
         run: go build ./cmd/datapan
