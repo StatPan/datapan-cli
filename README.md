@@ -884,6 +884,16 @@ See `docs/goal-completion-audit.md` for the requirement-by-requirement evidence
 boundary and the remaining conditions before this product goal can be marked
 complete.
 
+## Links & Managed API
+
+- [Install & docs](https://datapan.statpan.com/install?utm_source=datapan_cli&utm_medium=docs&utm_campaign=oss_quickstart&utm_content=readme_install)
+- [Datasets catalog](https://datapan.statpan.com/datasets?utm_source=datapan_cli&utm_medium=docs&utm_campaign=oss_quickstart&utm_content=readme_datasets)
+- [Live status](https://status.statpan.com/datapan?utm_source=datapan_cli&utm_medium=docs&utm_campaign=oss_quickstart&utm_content=readme_status)
+- [Pricing](https://datapan.statpan.com/pricing?utm_source=datapan_cli&utm_medium=docs&utm_campaign=oss_quickstart&utm_content=readme_pricing) / [Waitlist](https://datapan.statpan.com/waitlist?utm_source=datapan_cli&utm_medium=docs&utm_campaign=oss_quickstart&utm_content=readme_waitlist)
+
+Local CLI execution tracking is disabled by default; `datapan` does not send
+central command, credential, query, or response telemetry.
+
 ## Non-Goals For The MVP
 
 - No hosted server dependency.
