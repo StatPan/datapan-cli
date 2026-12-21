@@ -4,10 +4,47 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
+
+// ValidateObservedRegistryConsumerSmokeReceiptFile compiles the schema at
+// schemaPath and admits the receipt at receiptPath against the caller-owned
+// referenceAt and maxAge.
+func ValidateObservedRegistryConsumerSmokeReceiptFile(schemaPath, receiptPath string, referenceAt time.Time, maxAge time.Duration) error {
+	schemaData, err := os.ReadFile(schemaPath)
+	if err != nil {
+		return fmt.Errorf("read registry consumer smoke receipt schema: %w", err)
+	}
+	var metadata struct {
+		ID string `json:"$id"`
+	}
+	if err := json.Unmarshal(schemaData, &metadata); err != nil {
+		return fmt.Errorf("decode registry consumer smoke receipt schema metadata: %w", err)
+	}
+	if metadata.ID == "" {
+		return fmt.Errorf("registry consumer smoke receipt schema missing $id")
+	}
+	document, err := jsonschema.UnmarshalJSON(bytes.NewReader(schemaData))
+	if err != nil {
+		return fmt.Errorf("parse registry consumer smoke receipt schema: %w", err)
+	}
+	compiler := jsonschema.NewCompiler()
+	if err := compiler.AddResource(metadata.ID, document); err != nil {
+		return fmt.Errorf("register registry consumer smoke receipt schema: %w", err)
+	}
+	schema, err := compiler.Compile(metadata.ID)
+	if err != nil {
+		return fmt.Errorf("compile registry consumer smoke receipt schema: %w", err)
+	}
+	receiptData, err := os.ReadFile(receiptPath)
+	if err != nil {
+		return fmt.Errorf("read registry consumer smoke receipt: %w", err)
+	}
+	return validateObservedRegistryConsumerSmokeReceiptAdmission(schema, receiptData, referenceAt, maxAge)
+}
 
 // validateObservedRegistryConsumerSmokeReceiptAdmission checks the two
 // properties that JSON Schema cannot compare. It validates the complete

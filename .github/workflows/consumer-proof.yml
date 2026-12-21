@@ -1,0 +1,170 @@
+name: Consumer Proof (3-OS Pinned)
+
+on:
+  workflow_dispatch:
+    inputs:
+      cli_version:
+        description: "Public CLI release tag to install (e.g. v0.1.47)"
+        required: true
+        default: "v0.1.47"
+        type: string
+      cli_revision:
+        description: "Immutable commit SHA corresponding to cli_version"
+        required: true
+        default: "67442c666627b6672a2660ef80884fa2467f72d7"
+        type: string
+      pointer_revision:
+        description: "Immutable HF Dataset pointer revision for --release-url"
+        required: true
+        type: string
+      payload_revision:
+        description: "Expected immutable HF Dataset payload revision"
+        required: true
+        type: string
+      registry_sha256:
+        description: "Expected canonical registry SHA-256"
+        required: true
+        type: string
+      manifest_sha256:
+        description: "Expected release manifest SHA-256"
+        required: true
+        type: string
+      rollback_target_revision:
+        description: "Optional pre-authorized safe prior immutable revision for failed outcome"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  consumer-proof:
+    name: Consumer proof (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux
+          - os: macos-latest
+            platform: macos
+          - os: windows-latest
+            platform: windows
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go for receipt admission validator only
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install pinned public CLI release and record checksum
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CLI_VERSION: ${{ inputs.cli_version }}
+        run: |
+          $installDir = Join-Path $PWD "release-bin"
+          if ($IsWindows) {
+            ./scripts/install.ps1 -Version $env:CLI_VERSION -InstallDir $installDir
+            $datapan = Join-Path $installDir "datapan.exe"
+            $arch = "amd64"
+            $asset = "datapan-cli_${env:CLI_VERSION}_windows_${arch}.zip"
+          } else {
+            $env:DATAPAN_VERSION = $env:CLI_VERSION
+            $env:DATAPAN_INSTALL_DIR = $installDir
+            $env:DATAPAN_INSTALL_DP = "1"
+            & sh ./scripts/install.sh
+            if ($LASTEXITCODE -ne 0) { throw "install.sh failed with exit code $LASTEXITCODE" }
+            $datapan = Join-Path $installDir "datapan"
+            $goos = if ($IsMacOS) { "darwin" } else { "linux" }
+            $machine = (& uname -m).Trim()
+            $arch = switch ($machine) {
+              "x86_64"  { "amd64" }
+              "amd64"   { "amd64" }
+              "arm64"   { "arm64" }
+              "aarch64" { "arm64" }
+              default   { throw "unsupported arch: $machine" }
+            }
+            $asset = "datapan-cli_${env:CLI_VERSION}_${goos}_${arch}.tar.gz"
+          }
+
+          $checksumsUrl = "https://github.com/StatPan/datapan-cli/releases/download/$($env:CLI_VERSION)/checksums.txt"
+          $checksumsText = (Invoke-WebRequest -Uri $checksumsUrl -Headers @{ "User-Agent" = "datapan-consumer-proof" }).Content
+          if ($checksumsText -is [byte[]]) {
+            $checksumsText = [System.Text.Encoding]::UTF8.GetString($checksumsText)
+          }
+          $shaLine = ($checksumsText -split "`r?`n") | Where-Object { $_ -match [Regex]::Escape($asset) } | Select-Object -First 1
+          if (-not $shaLine) {
+            throw "checksum for $asset not found in checksums.txt"
+          }
+          $assetSha = ($shaLine -split "\s+")[0].ToLowerInvariant()
+
+          $actualVersion = ((& $datapan version --json | ConvertFrom-Json).version).TrimStart("v")
+          $expectedVersion = $env:CLI_VERSION.TrimStart("v")
+          if ($actualVersion -ne $expectedVersion) {
+            throw "installed CLI version mismatch: actual=$actualVersion expected=$expectedVersion"
+          }
+
+          "DATAPAN_BIN=$datapan" >> $env:GITHUB_ENV
+          "INSTALLER_ASSET=$asset" >> $env:GITHUB_ENV
+          "INSTALLER_SHA256=$assetSha" >> $env:GITHUB_ENV
+
+      - name: Run pinned 3-OS consumer proof
+        shell: pwsh
+        env:
+          CLI_VERSION: ${{ inputs.cli_version }}
+          CLI_REVISION: ${{ inputs.cli_revision }}
+          POINTER_REVISION: ${{ inputs.pointer_revision }}
+          PAYLOAD_REVISION: ${{ inputs.payload_revision }}
+          REGISTRY_SHA256: ${{ inputs.registry_sha256 }}
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+          ROLLBACK_TARGET_REVISION: ${{ inputs.rollback_target_revision }}
+          PLATFORM: ${{ matrix.platform }}
+          RUNNER_IMAGE: ${{ matrix.os }}
+        run: |
+          $proofArgs = @{
+            Datapan                 = $env:DATAPAN_BIN
+            CLIVersion              = $env:CLI_VERSION
+            CLIRevision             = $env:CLI_REVISION
+            PointerRevision         = $env:POINTER_REVISION
+            ExpectedPayloadRevision = $env:PAYLOAD_REVISION
+            ExpectedRegistrySHA256  = $env:REGISTRY_SHA256
+            ExpectedManifestSHA256  = $env:MANIFEST_SHA256
+            Platform                = $env:PLATFORM
+            RunnerImage             = $env:RUNNER_IMAGE
+            InstallerAsset          = $env:INSTALLER_ASSET
+            InstallerSHA256         = $env:INSTALLER_SHA256
+            WorkDir                 = (Join-Path $PWD "consumer-proof-out")
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:ROLLBACK_TARGET_REVISION)) {
+            $proofArgs["RollbackTargetRevision"] = $env:ROLLBACK_TARGET_REVISION
+          }
+          ./scripts/smoke-consumer-proof.ps1 @proofArgs
+
+      - name: Admit observed receipt against v1 schema and 600s freshness
+        if: always()
+        shell: pwsh
+        run: |
+          $receipt = Join-Path $PWD "consumer-proof-out/consumer-smoke-receipt.json"
+          if (-not (Test-Path -LiteralPath $receipt)) {
+            throw "consumer-smoke-receipt.json was not produced"
+          }
+          go run ./cmd/verify-consumer-receipt --schema schemas/datapan.registry-consumer-smoke-receipt.v1.schema.json --receipt $receipt --max-age 600s
+
+      - name: Upload redacted consumer-proof evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: consumer-proof-${{ matrix.platform }}
+          path: |
+            consumer-proof-out/consumer-smoke-receipt.json
+            consumer-proof-out/harness-manifest.json
+            consumer-proof-out/health-probe-receipt.json
+          if-no-files-found: warn
+          retention-days: 90
