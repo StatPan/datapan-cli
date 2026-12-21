@@ -4,6 +4,12 @@ on:
   pull_request:
     branches:
       - main
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - labeled
+      - unlabeled
   workflow_dispatch:
   schedule:
     - cron: "41 2 * * 1"
@@ -11,12 +17,37 @@ on:
 permissions:
   contents: read
 
-env:
-  GOTOOLCHAIN: local
-
 jobs:
+  changes:
+    name: Detect journey scope
+    runs-on: ubuntu-latest
+    outputs:
+      run_journey: ${{ steps.scope.outputs.run_journey }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+
+      - name: Classify changed files
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 scripts/ci-scope.py \
+            --event "${EVENT_NAME}" \
+            --labels "${PR_LABELS}" \
+            --base "${BASE_SHA}" \
+            --head "${HEAD_SHA}" \
+            --github-output "${GITHUB_OUTPUT}"
+
   latest-registry:
     name: Latest Registry journey (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.run_journey == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -33,7 +64,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.26.12"
+          go-version-file: go.mod
           cache: true
 
       - name: Build current CLI
@@ -65,3 +96,27 @@ jobs:
             registry-journey/selected.openapi.json.datapan-provenance.json
           if-no-files-found: warn
           retention-days: 14
+
+  journey-gate:
+    name: Registry Journey Gate
+    needs:
+      - changes
+      - latest-registry
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce required Registry Journey result
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          JOURNEY_RESULT: ${{ needs.latest-registry.result }}
+        run: |
+          echo "changes=${CHANGES_RESULT} latest-registry=${JOURNEY_RESULT}"
+          if [ "${CHANGES_RESULT}" != "success" ]; then
+            echo "changes job did not succeed: ${CHANGES_RESULT}" >&2
+            exit 1
+          fi
+          if [ "${JOURNEY_RESULT}" != "success" ] && [ "${JOURNEY_RESULT}" != "skipped" ]; then
+            echo "latest-registry job failed or was cancelled: ${JOURNEY_RESULT}" >&2
+            exit 1
+          fi
+          echo "Registry Journey Gate passed"

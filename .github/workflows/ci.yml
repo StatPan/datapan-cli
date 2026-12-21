@@ -5,6 +5,14 @@ on:
     branches:
       - main
   pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - labeled
+      - unlabeled
+  schedule:
+    - cron: "23 3 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -14,62 +22,148 @@ env:
   GOTOOLCHAIN: local
 
 jobs:
+  changes:
+    name: Detect CI scope
+    runs-on: ubuntu-latest
+    outputs:
+      run_full: ${{ steps.scope.outputs.run_full }}
+      run_go: ${{ steps.scope.outputs.run_go }}
+      go_packages: ${{ steps.scope.outputs.go_packages }}
+      run_scripts: ${{ steps.scope.outputs.run_scripts }}
+      run_governance: ${{ steps.scope.outputs.run_governance }}
+      run_build: ${{ steps.scope.outputs.run_build }}
+      docs_only: ${{ steps.scope.outputs.docs_only }}
+      os_matrix: ${{ steps.scope.outputs.os_matrix }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+
+      - name: Classify changed files
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 scripts/ci-scope.py \
+            --event "${EVENT_NAME}" \
+            --labels "${PR_LABELS}" \
+            --base "${BASE_SHA}" \
+            --head "${HEAD_SHA}" \
+            --github-output "${GITHUB_OUTPUT}"
+
+  governance:
+    name: Governance check
+    needs: changes
+    if: needs.changes.outputs.run_governance == 'true' || needs.changes.outputs.docs_only == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Check open-source governance
+        run: sh scripts/check-governance.sh
+
   test:
     name: Go test (${{ matrix.os }})
+    needs: changes
+    if: >-
+      needs.changes.outputs.run_full == 'true' ||
+      needs.changes.outputs.run_go == 'true' ||
+      needs.changes.outputs.run_scripts == 'true' ||
+      needs.changes.outputs.run_build == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-latest
-          - macos-latest
-          - windows-latest
+        os: ${{ fromJson(needs.changes.outputs.os_matrix) }}
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
       - name: Set up Go
+        if: >-
+          needs.changes.outputs.run_full == 'true' ||
+          needs.changes.outputs.run_go == 'true' ||
+          needs.changes.outputs.run_build == 'true'
         uses: actions/setup-go@v5
         with:
           go-version: "1.26.12"
           cache: true
 
       - name: Run tests
-        run: go test ./...
+        if: needs.changes.outputs.run_full == 'true' || needs.changes.outputs.run_go == 'true'
+        run: go test ${{ needs.changes.outputs.go_packages }}
 
       - name: Run vet
-        run: go vet ./...
+        if: needs.changes.outputs.run_full == 'true' || needs.changes.outputs.run_go == 'true'
+        run: go vet ${{ needs.changes.outputs.go_packages }}
 
-      - name: Check open-source governance
-        if: runner.os != 'Windows'
-        run: sh scripts/check-governance.sh
+      - name: Run CI scope unit tests
+        if: runner.os != 'Windows' && (needs.changes.outputs.run_full == 'true' || needs.changes.outputs.run_scripts == 'true')
+        run: python3 -m unittest discover -s scripts -p "test_*.py" -v
 
       - name: Check Unix install script syntax
-        if: runner.os != 'Windows'
+        if: runner.os != 'Windows' && (needs.changes.outputs.run_full == 'true' || needs.changes.outputs.run_scripts == 'true')
         run: sh -n scripts/install.sh
 
       - name: Check Windows install script help
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && (needs.changes.outputs.run_full == 'true' || needs.changes.outputs.run_scripts == 'true')
         shell: pwsh
         run: |
           .\scripts\install.ps1 -Help
           .\scripts\smoke-first-run.ps1 -Help
 
       - name: Check Registry journey script help
+        if: needs.changes.outputs.run_full == 'true' || needs.changes.outputs.run_scripts == 'true'
         shell: pwsh
         run: |
           ./scripts/smoke-registry-journey.ps1 -Datapan ./README.md -Help
           ./scripts/smoke-consumer-proof.ps1 -Help
 
       - name: Build datapan
+        if: needs.changes.outputs.run_full == 'true' || needs.changes.outputs.run_build == 'true'
         run: go build ./cmd/datapan
 
       - name: Build dp alias
+        if: needs.changes.outputs.run_full == 'true' || needs.changes.outputs.run_build == 'true'
         run: go build ./cmd/dp
 
       - name: Verify build metadata for both commands
+        if: needs.changes.outputs.run_full == 'true' || needs.changes.outputs.run_build == 'true'
         shell: pwsh
         run: |
           $suffix = if ($IsWindows) { ".exe" } else { "" }
           go run ./scripts/check-release-build "./datapan$suffix" "./dp$suffix"
+
+  ci-gate:
+    name: CI Gate
+    needs:
+      - changes
+      - governance
+      - test
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce required CI results
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          GOVERNANCE_RESULT: ${{ needs.governance.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+        run: |
+          echo "changes=${CHANGES_RESULT} governance=${GOVERNANCE_RESULT} test=${TEST_RESULT}"
+          if [ "${CHANGES_RESULT}" != "success" ]; then
+            echo "changes job did not succeed: ${CHANGES_RESULT}" >&2
+            exit 1
+          fi
+          for res in "${GOVERNANCE_RESULT}" "${TEST_RESULT}"; do
+            if [ "${res}" != "success" ] && [ "${res}" != "skipped" ]; then
+              echo "dependent job failed or was cancelled: ${res}" >&2
+              exit 1
+            fi
+          done
+          echo "CI Gate passed"
