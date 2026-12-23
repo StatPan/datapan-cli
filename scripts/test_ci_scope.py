@@ -84,6 +84,17 @@ class TestCIScope(unittest.TestCase):
         self.assertFalse(res["run_journey"])
         self.assertEqual(res["os_matrix"], '["ubuntu-latest"]')
 
+    def test_check_first_run_ux_triggers_go_build_and_scripts(self) -> None:
+        res = ci_scope.classify(
+            "pull_request", set(), ["scripts/check-first-run-ux/main.go"]
+        )
+        self.assertFalse(res["run_full"])
+        self.assertTrue(res["run_go"])
+        self.assertTrue(res["run_build"])
+        self.assertTrue(res["run_scripts"])
+        self.assertEqual(res["go_packages"], "./scripts/check-first-run-ux/...")
+        self.assertEqual(res["os_matrix"], '["ubuntu-latest"]')
+
     def test_install_script_runs_scripts_only_linux_on_pr(self) -> None:
         res = ci_scope.classify("pull_request", set(), ["scripts/install.sh"])
         self.assertFalse(res["run_full"])

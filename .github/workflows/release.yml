@@ -45,6 +45,12 @@ jobs:
       - name: Build commands
         run: go build ./cmd/datapan ./cmd/dp
 
+      - name: Verify first-run UX gate
+        shell: pwsh
+        run: |
+          $suffix = if ($IsWindows) { ".exe" } else { "" }
+          go run ./scripts/check-first-run-ux "./datapan$suffix" "./dp$suffix"
+
   build:
     name: Build ${{ matrix.goos }}-${{ matrix.goarch }}
     runs-on: ubuntu-latest

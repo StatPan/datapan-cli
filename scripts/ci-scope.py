@@ -143,6 +143,12 @@ def classify(event: str, labels: set[str], files: list[str] | None) -> dict[str,
                 run_scripts = True
                 packages.add("./scripts/check-release-build/...")
                 matched = True
+            elif path.startswith("scripts/check-first-run-ux/"):
+                run_go = True
+                run_build = True
+                run_scripts = True
+                packages.add("./scripts/check-first-run-ux/...")
+                matched = True
             elif path == "scripts/smoke-registry-journey.ps1":
                 run_scripts = True
                 run_journey = True
