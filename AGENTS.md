@@ -37,7 +37,7 @@ This repository delivers a local CLI for install → search → access guidance 
 - `go vet ./...` — run static checks.
 - `go build ./cmd/datapan ./cmd/dp` — build both commands.
 - `go run ./cmd/datapan search "아파트" --json` — exercise local search.
-- CI runs tests, vet, governance checks, installer checks, and both builds on Linux, macOS, and Windows.
+- CI runs tests, vet, governance checks, installer checks, and both builds; pull-request checks run on Linux only, pre-release macOS real-device verification is tracked in [#261](https://github.com/StatPan/datapan-cli/issues/261), and push, schedule, manual-dispatch, and release runs remain multi-OS.
 
 ## Delegation and safety
 - One issue and one branch per change; state scope and acceptance criteria before delegation.

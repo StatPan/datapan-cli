@@ -23,6 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       run_journey: ${{ steps.scope.outputs.run_journey }}
+      os_matrix: ${{ steps.scope.outputs.os_matrix }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -52,10 +53,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-latest
-          - macos-latest
-          - windows-latest
+        os: ${{ fromJson(needs.changes.outputs.os_matrix) }}
 
     steps:
       - name: Check out repository

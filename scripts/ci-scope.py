@@ -170,12 +170,12 @@ def classify(event: str, labels: set[str], files: list[str] | None) -> dict[str,
         run_build = True
         run_journey = True
         go_packages = "./..."
-        os_matrix = FULL_OS_MATRIX
         docs_only = False
     else:
         docs_only = not (run_go or run_scripts or run_build or run_journey)
         go_packages = " ".join(sorted(packages))
-        os_matrix = FULL_OS_MATRIX if (run_scripts or run_build) else LINUX_ONLY_MATRIX
+
+    os_matrix = LINUX_ONLY_MATRIX if event == "pull_request" else FULL_OS_MATRIX
 
     return {
         "run_full": run_full,
