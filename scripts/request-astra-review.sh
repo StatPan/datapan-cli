@@ -2,26 +2,25 @@
 set -eu
 
 # Send an Astra review request via herdr -> product-main.
-# Contract: request ONLY sends; it never returns or prints a review verdict.
-# Use scripts/verify-astra-review.sh as the merge gate.
+# Contract: request ONLY sends. It never emits review-verdict words on stdout
+# or stderr. Use scripts/verify-astra-review.sh as the merge gate.
 
 usage() {
   cat >&2 <<'EOF'
 Usage:
-  scripts/request-astra-review.sh [--pr PR_OR_BRANCH] [--repo OWNER/REPO] [--head SHA] [--request-id ID] [--target AGENT] [--dry-run] --scope SCOPE --acceptance SUMMARY
-  scripts/request-astra-review.sh <pr-or-branch> <scope> <acceptance-summary>
+  scripts/request-astra-review.sh --pr PR_NUMBER [--repo OWNER/REPO] [--head SHA40] [--request-id ID] [--target AGENT] [--dry-run] --scope SCOPE --acceptance SUMMARY
+  scripts/request-astra-review.sh <pr-number> <scope> <acceptance-summary>
 
 Defaults:
   --target      ${ASTRA_REVIEW_TARGET:-product-main}
   --repo        auto-detected from git remote origin (OWNER/REPO)
-  --pr          auto-detected from current git branch
-  --head        auto-detected from git rev-parse HEAD
+  --head        auto-detected from git rev-parse HEAD (40-char hex SHA)
   --request-id  auto-generated from repo/pr/head/UTC timestamp
 
 Exit codes:
   0  sent (NOT a merge gate pass) or --dry-run preview
-  1  unavailable (herdr missing, session missing, or send failure)
-  2  usage error (missing, empty, or option-like flag value)
+  1  unavailable (herdr missing, session missing, or delivery failure)
+  2  usage or validation error
 EOF
 }
 
@@ -70,6 +69,10 @@ require_flag_value() {
       exit 2
       ;;
   esac
+}
+
+matches_ere() {
+  printf '%s\n' "$1" | grep -Eq "$2"
 }
 
 TARGET="${ASTRA_REVIEW_TARGET:-product-main}"
@@ -173,30 +176,27 @@ if [ -z "$REPO" ]; then
   origin_url="$(git remote get-url origin 2>/dev/null || true)"
   REPO="$(normalize_repo "$origin_url")"
 fi
-if [ -z "$PR" ]; then
-  PR="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
-  if [ "$PR" = "HEAD" ]; then
-    PR=""
-  fi
-fi
 if [ -z "$HEAD_SHA" ]; then
   HEAD_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
 fi
 
 REPO="$(sanitize_one_line "$REPO")"
 PR="$(sanitize_one_line "$PR")"
-HEAD_SHA="$(sanitize_one_line "$HEAD_SHA")"
+HEAD_SHA="$(printf '%s' "$HEAD_SHA" | tr 'A-F' 'a-f')"
 SCOPE="$(sanitize_one_line "$SCOPE")"
 ACCEPTANCE="$(sanitize_one_line "$ACCEPTANCE")"
 TARGET="$(sanitize_one_line "$TARGET")"
 
 if [ -z "$REQUEST_ID" ] && [ -n "$REPO" ] && [ -n "$PR" ] && [ -n "$HEAD_SHA" ]; then
-  repo_slug="$(printf '%s' "$REPO" | tr '/.' '--')"
-  short_head="$(printf '%s' "$HEAD_SHA" | cut -c1-12)"
-  ts="$(date -u +%Y%m%dT%H%M%SZ)"
-  REQUEST_ID="${repo_slug}-pr${PR}-${short_head}-${ts}"
+  if matches_ere "$REPO" '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' &&
+     matches_ere "$PR" '^[0-9]+$' &&
+     matches_ere "$HEAD_SHA" '^[0-9a-f]{40}$'; then
+    repo_slug="$(printf '%s' "$REPO" | tr '/.' '--')"
+    short_head="$(printf '%s' "$HEAD_SHA" | cut -c1-12)"
+    ts="$(date -u +%Y%m%dT%H%M%SZ)"
+    REQUEST_ID="${repo_slug}-pr${PR}-${short_head}-${ts}"
+  fi
 fi
-REQUEST_ID="$(sanitize_one_line "$REQUEST_ID")"
 
 missing=""
 [ -n "$REPO" ] || missing="$missing repo"
@@ -213,7 +213,29 @@ if [ -n "$missing" ]; then
   exit 2
 fi
 
-MSG="[ASTRA-REVIEW] request_id=${REQUEST_ID} repo=${REPO} pr=${PR} head=${HEAD_SHA} 범위=${SCOPE} 수용시험=${ACCEPTANCE} 표식=\"ASTRA_VERDICT request_id=${REQUEST_ID} head=${HEAD_SHA} 판정=확인됨|확인 안 됨\""
+# Strict format validation so caller inputs cannot break contract lines.
+if ! matches_ere "$PR" '^[0-9]+$'; then
+  echo "invalid --pr: must be numeric PR number" >&2
+  exit 2
+fi
+if ! matches_ere "$REPO" '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
+  echo "invalid --repo: must match OWNER/REPO" >&2
+  exit 2
+fi
+if ! matches_ere "$HEAD_SHA" '^[0-9a-f]{40}$'; then
+  echo "invalid --head: must be full 40-char hex SHA" >&2
+  exit 2
+fi
+if ! matches_ere "$REQUEST_ID" '^[A-Za-z0-9._-]{1,128}$'; then
+  echo "invalid --request-id: allowed chars [A-Za-z0-9._-] (1..128)" >&2
+  exit 2
+fi
+if ! matches_ere "$TARGET" '^[A-Za-z0-9._:@-]+$'; then
+  echo "invalid --target: unsupported characters" >&2
+  exit 2
+fi
+
+MSG="[ASTRA-REVIEW] request_id=${REQUEST_ID} repo=${REPO} pr=${PR} head=${HEAD_SHA} 범위=${SCOPE} 수용시험=${ACCEPTANCE}"
 
 if [ "$DRY_RUN" -eq 1 ]; then
   printf 'DRY_RUN request_id=%s repo=%s pr=%s head=%s target=%s\n' "$REQUEST_ID" "$REPO" "$PR" "$HEAD_SHA" "$TARGET"
@@ -226,12 +248,13 @@ if ! command -v herdr >/dev/null 2>&1; then
 fi
 
 set +e
-herdr_out="$(herdr agent prompt "$TARGET" "$MSG" 2>&1)"
+herdr agent prompt "$TARGET" "$MSG" >/dev/null 2>&1
 rc=$?
 set -e
 
 if [ "$rc" -ne 0 ]; then
-  echo "error: failed to deliver review request to ${TARGET} (herdr_exit=${rc}): ${herdr_out}" >&2
+  # Never echo raw reviewer/herdr output to stderr (it may contain verdict text).
+  echo "error: review request delivery failed (target=${TARGET} herdr_exit=${rc})" >&2
   exit 1
 fi
 
