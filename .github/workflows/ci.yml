@@ -40,6 +40,17 @@ jobs:
         with:
           fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
 
+      - name: Check stale base review policy drift
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "${BASE_REF}"
+          LIVE_BASE_SHA="$(git rev-parse "origin/${BASE_REF}")"
+          bash scripts/check-stale-base-policy.sh --base-sha "$BASE_SHA" --live-base-sha "$LIVE_BASE_SHA"
+
       - name: Classify changed files
         id: scope
         env:
@@ -106,6 +117,15 @@ jobs:
       - name: Run CI scope unit tests
         if: runner.os != 'Windows' && (needs.changes.outputs.run_full == 'true' || needs.changes.outputs.run_scripts == 'true')
         run: python3 -m unittest discover -s scripts -p "test_*.py" -v
+
+      - name: Run Astra review gate conformance tests
+        if: runner.os != 'Windows' && (needs.changes.outputs.run_full == 'true' || needs.changes.outputs.run_scripts == 'true')
+        run: |
+          sh -n scripts/request-astra-review.sh
+          sh -n scripts/verify-astra-review.sh
+          sh -n scripts/merge-with-astra-review.sh
+          bash -n scripts/check-stale-base-policy.sh
+          sh scripts/test_astra_review_gate.sh
 
       - name: Check Unix install script syntax
         if: runner.os != 'Windows' && (needs.changes.outputs.run_full == 'true' || needs.changes.outputs.run_scripts == 'true')

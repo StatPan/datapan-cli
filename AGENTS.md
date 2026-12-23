@@ -42,6 +42,29 @@ This repository delivers a local CLI for install → search → access guidance 
 
 ## Delegation and safety
 - One issue and one branch per change; state scope and acceptance criteria before delegation.
+
+### Independent review
+- Run the reviewer as a separate process/run from the implementer:
+  - `gira run start <issue> --repo StatPan/datapan-cli --role reviewer --apply --exec`
+  - `gira run collect --id <REVIEW_RUN_ID> --repo StatPan/datapan-cli` (never `--latest`)
+- Create the PR review receipt only with `gira run receipt --id <REVIEW_RUN_ID> --ticket <issue> --repo StatPan/datapan-cli --implementer-id <ID> --implementer-run-ref <REF> --evidence-ref <structured evidence comment URL> --apply` (dry-run `--dry-run`).
+- `scripts/request-astra-review.sh` exit `0` means only `REQUEST_SENT`; it is not a verdict, prints no verdict words, and `--help`/`-h` is usage exit `2`.
+
+### Merge gate
+- Use only `scripts/merge-with-astra-review.sh --pr <PR>`; it has no direct `gh pr merge`.
+- Before merge it re-runs `scripts/verify-astra-review.sh` against live remote `head`/`base` SHA/`base_ref`, resolves exactly one same-repo linked ticket via `gh pr view --json closingIssuesReferences`, and delegates with `--expect-head <FULL_SHA> --apply` (dry-run `--dry-run`) to `gira ticket finish <ticket> --repo <OWNER/REPO>`.
+- Do not merge on unresolved blockers, `CHANGES_REQUESTED`, unavailable verification, or missing/ambiguous/foreign-repo linked tickets. Use only verdict words `확인됨` / `확인 안 됨` / `관측 불가`.
+
+### Receipt and behavioral evidence
+- Independence requires distinct reviewer/implementer IDs and run refs (`reviewer.id`/`reviewer.run_ref` != `implementer.id`/`implementer.run_ref`); account separation is not required, and `allowed_recorders` is a hygiene check.
+- Receipts use only standard Gira fields (`schema_version`, `repository`, `pull_request`, `head_sha`, `base_ref`, `base_sha`, `verdict`, `reviewer`, `implementer`, `recorder`, `independent`, `evidence_refs`, `findings`, `supersedes_review_ids`, `limitations`). Never put `acceptance_evidence`, `falsification`, or `code_notes` in the receipt (Gira rejects unknown fields).
+- Put behavioral evidence in a PR comment by the trusted recorder containing `<!-- gira:independent-review-evidence/v1 -->` plus JSON (`schema_version=gira-independent-review-evidence/v1`, `repository`, `pull_request`, `head_sha`, `base_sha`, `base_ref`, `acceptance_evidence`, `falsification`, optional `code_notes`), and include its `#issuecomment-<ID>` URL in `evidence_refs`. Also accept the exact `gira ticket note --kind check --target pr` prefix (`## Check` + blank line, optional `Context:` trailer).
+- `scripts/verify-astra-review.sh` fetches the referenced remote PR comments and checks author == `recorder`, target repo/PR, and head/base/ref binding. GO requires complete observed `acceptance_evidence` (`status` met/충족, real/실제 or substitute/대체 with `scope_note`) and `falsification`; otherwise exit `3`. `evidence_refs` may also contain ordinary PR comment/PR URLs, but exactly one structured evidence comment is required. `code_notes` is never pass evidence.
+
+### Policy sources and failure reasons
+- Merge blocking is Gira `finish_review_policy` only (no GitHub branch protection/required checks). Base `main` `.gira/config.yaml` sets `finish_review_policy: required_or_recorded_independent` and `branch_policy.mode: github-flow`; allowed list comes from base commit `config/independent-review-gate.v1.json`. The CLI verifier supports only `required_or_recorded_independent`; `none`/`required` fail closed as unsupported by this repository gate (repo scope, not a claim that Gira blocked the mode).
+- Contract: `StatPan/gira` repository `docs/finish-review-policy.md`. Gira base-tip equality is the first defense (official blocker `review_policy_stale_base`); `scripts/verify-astra-review.sh` also fails closed on `pr.base.sha != live base tip` with `reason=review_policy_stale_base` (auxiliary detail `base_sha_stale`, exit `1`). CI `scripts/check-stale-base-policy.sh` is the separate repo copy check: base `.gira/config.yaml` and gate JSON Git blob OIDs must be unchanged; unrelated commits pass.
+- Distinguish policy failures from observation failures: missing base `.gira/config.yaml` or top-level policy key -> `review_policy_not_configured`; invalid/duplicate/nested config or policy, or recorded mode missing/invalid gate JSON -> `review_policy_invalid`; GitHub API failure -> `review_evidence_unavailable` / `관측 불가` (never reclassified as a policy error).
 - Never perform live calls without permission; use offline mocks for provider work.
 - Never rotate secrets, expose credentials, publish releases, create release tags, or make destructive infrastructure changes.
 - CLI release publication is an operator-approved step.

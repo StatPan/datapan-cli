@@ -1,0 +1,23 @@
+{
+  "schema_version": "work-finish-result/v1",
+  "repo": "StatPan/datapan-cli",
+  "issue": 253,
+  "dry_run": true,
+  "pr_number": 254,
+  "blockers": ["checks", "review_required_but_absent"],
+  "review_policy": {
+    "value": "required_or_recorded_independent",
+    "source": "base_commit:f1476f867c59e22b09e9712b2de414cc70eefc0a:config/independent-review-gate.v1.json",
+    "recorded_review": {
+      "allowed_recorders": ["StatPan"],
+      "allowed_base_branches": ["main"]
+    }
+  },
+  "review_evidence": {
+    "status": "blocked",
+    "head_sha": "25c49344b24bd5106c354d1c6ac1523947d9ca60",
+    "base_sha": "f1476f867c59e22b09e9712b2de414cc70eefc0a",
+    "base_tip_sha": "f1476f867c59e22b09e9712b2de414cc70eefc0a",
+    "blocker": "review_required_but_absent"
+  }
+}
