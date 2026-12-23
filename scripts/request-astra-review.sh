@@ -54,6 +54,24 @@ sanitize_one_line() {
   printf '%s' "$1" | tr '\r\n' '  ' | sed 's/[[:space:]][[:space:]]*/ /g; s/^ //; s/ $//'
 }
 
+require_flag_value() {
+  flag="$1"
+  count="$2"
+  val="${3-}"
+  if [ "$count" -lt 2 ] || [ -z "$val" ]; then
+    echo "missing value for ${flag}" >&2
+    usage
+    exit 2
+  fi
+  case "$val" in
+    -*)
+      echo "missing value for ${flag}: got option ${val}" >&2
+      usage
+      exit 2
+      ;;
+  esac
+}
+
 TARGET="${ASTRA_REVIEW_TARGET:-product-main}"
 REPO=""
 PR=""
@@ -69,27 +87,27 @@ while [ $# -gt 0 ]; do
       exit 0
       ;;
     --pr)
-      [ $# -ge 2 ] || { echo "missing value for --pr" >&2; usage; exit 2; }
+      require_flag_value "$1" "$#" "${2-}"
       PR="$2"
       shift 2
       ;;
     --repo)
-      [ $# -ge 2 ] || { echo "missing value for --repo" >&2; usage; exit 2; }
+      require_flag_value "$1" "$#" "${2-}"
       REPO="$2"
       shift 2
       ;;
     --target)
-      [ $# -ge 2 ] || { echo "missing value for --target" >&2; usage; exit 2; }
+      require_flag_value "$1" "$#" "${2-}"
       TARGET="$2"
       shift 2
       ;;
     --scope)
-      [ $# -ge 2 ] || { echo "missing value for --scope" >&2; usage; exit 2; }
+      require_flag_value "$1" "$#" "${2-}"
       SCOPE="$2"
       shift 2
       ;;
     --acceptance)
-      [ $# -ge 2 ] || { echo "missing value for --acceptance" >&2; usage; exit 2; }
+      require_flag_value "$1" "$#" "${2-}"
       ACCEPTANCE="$2"
       shift 2
       ;;
