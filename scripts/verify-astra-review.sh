@@ -241,9 +241,14 @@ ALLOWED_KEYS = {
     "findings",
     "supersedes_review_ids",
     "limitations",
+    "acceptance_evidence",
+    "falsification",
+    "code_notes",
 }
 IDENTITY_KEYS = {"id", "kind", "run_ref"}
 FINDING_KEYS = {"id", "severity", "status", "summary", "evidence_refs"}
+ACCEPTANCE_KEYS = {"criterion", "command", "observed_output", "status", "environment", "scope_note"}
+FALSIFICATION_KEYS = {"if_wrong_signal", "observed"}
 
 
 def fail(code: int, msg: str) -> None:
@@ -359,6 +364,41 @@ def parse_policy_yaml(text: str) -> dict:
             elif indent <= 2 and ":" in stripped:
                 list_target = None
     return cfg
+
+
+def validate_go_behavioral_evidence(receipt: dict) -> str | None:
+    # Return a failure reason if a GO receipt lacks complete observed acceptance
+    # evidence or falsification. Code notes are never accepted as pass evidence.
+    code_notes = receipt.get("code_notes")
+    if code_notes is not None and not (
+        isinstance(code_notes, list) and all(is_non_empty_str(n) for n in code_notes)
+    ):
+        return "code_notes must be an array of non-empty strings"
+
+    ev = receipt.get("acceptance_evidence")
+    if not isinstance(ev, list) or len(ev) == 0:
+        return "GO receipt requires non-empty acceptance_evidence"
+    for item in ev:
+        if not isinstance(item, dict) or set(item.keys()) - ACCEPTANCE_KEYS:
+            return "acceptance_evidence item has invalid structure or unknown field"
+        for req_key in ("criterion", "command", "observed_output"):
+            if not is_non_empty_str(item.get(req_key)):
+                return f"acceptance_evidence item missing {req_key}"
+        st = item.get("status")
+        if st not in ("met", "충족"):
+            return f"acceptance_evidence criterion is not met (status={st!r})"
+        env = item.get("environment")
+        if env not in ("real", "실제", "substitute", "대체"):
+            return f"acceptance_evidence item has invalid environment={env!r}"
+        if env in ("substitute", "대체") and not is_non_empty_str(item.get("scope_note")):
+            return "substitute environment evidence requires non-empty scope_note"
+
+    fals = receipt.get("falsification")
+    if not isinstance(fals, dict) or set(fals.keys()) != FALSIFICATION_KEYS:
+        return "GO receipt requires falsification object with if_wrong_signal and observed"
+    if not is_non_empty_str(fals.get("if_wrong_signal")) or not is_non_empty_str(fals.get("observed")):
+        return "falsification requires non-empty if_wrong_signal and observed"
+    return None
 
 
 def decode_receipt(body: str):
@@ -665,7 +705,11 @@ for r in sorted_reviews:
             latest_current = ("blocked", rid, login, receipt["reviewer"]["id"].strip())
         continue
     if current:
-        latest_current = ("go", rid, login, receipt["reviewer"]["id"].strip())
+        ev_err = validate_go_behavioral_evidence(receipt)
+        if ev_err is not None:
+            latest_current = ("evidence_blocked", rid, login, receipt["reviewer"]["id"].strip(), ev_err)
+        else:
+            latest_current = ("go", rid, login, receipt["reviewer"]["id"].strip())
 
 if unresolved_malformed:
     fail(1, f"관측 불가: unresolved malformed receipt(s) {sorted(unresolved_malformed.keys())}")
@@ -675,6 +719,9 @@ if unresolved_findings:
 if latest_current and latest_current[0] == "go":
     _, rid, login, reviewer_id = latest_current
     fail(0, f"확인됨 review_id={rid} recorder={login} reviewer={reviewer_id} pr={pr_num} head={live_head} base={live_base_sha}")
+if latest_current and latest_current[0] == "evidence_blocked":
+    _, rid, login, reviewer_id, ev_err = latest_current
+    fail(3, f"확인 안 됨 review_id={rid} recorder={login} reviewer={reviewer_id} pr={pr_num} head={live_head} reason={ev_err}")
 if latest_current and latest_current[0] == "blocked":
     _, rid, login, reviewer_id = latest_current
     fail(3, f"확인 안 됨 review_id={rid} recorder={login} reviewer={reviewer_id} pr={pr_num} head={live_head}")

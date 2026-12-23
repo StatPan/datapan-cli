@@ -170,6 +170,17 @@ receipt_body() {
   python3 - "$@" <<'PY'
 import json, sys
 verdict, head, base_ref, base_sha, recorder, rev_id, rev_ref, imp_id, imp_ref, indep, evidence_json, findings_json, sup_json = sys.argv[1:14]
+acc_json = sys.argv[14] if len(sys.argv) > 14 else json.dumps([{
+    "criterion": "CLI built binary runs cleanly",
+    "command": "datapan version --json",
+    "observed_output": "{\"version\":\"0.1.47\"}",
+    "status": "met",
+    "environment": "real",
+}])
+fals_json = sys.argv[15] if len(sys.argv) > 15 else json.dumps({
+    "if_wrong_signal": "non-zero exit or invalid JSON",
+    "observed": "exit 0 with valid version JSON",
+})
 def parse_opt(v):
     return None if v == "__NULL__" else v
 obj = {
@@ -188,6 +199,10 @@ obj = {
     "findings": json.loads(findings_json),
     "limitations": ["No live provider calls executed."],
 }
+if acc_json != "__OMIT__":
+    obj["acceptance_evidence"] = json.loads(acc_json)
+if fals_json != "__OMIT__":
+    obj["falsification"] = json.loads(fals_json)
 sup = json.loads(sup_json)
 if sup:
     obj["supersedes_review_ids"] = sup
@@ -410,5 +425,31 @@ pass "merge wrapper blocks merge on BLOCKED receipt without calling gh pr merge 
 set +e; "$MRG" --help >/dev/null 2>&1; rc=$?; set -e
 [ "$rc" -eq 2 ] || fail "test 26 exit=$rc want 2"
 pass "merge wrapper --help exits 2"
+
+# --- behavioral acceptance-evidence & falsification tests (28-33) ---
+ACC_VALID='[{"criterion":"c1","command":"cmd","observed_output":"ok","status":"met","environment":"real"}]'
+ACC_UNMET='[{"criterion":"c1","command":"cmd","observed_output":"fail","status":"미충족","environment":"real"}]'
+ACC_NO_OUT='[{"criterion":"c1","command":"cmd","observed_output":"","status":"met","environment":"real"}]'
+ACC_SUB_NO_SCOPE='[{"criterion":"c1","command":"cmd","observed_output":"ok","status":"met","environment":"substitute"}]'
+ACC_SUB_OK='[{"criterion":"c1","command":"cmd","observed_output":"ok","status":"충족","environment":"대체","scope_note":"offline mock only"}]'
+FALS_OK='{"if_wrong_signal":"exit!=0","observed":"exit=0"}'
+
+run_ev_case() {
+  name="$1"; acc="$2"; fals="$3"; want="$4"
+  body="$(receipt_body GO "$HEAD_A" dev "$BASE_A" review-bot rev-1 https://example.test/rev-1 imp-1 https://example.test/imp-1 true "$EV_OK" '[]' '[]' "$acc" "$fals")"
+  dir="${TMP}/ev_${PASS}"
+  rm -rf "$dir"
+  make_gh_fixture "$dir" "$HEAD_A" dev "$BASE_A" "$POLICY_YAML" "[$(review_json 201 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$body")]"
+  set +e; env PATH="${dir}:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null; rc=$?; set -e
+  [ "$rc" -eq "$want" ] || fail "${name}: exit=${rc}, want ${want}"
+  pass "${name}"
+}
+
+run_ev_case "GO with empty acceptance_evidence exits 3" '[]' "$FALS_OK" 3
+run_ev_case "GO with unmet (미충족) criterion exits 3" "$ACC_UNMET" "$FALS_OK" 3
+run_ev_case "GO with empty observed_output exits 3" "$ACC_NO_OUT" "$FALS_OK" 3
+run_ev_case "GO with substitute env missing scope_note exits 3" "$ACC_SUB_NO_SCOPE" "$FALS_OK" 3
+run_ev_case "GO with missing falsification exits 3" "$ACC_VALID" "__OMIT__" 3
+run_ev_case "GO with substitute env + scope_note + falsification exits 0" "$ACC_SUB_OK" "$FALS_OK" 0
 
 echo "ALL ${PASS} CONFORMANCE TESTS PASSED"
