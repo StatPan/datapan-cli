@@ -366,7 +366,7 @@ def parse_policy_yaml(text: str) -> dict:
     return cfg
 
 
-def validate_go_behavioral_evidence(receipt: dict) -> str | None:
+def validate_go_behavioral_evidence(receipt: dict):
     # Return a failure reason if a GO receipt lacks complete observed acceptance
     # evidence or falsification. Code notes are never accepted as pass evidence.
     code_notes = receipt.get("code_notes")
