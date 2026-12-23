@@ -75,7 +75,20 @@ require_flag_value() {
   esac
 }
 
+has_line_break() {
+  nl='
+'
+  cr="$(printf '\r')"
+  case "$1" in
+    *"$nl"*|*"$cr"*) return 0 ;;
+  esac
+  return 1
+}
+
 matches_ere() {
+  if has_line_break "$1"; then
+    return 1
+  fi
   printf '%s\n' "$1" | grep -Eq "$2"
 }
 
@@ -116,6 +129,11 @@ while [ $# -gt 0 ]; do
       ;;
   esac
 done
+
+if has_line_break "$PR" || has_line_break "$REPO" || has_line_break "$EXPECTED_HEAD"; then
+  echo "invalid option value: embedded line break" >&2
+  exit 2
+fi
 
 if [ -z "$REPO" ]; then
   origin_url="$(git remote get-url origin 2>/dev/null || true)"
@@ -169,16 +187,26 @@ meta_out="$(python3 - "${TMP_DIR}/pr.json" "$EXPECTED_HEAD" <<'PY'
 import json, re, sys
 pr_path, exp_head = sys.argv[1:3]
 data = json.load(open(pr_path, encoding="utf-8"))
-head = ((data.get("head") or {}).get("sha") or "").strip().lower()
-base = (data.get("base") or {})
-base_sha = (base.get("sha") or "").strip().lower()
-base_ref = (base.get("ref") or "").strip()
-sha_re = re.compile(r"^[0-9a-f]{40}$")
-if not sha_re.fullmatch(head) or not sha_re.fullmatch(base_sha) or not base_ref:
+head_raw = (data.get("head") or {}).get("sha")
+base = data.get("base") or {}
+base_sha_raw = base.get("sha")
+base_ref = base.get("ref")
+sha_re = re.compile(r"^[0-9a-fA-F]{40}$")
+ref_re = re.compile(r"^[^\s\x00-\x1f\x7f]+$")
+if (
+    not isinstance(head_raw, str)
+    or not isinstance(base_sha_raw, str)
+    or not sha_re.fullmatch(head_raw)
+    or not sha_re.fullmatch(base_sha_raw)
+    or not isinstance(base_ref, str)
+    or not ref_re.fullmatch(base_ref)
+):
     print("INVALID_PR_META", file=sys.stderr)
     sys.exit(10)
+head = head_raw.lower()
+base_sha = base_sha_raw.lower()
 if exp_head and exp_head != head:
-    print(f"HEAD_MISMATCH:{exp_head}:{head}", file=sys.stderr)
+    print("HEAD_MISMATCH", file=sys.stderr)
     sys.exit(11)
 print(base_sha)
 print(base_ref)
@@ -207,10 +235,10 @@ set +e
 live_base_tip="$(python3 - "${TMP_DIR}/base_ref.json" <<'PY'
 import json, re, sys
 data = json.load(open(sys.argv[1], encoding="utf-8"))
-sha = ((data.get("object") or {}).get("sha") or "").strip().lower()
-if not re.fullmatch(r"^[0-9a-f]{40}$", sha):
+raw = (data.get("object") or {}).get("sha")
+if not isinstance(raw, str) or not re.fullmatch(r"^[0-9a-fA-F]{40}$", raw):
     sys.exit(1)
-print(sha)
+print(raw.lower())
 PY
 )"
 tip_meta_rc=$?
@@ -351,6 +379,7 @@ SCHEMA = "gira-independent-review/v1"
 EVIDENCE_MARKER = "<!-- gira:independent-review-evidence/v1 -->"
 EVIDENCE_SCHEMA = "gira-independent-review-evidence/v1"
 SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+BASE_REF_RE = re.compile(r"^[^\s\x00-\x1f\x7f]+$")
 # Keep receipt keys exactly aligned with gira's IndependentReviewReceipt so a
 # receipt accepted here is also accepted by `gira ticket finish`.
 ALLOWED_KEYS = {
@@ -441,7 +470,7 @@ def parse_rfc3339(raw: str) -> dt.datetime:
 
 
 def is_full_sha(val) -> bool:
-    return isinstance(val, str) and bool(SHA_RE.fullmatch(val.strip()))
+    return isinstance(val, str) and bool(SHA_RE.fullmatch(val))
 
 
 LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
@@ -644,25 +673,25 @@ def validate_go_behavioral_evidence(
         if not isinstance(ev_pr, int) or isinstance(ev_pr, bool) or ev_pr != pr_num:
             return "structured evidence pull_request mismatch"
 
-        rec_head = str(receipt.get("head_sha") or "").strip().lower()
+        rec_head = str(receipt.get("head_sha") or "").lower()
         if (
             not is_full_sha(evidence.get("head_sha"))
-            or evidence["head_sha"].strip().lower() != live_head.strip().lower()
-            or evidence["head_sha"].strip().lower() != rec_head
+            or evidence["head_sha"].lower() != live_head.lower()
+            or evidence["head_sha"].lower() != rec_head
         ):
             return "structured evidence head_sha mismatch"
-        rec_base = str(receipt.get("base_sha") or "").strip().lower()
+        rec_base = str(receipt.get("base_sha") or "").lower()
         if (
             not is_full_sha(evidence.get("base_sha"))
-            or evidence["base_sha"].strip().lower() != live_base_sha.strip().lower()
-            or evidence["base_sha"].strip().lower() != rec_base
+            or evidence["base_sha"].lower() != live_base_sha.lower()
+            or evidence["base_sha"].lower() != rec_base
         ):
             return "structured evidence base_sha mismatch"
         ev_base_ref = evidence.get("base_ref")
         if (
             not isinstance(ev_base_ref, str)
-            or ev_base_ref.strip() != live_base_ref.strip()
-            or ev_base_ref.strip() != str(receipt.get("base_ref") or "").strip()
+            or ev_base_ref != live_base_ref
+            or ev_base_ref != str(receipt.get("base_ref") or "")
         ):
             return "structured evidence base_ref mismatch"
         ev_err = validate_behavioral_evidence(evidence)
@@ -745,8 +774,8 @@ def validate_receipt_history(repo: str, pr_num: int, allowed_recorders: set, log
         raise ValueError("pull_request mismatch")
     if not is_full_sha(receipt.get("head_sha")) or not is_full_sha(receipt.get("base_sha")):
         raise ValueError("head_sha or base_sha must be 40-char hex")
-    if not isinstance(receipt.get("base_ref"), str) or not receipt["base_ref"].strip():
-        raise ValueError("missing base_ref")
+    if not isinstance(receipt.get("base_ref"), str) or not BASE_REF_RE.fullmatch(receipt["base_ref"]):
+        raise ValueError("invalid base_ref")
     rec_login = receipt.get("recorder")
     if not isinstance(rec_login, str) or rec_login.strip().lower() != login.lower() or login.lower() not in allowed_recorders:
         raise ValueError("untrusted recorder")
@@ -832,9 +861,21 @@ if base_policy != "required_or_recorded_independent":
 pr_num = int(pr_arg)
 
 pr_data = json.load(open(pr_path, encoding="utf-8"))
-live_head = pr_data["head"]["sha"].strip().lower()
-live_base_sha = pr_data["base"]["sha"].strip().lower()
-live_base_ref = pr_data["base"]["ref"].strip()
+head_raw = (pr_data.get("head") or {}).get("sha")
+base_obj = pr_data.get("base") or {}
+base_sha_raw = base_obj.get("sha")
+live_base_ref = base_obj.get("ref")
+if (
+    not isinstance(head_raw, str)
+    or not SHA_RE.fullmatch(head_raw)
+    or not isinstance(base_sha_raw, str)
+    or not SHA_RE.fullmatch(base_sha_raw)
+    or not isinstance(live_base_ref, str)
+    or not BASE_REF_RE.fullmatch(live_base_ref)
+):
+    fail(1, "관측 불가: reason=review_evidence_unavailable live PR metadata invalid")
+live_head = head_raw.lower()
+live_base_sha = base_sha_raw.lower()
 
 cfg_meta = json.load(open(cfg_path, encoding="utf-8"))
 if cfg_meta.get("type") != "file" or cfg_meta.get("path") != policy_file or cfg_meta.get("encoding") != "base64":
@@ -950,7 +991,8 @@ for r in sorted_reviews:
         continue
     rid = r.get("id")
     r_state = str(r.get("state") or "").strip().upper()
-    r_commit = str(r.get("commit_id") or "").strip().lower()
+    commit_raw = r.get("commit_id")
+    r_commit = commit_raw.lower() if isinstance(commit_raw, str) else ""
 
     if r_state != "COMMENTED" or dec_err is not None:
         unresolved_malformed[rid] = login_lower
@@ -962,15 +1004,15 @@ for r in sorted_reviews:
         unresolved_malformed[rid] = login_lower
         latest_current = ("malformed", str(exc))
         continue
-    if r_commit != receipt["head_sha"].strip().lower():
+    if r_commit != receipt["head_sha"].lower():
         unresolved_malformed[rid] = login_lower
         latest_current = ("malformed", "review commit_id does not match receipt head_sha")
         continue
 
     current = (
-        receipt["head_sha"].strip().lower() == live_head
-        and receipt["base_sha"].strip().lower() == live_base_sha
-        and receipt["base_ref"].strip() == live_base_ref
+        receipt["head_sha"].lower() == live_head
+        and receipt["base_sha"].lower() == live_base_sha
+        and receipt["base_ref"] == live_base_ref
     )
     if not current:
         stale = True

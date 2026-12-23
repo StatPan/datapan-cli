@@ -1075,6 +1075,209 @@ set +e; env PATH="${dir}:${VENV_PREFIX}/usr/bin:/bin" "$VER" --repo "$fix_repo" 
 compare_fixture "$fix" "$rc" "${dir}/out"
 pass "gira oracle fixture not_configured.json matches mock verifier verdict (blocked/review_policy_not_configured, exit 1)"
 
+# --- F1 embedded LF/CR and full-string identifier validation regressions ---
+F1_NL='
+'
+F1_CR="$(printf '\r')"
+
+assert_no_f1_raw() {
+  text="$1"; label="$2"
+  case "$text" in
+    *F1_RAW_MARK*) fail "${label}: echoed raw caller input" ;;
+  esac
+}
+
+request_f1_case() {
+  name="$1"; shift
+  sentinel="${TMP}/f1_req_sent_${PASS}"
+  hdir="${TMP}/f1_req_hdr_${PASS}"
+  rm -rf "$hdir" "$sentinel"
+  make_herdr "$hdir" 0 "should-not-run" "$sentinel"
+  set +e
+  env PATH="${hdir}:${VENV_PREFIX}/usr/bin:/bin" "$REQ" --repo StatPan/datapan-cli --pr 256 --head "$HEAD_A" --request-id req-ok --scope scope-text --acceptance acceptance-text "$@" >"${TMP}/f1_req_out" 2>"${TMP}/f1_req_err"
+  rc=$?
+  set -e
+  [ "$rc" -eq 2 ] || fail "${name}: exit=$rc want 2 out=$(cat "${TMP}/f1_req_out") err=$(cat "${TMP}/f1_req_err")"
+  [ ! -e "$sentinel" ] || fail "${name}: herdr invoked"
+  assert_no_verdict_words "$(cat "${TMP}/f1_req_out")$(cat "${TMP}/f1_req_err")" "$name"
+  assert_no_f1_raw "$(cat "${TMP}/f1_req_out")$(cat "${TMP}/f1_req_err")" "$name"
+  pass "$name"
+}
+for brname in LF CR; do
+  if [ "$brname" = LF ]; then br="$F1_NL"; else br="$F1_CR"; fi
+  request_f1_case "request --head embedded ${brname} rejected (exit 2)" --head "${HEAD_A}${br}F1_RAW_MARK 확인됨"
+  request_f1_case "request --request-id embedded ${brname} rejected (exit 2)" --request-id "req-ok${br}F1_RAW_MARK 확인됨"
+  request_f1_case "request --pr embedded ${brname} rejected (exit 2)" --pr "256${br}F1_RAW_MARK 확인됨"
+  request_f1_case "request --repo embedded ${brname} rejected (exit 2)" --repo "StatPan/datapan-cli${br}F1_RAW_MARK 확인됨"
+  request_f1_case "request --target embedded ${brname} rejected (exit 2)" --target "product-main${br}F1_RAW_MARK 확인됨"
+done
+request_f1_case "request --dry-run embedded newline rejected (exit 2)" --request-id "req-ok${F1_NL}F1_RAW_MARK 확인됨" --dry-run
+
+SENT_F1_FREE="${TMP}/f1_req_free_sent"
+make_herdr "${TMP}/f1_req_free" 0 "ok" "$SENT_F1_FREE"
+set +e
+env PATH="${TMP}/f1_req_free:${VENV_PREFIX}/usr/bin:/bin" "$REQ" --repo StatPan/datapan-cli --pr 256 --head "$HEAD_A" --request-id req-free --scope "범위 설명${F1_NL}둘째 줄" --acceptance "수용 기준 유지" >"${TMP}/f1_req_free_out" 2>"${TMP}/f1_req_free_err"
+rc=$?
+set -e
+[ "$rc" -eq 0 ] && [ -e "$SENT_F1_FREE" ] && [ "$(wc -l < "${TMP}/f1_req_free_out")" -eq 1 ] || fail "F1 freeform scope/acceptance preserved: rc=$rc out=$(cat "${TMP}/f1_req_free_out") err=$(cat "${TMP}/f1_req_free_err")"
+assert_no_verdict_words "$(cat "${TMP}/f1_req_free_out")$(cat "${TMP}/f1_req_free_err")" "F1 freeform"
+pass "request keeps free-form scope/acceptance behavior single-line and safe (exit 0)"
+
+verify_f1_option_case() {
+  name="$1"; repo_val="$2"; pr_val="$3"; head_val="$4"
+  dir="${TMP}/f1_ver_${PASS}"
+  rm -rf "$dir"; mkdir -p "$dir"
+  cat > "${dir}/gh" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "${dir}/gh.log"
+exit 1
+EOF
+  chmod +x "${dir}/gh"
+  set +e
+  env PATH="${dir}:${VENV_PREFIX}/usr/bin:/bin" "$VER" --repo "$repo_val" --pr "$pr_val" --head "$head_val" >"${dir}/out" 2>&1
+  rc=$?
+  set -e
+  [ "$rc" -eq 2 ] || fail "${name}: exit=$rc want 2 out=$(cat "${dir}/out")"
+  [ ! -e "${dir}/gh.log" ] || fail "${name}: gh invoked"
+  assert_no_verdict_words "$(cat "${dir}/out")" "$name"
+  assert_no_f1_raw "$(cat "${dir}/out")" "$name"
+  pass "$name"
+}
+for brname in LF CR; do
+  if [ "$brname" = LF ]; then br="$F1_NL"; else br="$F1_CR"; fi
+  verify_f1_option_case "verify --repo embedded ${brname} rejected (exit 2)" "StatPan/datapan-cli${br}F1_RAW_MARK 확인됨" 256 "$HEAD_A"
+  verify_f1_option_case "verify --pr embedded ${brname} rejected (exit 2)" StatPan/datapan-cli "256${br}F1_RAW_MARK 확인됨" "$HEAD_A"
+  verify_f1_option_case "verify --head embedded ${brname} rejected (exit 2)" StatPan/datapan-cli 256 "${HEAD_A}${br}F1_RAW_MARK 확인됨"
+done
+
+verify_remote_meta_case() {
+  name="$1"; head_val="$2"; base_sha_val="$3"; base_ref_val="$4"
+  dir="${TMP}/f1_vmeta_${PASS}"
+  rm -rf "$dir"; mkdir -p "$dir"
+  python3 - "${dir}/pr.json" "$head_val" "$base_sha_val" "$base_ref_val" <<'PY'
+import json, sys
+out, head, base, ref = sys.argv[1:5]
+json.dump({"head": {"sha": head}, "base": {"sha": base, "ref": ref}}, open(out, "w", encoding="utf-8"))
+PY
+  cat > "${dir}/gh" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "${dir}/gh.log"
+case "\${2-}" in
+  repos/StatPan/datapan-cli/pulls/256)
+    cat "${dir}/pr.json"
+    exit 0
+    ;;
+esac
+printf '%s\n' "\$*" >> "${dir}/unexpected.log"
+exit 1
+EOF
+  chmod +x "${dir}/gh"
+  set +e
+  env PATH="${dir}:${VENV_PREFIX}/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >"${dir}/out" 2>&1
+  rc=$?
+  set -e
+  [ "$rc" -eq 1 ] && grep -q "live PR metadata invalid" "${dir}/out" && [ ! -e "${dir}/unexpected.log" ] || fail "${name}: rc=$rc out=$(cat "${dir}/out")"
+  assert_no_f1_raw "$(cat "${dir}/out")" "$name"
+  case "$(cat "${dir}/out")" in *확인됨*) fail "${name}: leaked verdict word" ;; esac
+  pass "$name"
+}
+verify_remote_meta_case "verify rejects remote head_sha with trailing LF" "${HEAD_A}${F1_NL}" "$BASE_A" main
+verify_remote_meta_case "verify rejects remote head_sha with embedded LF" "${HEAD_A}${F1_NL}F1_RAW_MARK 확인됨" "$BASE_A" main
+verify_remote_meta_case "verify rejects remote base_sha with trailing CR" "$HEAD_A" "${BASE_A}${F1_CR}" main
+verify_remote_meta_case "verify rejects remote base_ref with trailing LF" "$HEAD_A" "$BASE_A" "main${F1_NL}"
+verify_remote_meta_case "verify rejects remote base_ref with embedded newline" "$HEAD_A" "$BASE_A" "main${F1_NL}F1_RAW_MARK 확인됨"
+
+dir="${TMP}/f1_live_tip"
+rm -rf "$dir"
+make_gh_fixture "$dir" "$HEAD_A" main "$BASE_A" "$POLICY_JSON" "$R_OK"
+python3 - "${dir}/base_ref.json" "${BASE_A}${F1_NL}" <<'PY'
+import json, sys
+json.dump({"object": {"sha": sys.argv[2]}}, open(sys.argv[1], "w", encoding="utf-8"))
+PY
+set +e
+env PATH="${dir}:${VENV_PREFIX}/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >"${dir}/out" 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 1 ] && grep -q "reason=review_evidence_unavailable detail=live_base_tip_unavailable" "${dir}/out" || fail "verify remote live_base_tip trailing LF: rc=$rc out=$(cat "${dir}/out")"
+assert_no_f1_raw "$(cat "${dir}/out")" "verify remote live_base_tip trailing LF"
+pass "verify rejects remote live base tip SHA with trailing LF (exit 1)"
+
+B_F1_HEAD_NL="$(receipt_body GO "${HEAD_A}${F1_NL}" main "$BASE_A" review-bot rev-1 https://example.test/rev-1 imp-1 https://example.test/imp-1 true "$EV_OK" '[]' '[]')"
+dir="${TMP}/f1_receipt_sha"
+rm -rf "$dir"
+make_gh_fixture "$dir" "$HEAD_A" main "$BASE_A" "$POLICY_JSON" "[$(review_json 180 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$B_F1_HEAD_NL")]"
+set +e
+env PATH="${dir}:${VENV_PREFIX}/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >"${dir}/out" 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 1 ] && grep -q "reason=recorded_review_invalid" "${dir}/out" || fail "receipt head_sha trailing LF: rc=$rc out=$(cat "${dir}/out")"
+pass "verify rejects receipt head_sha with trailing LF (full-string SHA)"
+
+EB_F1_HEAD_NL="$(evidence_body "${HEAD_A}${F1_NL}" main "$BASE_A" "$ACC_VALID" "$FALS_OK")"
+run_evidence_raw_case "structured evidence head_sha trailing LF rejected (exit 3)" "$EB_F1_HEAD_NL" 3 "structured evidence head_sha mismatch"
+
+merge_f1_option_case() {
+  name="$1"; shift
+  dir="${TMP}/f1_mrg_${PASS}"
+  rm -rf "$dir"; mkdir -p "$dir"
+  cat > "${dir}/gh" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "${dir}/gh.log"
+exit 99
+EOF
+  cat > "${dir}/gira" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "${dir}/gira.log"
+exit 99
+EOF
+  chmod +x "${dir}/gh" "${dir}/gira"
+  set +e
+  env PATH="${dir}:${VENV_PREFIX}/usr/bin:/bin" "$MRG" --repo StatPan/datapan-cli --pr 256 --dry-run "$@" >"${dir}/out" 2>&1
+  rc=$?
+  set -e
+  [ "$rc" -eq 2 ] && [ ! -e "${dir}/gh.log" ] && [ ! -e "${dir}/gira.log" ] || fail "${name}: rc=$rc out=$(cat "${dir}/out")"
+  assert_no_verdict_words "$(cat "${dir}/out")" "$name"
+  assert_no_f1_raw "$(cat "${dir}/out")" "$name"
+  pass "$name"
+}
+for brname in LF CR; do
+  if [ "$brname" = LF ]; then br="$F1_NL"; else br="$F1_CR"; fi
+  merge_f1_option_case "merge --repo embedded ${brname} rejected (exit 2)" --repo "StatPan/datapan-cli${br}F1_RAW_MARK 확인됨"
+  merge_f1_option_case "merge --pr embedded ${brname} rejected (exit 2)" --pr "256${br}F1_RAW_MARK 확인됨"
+  merge_f1_option_case "merge --method embedded ${brname} rejected (exit 2)" --method "squash${br}F1_RAW_MARK 확인됨"
+done
+
+merge_f1_live_head_case() {
+  name="$1"; payload="$2"
+  dir="${TMP}/f1_mlive_${PASS}"
+  rm -rf "$dir"; mkdir -p "$dir"
+  cat > "${dir}/gh" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "${dir}/gh.log"
+if [ "\${1-}" = api ]; then
+  printf '%s' "${payload}"
+  exit 0
+fi
+exit 99
+EOF
+  cat > "${dir}/gira" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "${dir}/gira.log"
+exit 99
+EOF
+  chmod +x "${dir}/gh" "${dir}/gira"
+  set +e
+  env PATH="${dir}:${VENV_PREFIX}/usr/bin:/bin" "$MRG" --repo StatPan/datapan-cli --pr 256 --dry-run >"${dir}/out" 2>&1
+  rc=$?
+  set -e
+  [ "$rc" -eq 1 ] && grep -q "invalid live PR head SHA" "${dir}/out" && [ ! -e "${dir}/gira.log" ] && [ "$(wc -l < "${dir}/gh.log")" -eq 1 ] || fail "${name}: rc=$rc calls=$(wc -l < "${dir}/gh.log") out=$(cat "${dir}/out")"
+  assert_no_f1_raw "$(cat "${dir}/out")" "$name"
+  case "$(cat "${dir}/out")" in *확인됨*) fail "${name}: leaked verdict word" ;; esac
+  pass "$name"
+}
+merge_f1_live_head_case "merge rejects remote live head SHA with embedded LF" "${HEAD_A}${F1_NL}F1_RAW_MARK 확인됨"
+merge_f1_live_head_case "merge rejects remote live head SHA with trailing CR" "${HEAD_A}${F1_CR}"
+
 # --- shared stale-base guard tests (34-39) ---
 make_gh_fixture "${TMP}/g34" "$HEAD_A" main "$BASE_A" "$POLICY_JSON" "$R_OK" "ok" "${TMP}/g34/merge.log" "pr-author" "$BASE_B" "$POLICY_JSON"
 set +e; env PATH="${TMP}/g34:${VENV_PREFIX}/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null 2>"${TMP}/e34"; rc=$?; set -e

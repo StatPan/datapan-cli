@@ -94,6 +94,28 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+has_line_break() {
+  nl='
+'
+  cr="$(printf '\r')"
+  case "$1" in
+    *"$nl"*|*"$cr"*) return 0 ;;
+  esac
+  return 1
+}
+
+matches_ere() {
+  if has_line_break "$1"; then
+    return 1
+  fi
+  printf '%s\n' "$1" | grep -Eq "$2"
+}
+
+if has_line_break "$PR" || has_line_break "$REPO" || has_line_break "$METHOD"; then
+  echo "invalid option value: embedded line break" >&2
+  exit 2
+fi
+
 if [ -z "$REPO" ]; then
   origin_url="$(git remote get-url origin 2>/dev/null || true)"
   REPO="$(normalize_repo "$origin_url")"
@@ -103,8 +125,8 @@ if [ -z "$PR" ] || [ -z "$REPO" ]; then
   usage
   exit 2
 fi
-printf '%s\n' "$PR" | grep -Eq '^[0-9]+$' || { echo "invalid --pr" >&2; exit 2; }
-printf '%s\n' "$REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' || { echo "invalid --repo" >&2; exit 2; }
+matches_ere "$PR" '^[0-9]+$' || { echo "invalid --pr" >&2; exit 2; }
+matches_ere "$REPO" '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' || { echo "invalid --repo" >&2; exit 2; }
 case "$METHOD" in
   squash) ;;
   *) echo "invalid --method: gira ticket finish only supports squash" >&2; exit 2 ;;
@@ -130,8 +152,12 @@ if [ "$head_rc" -ne 0 ]; then
   echo "관측 불가: failed to query live PR head" >&2
   exit 1
 fi
-live_head="$(printf '%s' "$live_head" | tr -d '\r\n' | tr 'A-F' 'a-f')"
-printf '%s\n' "$live_head" | grep -Eq '^[0-9a-f]{40}$' || { echo "관측 불가: invalid live PR head SHA" >&2; exit 1; }
+if has_line_break "$live_head"; then
+  echo "관측 불가: invalid live PR head SHA" >&2
+  exit 1
+fi
+live_head="$(printf '%s' "$live_head" | tr 'A-F' 'a-f')"
+matches_ere "$live_head" '^[0-9a-f]{40}$' || { echo "관측 불가: invalid live PR head SHA" >&2; exit 1; }
 
 # Pre-merge re-verification pinned to live_head.
 set +e
@@ -154,12 +180,12 @@ fi
 
 set +e
 ticket_out="$(python3 - "${TMP_DIR}/closing.json" "$REPO" <<'PY'
-import json, sys
+import json, re, sys
 try:
     data = json.load(open(sys.argv[1], encoding="utf-8"))
 except Exception:
     sys.exit(10)
-repo = sys.argv[2].strip().lower()
+repo = sys.argv[2].lower()
 refs = data.get("closingIssuesReferences") if isinstance(data, dict) else None
 if not isinstance(refs, list) or len(refs) != 1:
     sys.exit(11)
@@ -169,13 +195,14 @@ if not isinstance(item, dict):
 target = item.get("repository")
 full = ""
 if isinstance(target, dict):
-    full = str(target.get("nameWithOwner") or target.get("full_name") or "").strip()
+    raw_full = target.get("nameWithOwner") or target.get("full_name") or ""
+    full = raw_full if isinstance(raw_full, str) else ""
     if not full:
-        owner = str(((target.get("owner") or {}) if isinstance(target.get("owner"), dict) else {}).get("login") or "").strip()
-        name = str(target.get("name") or "").strip()
-        if owner and name:
-            full = f"{owner}/{name}"
-if full.lower() != repo:
+        owner_raw = ((target.get("owner") or {}) if isinstance(target.get("owner"), dict) else {}).get("login")
+        name_raw = target.get("name")
+        if isinstance(owner_raw, str) and isinstance(name_raw, str):
+            full = f"{owner_raw}/{name_raw}"
+if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", full) or full.lower() != repo:
     sys.exit(13)
 number = item.get("number")
 if not isinstance(number, int) or isinstance(number, bool) or number <= 0:

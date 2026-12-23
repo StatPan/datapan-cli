@@ -71,7 +71,20 @@ require_flag_value() {
   esac
 }
 
+has_line_break() {
+  nl='
+'
+  cr="$(printf '\r')"
+  case "$1" in
+    *"$nl"*|*"$cr"*) return 0 ;;
+  esac
+  return 1
+}
+
 matches_ere() {
+  if has_line_break "$1"; then
+    return 1
+  fi
   printf '%s\n' "$1" | grep -Eq "$2"
 }
 
@@ -172,12 +185,23 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# Single-line identifiers must never carry LF/CR: reject before any external
+# call or output, without echoing raw caller input.
+if has_line_break "$REPO" || has_line_break "$PR" || has_line_break "$HEAD_SHA" || has_line_break "$REQUEST_ID" || has_line_break "$TARGET"; then
+  echo "invalid option value: embedded line break" >&2
+  exit 2
+fi
+
 if [ -z "$REPO" ]; then
   origin_url="$(git remote get-url origin 2>/dev/null || true)"
   REPO="$(normalize_repo "$origin_url")"
 fi
 if [ -z "$HEAD_SHA" ]; then
   HEAD_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
+fi
+if has_line_break "$REPO" || has_line_break "$HEAD_SHA"; then
+  echo "invalid option value: embedded line break" >&2
+  exit 2
 fi
 
 REPO="$(sanitize_one_line "$REPO")"
