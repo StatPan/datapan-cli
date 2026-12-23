@@ -911,5 +911,5 @@ credentials, and other third-party material remain subject to their own terms;
 see [source rights](docs/source-rights.md).
 
 See [NOTICE](NOTICE), [contributing guidance](CONTRIBUTING.md),
-[security reporting](SECURITY.md), and [Datapan name and logo
+[security reporting](SECURITY_BROKEN_PROOF.md), and [Datapan name and logo
 guidance](TRADEMARKS.md).
