@@ -129,20 +129,31 @@ make_gh_fixture() {
   yaml_mode="${7:-ok}" # ok | 404 | 500
   merge_log="${8:-${dir}/merge.log}"
   pr_author="${9:-pr-author}"
+  live_tip_sha="${10:-${base_sha}}"
+  tip_policy_text="${11:-${policy_text}}"
   mkdir -p "$dir"
-  python3 - "$dir" "$head_sha" "$base_ref" "$base_sha" "$policy_text" "$reviews_json" "$pr_author" <<'PY'
-import base64, json, os, sys
-d, head_sha, base_ref, base_sha, policy_text, reviews_json, pr_author = sys.argv[1:8]
+  python3 - "$dir" "$head_sha" "$base_ref" "$base_sha" "$policy_text" "$reviews_json" "$pr_author" "$live_tip_sha" "$tip_policy_text" <<'PY'
+import base64, hashlib, json, os, sys
+d, head_sha, base_ref, base_sha, policy_text, reviews_json, pr_author, live_tip_sha, tip_policy_text = sys.argv[1:10]
 open(os.path.join(d, "pr.json"), "w", encoding="utf-8").write(json.dumps({
     "head": {"sha": head_sha},
     "base": {"ref": base_ref, "sha": base_sha},
     "user": {"login": pr_author},
 }))
-open(os.path.join(d, "cfg.json"), "w", encoding="utf-8").write(json.dumps({
-    "type": "file",
-    "path": "config/independent-review-gate.v1.json",
-    "encoding": "base64",
-    "content": base64.b64encode(policy_text.encode("utf-8")).decode("ascii"),
+def write_cfg(fname, text):
+    raw = text.encode("utf-8")
+    blob_sha = hashlib.sha1(b"blob " + str(len(raw)).encode("ascii") + b"\0" + raw).hexdigest()
+    open(os.path.join(d, fname), "w", encoding="utf-8").write(json.dumps({
+        "type": "file",
+        "path": "config/independent-review-gate.v1.json",
+        "sha": blob_sha,
+        "encoding": "base64",
+        "content": base64.b64encode(raw).decode("ascii"),
+    }))
+write_cfg("cfg.json", policy_text)
+write_cfg("cfg_tip.json", tip_policy_text)
+open(os.path.join(d, "base_ref.json"), "w", encoding="utf-8").write(json.dumps({
+    "object": {"sha": live_tip_sha},
 }))
 open(os.path.join(d, "reviews.json"), "w", encoding="utf-8").write(reviews_json)
 PY
@@ -166,21 +177,33 @@ if [ "\$1" = "api" ]; then
       fi
       exit 0
       ;;
+    repos/*/git/ref/heads/*)
+      cat "${dir}/base_ref.json"
+      exit 0
+      ;;
     repos/*/contents/config/independent-review-gate.v1.json)
       case "\$*" in
-        *"ref=${base_sha}"*) ;;
-        *) echo "wrong ref" >&2; exit 9 ;;
+        *"ref=${base_sha}"*)
+          if [ "${yaml_mode}" = "404" ]; then
+            echo "HTTP 404 Not Found" >&2
+            exit 1
+          fi
+          if [ "${yaml_mode}" = "500" ]; then
+            echo "HTTP 500 Internal Server Error" >&2
+            exit 1
+          fi
+          cat "${dir}/cfg.json"
+          exit 0
+          ;;
+        *"ref=${live_tip_sha}"*)
+          cat "${dir}/cfg_tip.json"
+          exit 0
+          ;;
+        *)
+          echo "wrong ref" >&2
+          exit 9
+          ;;
       esac
-      if [ "${yaml_mode}" = "404" ]; then
-        echo "HTTP 404 Not Found" >&2
-        exit 1
-      fi
-      if [ "${yaml_mode}" = "500" ]; then
-        echo "HTTP 500 Internal Server Error" >&2
-        exit 1
-      fi
-      cat "${dir}/cfg.json"
-      exit 0
       ;;
     repos/*/contents/.gira/config.*)
       echo "LEGACY_POLICY_TOUCHED" >> "${dir}/legacy.log"
@@ -487,5 +510,76 @@ run_ev_case "GO with empty observed_output exits 3" "$ACC_NO_OUT" "$FALS_OK" 3
 run_ev_case "GO with substitute env missing scope_note exits 3" "$ACC_SUB_NO_SCOPE" "$FALS_OK" 3
 run_ev_case "GO with missing falsification exits 3" "$ACC_VALID" "__OMIT__" 3
 run_ev_case "GO with substitute env + scope_note + falsification exits 0" "$ACC_SUB_OK" "$FALS_OK" 0
+
+# --- stale-base policy parity tests (34-39) ---
+make_gh_fixture "${TMP}/g34" "$HEAD_A" main "$BASE_A" "$POLICY_JSON" "$R_OK" "ok" "${TMP}/g34/merge.log" "pr-author" "$BASE_B" "$POLICY_JSON"
+env PATH="${TMP}/g34:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null || fail "test 34 expected exit 0 when tip policy matches"
+pass "verify allows moved base tip when gate policy blob matches (exit 0)"
+
+POLICY_JSON_TIP_CHANGED="$(cat <<'EOF'
+{
+  "schema_version": "independent-review-gate/v1",
+  "policy": "required_or_recorded_independent",
+  "allowed_recorders": [
+    "review-bot",
+    "second-recorder"
+  ],
+  "allowed_base_branches": [
+    "main"
+  ]
+}
+EOF
+)"
+make_gh_fixture "${TMP}/g35" "$HEAD_A" main "$BASE_A" "$POLICY_JSON" "$R_OK" "ok" "${TMP}/g35/merge.log" "pr-author" "$BASE_B" "$POLICY_JSON_TIP_CHANGED"
+set +e; env PATH="${TMP}/g35:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null 2>"${TMP}/e35"; rc=$?; set -e
+[ "$rc" -eq 1 ] && grep -q "stale PR base" "${TMP}/e35" || fail "test 35 rc=$rc err=$(cat "${TMP}/e35")"
+pass "verify blocks stale PR base when live tip policy changed (exit 1)"
+
+STALE_CHK="${ROOT_DIR}/scripts/check-stale-base-policy.sh"
+GIT_FIX="${TMP}/git_stale"
+mkdir -p "$GIT_FIX/.gira" "$GIT_FIX/config"
+(
+  cd "$GIT_FIX"
+  git init -q
+  git config user.email "test@example.test"
+  git config user.name "Test"
+  echo "init" > README.md
+  git add README.md
+  git commit -qm "no policy yet"
+  C_NO_POLICY="$(git rev-parse HEAD)"
+
+  printf '%s\n' "$POLICY_JSON" > config/independent-review-gate.v1.json
+  printf 'finish_review_policy: required_or_recorded_independent\n' > .gira/config.yaml
+  git add config/independent-review-gate.v1.json .gira/config.yaml
+  git commit -qm "add policy"
+  C_POLICY_V1="$(git rev-parse HEAD)"
+
+  echo "unrelated" > app.txt
+  git add app.txt
+  git commit -qm "unrelated change"
+  C_UNRELATED="$(git rev-parse HEAD)"
+
+  printf '%s\n' "$POLICY_JSON_TIP_CHANGED" > config/independent-review-gate.v1.json
+  git add config/independent-review-gate.v1.json
+  git commit -qm "tighten policy"
+  C_POLICY_V2="$(git rev-parse HEAD)"
+
+  sh "$STALE_CHK" --base-sha "$C_POLICY_V1" --base-ref main --base-tip "$C_UNRELATED" >/dev/null || exit 11
+  set +e
+  sh "$STALE_CHK" --base-sha "$C_NO_POLICY" --base-ref main --base-tip "$C_POLICY_V1" >/dev/null 2>"${TMP}/s37"
+  rc37=$?
+  sh "$STALE_CHK" --base-sha "$C_POLICY_V1" --base-ref main --base-tip "$C_POLICY_V2" >/dev/null 2>"${TMP}/s38"
+  rc38=$?
+  sh "$STALE_CHK" --base-sha "$C_POLICY_V1" --base-ref main --base-tip "$C_NO_POLICY" >/dev/null 2>"${TMP}/s39"
+  rc39=$?
+  set -e
+  [ "$rc37" -eq 1 ] && grep -q "STALE_BASE_POLICY" "${TMP}/s37" || exit 12
+  [ "$rc38" -eq 1 ] && grep -q "STALE_BASE_POLICY" "${TMP}/s38" || exit 13
+  [ "$rc39" -eq 1 ] && grep -q "STALE_BASE_POLICY" "${TMP}/s39" || exit 14
+) || fail "stale-base-policy git fixture failed ($?)"
+pass "check-stale-base-policy passes when policy blobs match tip (exit 0)"
+pass "check-stale-base-policy blocks PR base predating gate file (exit 1)"
+pass "check-stale-base-policy blocks PR base with older policy content than tip (exit 1)"
+pass "check-stale-base-policy fails closed when live tip lacks gate file (exit 1)"
 
 echo "ALL ${PASS} CONFORMANCE TESTS PASSED"

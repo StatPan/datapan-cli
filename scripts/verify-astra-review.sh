@@ -157,7 +157,7 @@ if [ "$pr_rc" -ne 0 ]; then
 fi
 
 set +e
-base_sha="$(python3 - "${TMP_DIR}/pr.json" "$EXPECTED_HEAD" <<'PY'
+meta_out="$(python3 - "${TMP_DIR}/pr.json" "$EXPECTED_HEAD" <<'PY'
 import json, re, sys
 pr_path, exp_head = sys.argv[1:3]
 data = json.load(open(pr_path, encoding="utf-8"))
@@ -173,6 +173,7 @@ if exp_head and exp_head != head:
     print(f"HEAD_MISMATCH:{exp_head}:{head}", file=sys.stderr)
     sys.exit(11)
 print(base_sha)
+print(base_ref)
 PY
 )"
 meta_rc=$?
@@ -181,6 +182,8 @@ if [ "$meta_rc" -ne 0 ]; then
   echo "관측 불가: live PR metadata invalid or --head does not match live head" >&2
   exit 1
 fi
+base_sha="$(printf '%s\n' "$meta_out" | sed -n '1p')"
+base_ref="$(printf '%s\n' "$meta_out" | sed -n '2p')"
 
 # Read policy strictly from immutable base commit (never local checkout or PR head).
 POLICY_FILE="config/independent-review-gate.v1.json"
@@ -191,6 +194,64 @@ set -e
 if [ "$cfg_rc" -ne 0 ]; then
   echo "관측 불가: failed to read base policy ${POLICY_FILE} at ref=${base_sha} (gh_exit=${cfg_rc})" >&2
   exit 1
+fi
+
+# Verify live target branch tip policy parity so stale-base PRs cannot bypass
+# newly added or tightened review gate policies.
+set +e
+gh api "repos/${REPO}/git/ref/heads/${base_ref}" > "${TMP_DIR}/base_ref.json" 2>/dev/null
+ref_rc=$?
+set -e
+if [ "$ref_rc" -ne 0 ]; then
+  echo "관측 불가: failed to query live ${base_ref} tip (gh_exit=${ref_rc})" >&2
+  exit 1
+fi
+
+set +e
+live_base_tip="$(python3 - "${TMP_DIR}/base_ref.json" <<'PY'
+import json, re, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+sha = ((data.get("object") or {}).get("sha") or "").strip().lower()
+if not re.fullmatch(r"^[0-9a-f]{40}$", sha):
+    sys.exit(1)
+print(sha)
+PY
+)"
+tip_meta_rc=$?
+set -e
+if [ "$tip_meta_rc" -ne 0 ]; then
+  echo "관측 불가: live ${base_ref} tip metadata invalid" >&2
+  exit 1
+fi
+
+if [ "$live_base_tip" != "$base_sha" ]; then
+  set +e
+  gh api "repos/${REPO}/contents/${POLICY_FILE}" --method GET -f "ref=${live_base_tip}" > "${TMP_DIR}/cfg_tip.json" 2>/dev/null
+  tip_cfg_rc=$?
+  set -e
+  if [ "$tip_cfg_rc" -ne 0 ]; then
+    echo "관측 불가: failed to read live ${base_ref} tip policy ${POLICY_FILE} at ref=${live_base_tip} (gh_exit=${tip_cfg_rc})" >&2
+    exit 1
+  fi
+  set +e
+  python3 - "${TMP_DIR}/cfg.json" "${TMP_DIR}/cfg_tip.json" <<'PY'
+import base64, json, sys
+base_obj = json.load(open(sys.argv[1], encoding="utf-8"))
+tip_obj = json.load(open(sys.argv[2], encoding="utf-8"))
+b_sha = (base_obj.get("sha") or "").strip().lower()
+t_sha = (tip_obj.get("sha") or "").strip().lower()
+if b_sha and t_sha:
+    sys.exit(0 if b_sha == t_sha else 1)
+b_raw = base64.b64decode("".join((base_obj.get("content") or "").split()))
+t_raw = base64.b64decode("".join((tip_obj.get("content") or "").split()))
+sys.exit(0 if b_raw == t_raw else 1)
+PY
+  parity_rc=$?
+  set -e
+  if [ "$parity_rc" -ne 0 ]; then
+    echo "관측 불가: stale PR base ${base_sha} policy differs from live ${base_ref} tip ${live_base_tip}; update PR branch" >&2
+    exit 1
+  fi
 fi
 
 set +e
