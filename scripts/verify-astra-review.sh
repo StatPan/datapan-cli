@@ -79,7 +79,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help)
       usage
-      exit 0
+      exit 2
       ;;
     --pr)
       require_flag_value "$1" "$#" "${2-}"

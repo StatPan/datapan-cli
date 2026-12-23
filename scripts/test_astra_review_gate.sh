@@ -296,4 +296,11 @@ set +e; "$VER" --pr --head "$HEAD_A" >/dev/null 2>&1; rc=$?; set -e
 [ "$rc" -eq 2 ] || fail "test 17b exit=$rc want 2"
 pass "verify blocks on active CHANGES_REQUESTED (exit 3) and rejects option-like flags (exit 2)"
 
+# 18. verify --help / -h must NOT exit 0 (usage exit 2)
+for flag in --help -h; do
+  set +e; "$VER" "$flag" >/dev/null 2>&1; rc=$?; set -e
+  [ "$rc" -eq 2 ] || fail "test 18 ($flag) exit=$rc want 2"
+done
+pass "verify --help and -h exit 2 (never 0 without receipt)"
+
 echo "ALL ${PASS} CONFORMANCE TESTS PASSED"
