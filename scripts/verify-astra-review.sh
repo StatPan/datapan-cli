@@ -1,30 +1,32 @@
 #!/bin/sh
 set -eu
 
-# Verify an Astra review verdict bound to the LIVE remote PR head commit.
-# Looks for exact full-line PR comment markers from allowlisted authors within
-# the freshness window:
-#   ASTRA_VERDICT request_id=<id> head=<40-char-sha> 판정=확인됨|확인 안 됨
+# Verify a gira:independent-review/v1 PR review receipt bound to the LIVE
+# remote PR head, base SHA, base ref, and base-committed review policy.
+# Mirrors apps/gira/internal/gira/finish_review_policy.go rules.
 #
 # Exit codes:
-#   0  확인됨 (latest valid matching marker for live remote PR head)
-#   1  관측 불가 (no valid marker, head mismatch, expired, untrusted author, gh error)
+#   0  확인됨 (valid current-head/base GO receipt with clear history)
+#   1  관측 불가 (missing/stale/malformed receipt, policy missing/ineligible,
+#      head mismatch, or GitHub API failure)
 #   2  usage or validation error
-#   3  확인 안 됨 (latest valid matching marker for live remote PR head)
+#   3  확인 안 됨 (current BLOCKED receipt, unresolved blocking finding, or
+#      active CHANGES_REQUESTED review)
 
 usage() {
   cat >&2 <<'EOF'
 Usage:
-  scripts/verify-astra-review.sh --pr PR_NUMBER [--repo OWNER/REPO] [--head SHA40] [--request-id ID] [--allowed-authors CSV] [--max-age-hours HOURS]
+  scripts/verify-astra-review.sh --pr PR_NUMBER [--repo OWNER/REPO] [--head SHA40]
 
 Defaults:
-  --repo             auto-detected from git remote origin (OWNER/REPO)
-  --allowed-authors  ${ASTRA_ALLOWED_AUTHORS:-StatPan,github-actions[bot]}
-  --max-age-hours    ${ASTRA_MAX_AGE_HOURS:-24}
+  --repo  auto-detected from git remote origin (OWNER/REPO)
 
-Note:
-  Always queries live remote PR head via GitHub API. If --head is supplied,
-  it must match the live remote PR head exactly or verification fails with 1.
+Notes:
+  - Always reads policy from the immutable PR base commit (.gira/config.yaml
+    or .gira/config.toml), never from local checkout or PR head.
+  - Always queries live remote PR head SHA, base SHA, and base ref.
+  - Evaluates GitHub PR reviews (state=COMMENTED) beginning with:
+      <!-- gira:independent-review/v1 -->
 
 Exit codes:
   0  확인됨
@@ -38,24 +40,12 @@ normalize_repo() {
   raw="$1"
   raw="${raw%.git}"
   case "$raw" in
-    git@github.com:*)
-      printf '%s\n' "${raw#git@github.com:}"
-      ;;
-    ssh://git@github.com/*)
-      printf '%s\n' "${raw#ssh://git@github.com/}"
-      ;;
-    https://github.com/*)
-      printf '%s\n' "${raw#https://github.com/}"
-      ;;
-    http://github.com/*)
-      printf '%s\n' "${raw#http://github.com/}"
-      ;;
-    */*)
-      printf '%s\n' "$raw"
-      ;;
-    *)
-      printf ''
-      ;;
+    git@github.com:*) printf '%s\n' "${raw#git@github.com:}" ;;
+    ssh://git@github.com/*) printf '%s\n' "${raw#ssh://git@github.com/}" ;;
+    https://github.com/*) printf '%s\n' "${raw#https://github.com/}" ;;
+    http://github.com/*) printf '%s\n' "${raw#http://github.com/}" ;;
+    */*) printf '%s\n' "$raw" ;;
+    *) printf '' ;;
   esac
 }
 
@@ -84,9 +74,6 @@ matches_ere() {
 PR=""
 REPO=""
 EXPECTED_HEAD=""
-REQUEST_ID=""
-ALLOWED_AUTHORS="${ASTRA_ALLOWED_AUTHORS:-StatPan,github-actions[bot]}"
-MAX_AGE_HOURS="${ASTRA_MAX_AGE_HOURS:-24}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -107,21 +94,6 @@ while [ $# -gt 0 ]; do
     --head)
       require_flag_value "$1" "$#" "${2-}"
       EXPECTED_HEAD="$2"
-      shift 2
-      ;;
-    --request-id)
-      require_flag_value "$1" "$#" "${2-}"
-      REQUEST_ID="$2"
-      shift 2
-      ;;
-    --allowed-authors)
-      require_flag_value "$1" "$#" "${2-}"
-      ALLOWED_AUTHORS="$2"
-      shift 2
-      ;;
-    --max-age-hours)
-      require_flag_value "$1" "$#" "${2-}"
-      MAX_AGE_HOURS="$2"
       shift 2
       ;;
     -*)
@@ -147,7 +119,6 @@ if [ -z "$PR" ] || [ -z "$REPO" ]; then
   usage
   exit 2
 fi
-
 if ! matches_ere "$PR" '^[0-9]+$'; then
   echo "invalid --pr: must be numeric PR number" >&2
   exit 2
@@ -163,14 +134,6 @@ if [ -n "$EXPECTED_HEAD" ]; then
     exit 2
   fi
 fi
-if [ -n "$REQUEST_ID" ] && ! matches_ere "$REQUEST_ID" '^[A-Za-z0-9._-]{1,128}$'; then
-  echo "invalid --request-id: allowed chars [A-Za-z0-9._-] (1..128)" >&2
-  exit 2
-fi
-if ! matches_ere "$MAX_AGE_HOURS" '^[1-9][0-9]*$'; then
-  echo "invalid --max-age-hours: must be positive integer" >&2
-  exit 2
-fi
 
 if ! command -v gh >/dev/null 2>&1; then
   echo "관측 불가: gh command not found" >&2
@@ -181,118 +144,481 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 1
 fi
 
-set +e
-remote_head="$(gh api "repos/${REPO}/pulls/${PR}" --jq '.head.sha' 2>/dev/null)"
-head_rc=$?
-set -e
-if [ "$head_rc" -ne 0 ]; then
-  echo "관측 불가: failed to query live PR head (gh_exit=${head_rc})" >&2
-  exit 1
-fi
-remote_head="$(printf '%s' "$remote_head" | tr -d '\r\n' | tr 'A-F' 'a-f')"
-if ! matches_ere "$remote_head" '^[0-9a-f]{40}$'; then
-  echo "관측 불가: remote PR head is not a valid 40-char SHA" >&2
-  exit 1
-fi
-
-if [ -n "$EXPECTED_HEAD" ] && [ "$EXPECTED_HEAD" != "$remote_head" ]; then
-  echo "관측 불가: supplied head=${EXPECTED_HEAD} does not match live PR head=${remote_head}"
-  exit 1
-fi
-
-TMP_COMMENTS="$(mktemp)"
-trap 'rm -f "$TMP_COMMENTS"' EXIT
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
 
 set +e
-gh api "repos/${REPO}/issues/${PR}/comments" --paginate > "$TMP_COMMENTS" 2>/dev/null
-comments_rc=$?
+gh api "repos/${REPO}/pulls/${PR}" > "${TMP_DIR}/pr.json" 2>/dev/null
+pr_rc=$?
 set -e
-if [ "$comments_rc" -ne 0 ]; then
-  echo "관측 불가: failed to read PR comments (gh_exit=${comments_rc})" >&2
+if [ "$pr_rc" -ne 0 ]; then
+  echo "관측 불가: failed to query live PR metadata (gh_exit=${pr_rc})" >&2
   exit 1
 fi
 
-python3 - "$TMP_COMMENTS" "$remote_head" "$REQUEST_ID" "$ALLOWED_AUTHORS" "$MAX_AGE_HOURS" "$PR" <<'PY'
+set +e
+base_sha="$(python3 - "${TMP_DIR}/pr.json" "$EXPECTED_HEAD" <<'PY'
+import json, re, sys
+pr_path, exp_head = sys.argv[1:3]
+data = json.load(open(pr_path, encoding="utf-8"))
+head = ((data.get("head") or {}).get("sha") or "").strip().lower()
+base = (data.get("base") or {})
+base_sha = (base.get("sha") or "").strip().lower()
+base_ref = (base.get("ref") or "").strip()
+sha_re = re.compile(r"^[0-9a-f]{40}$")
+if not sha_re.fullmatch(head) or not sha_re.fullmatch(base_sha) or not base_ref:
+    print("INVALID_PR_META", file=sys.stderr)
+    sys.exit(10)
+if exp_head and exp_head != head:
+    print(f"HEAD_MISMATCH:{exp_head}:{head}", file=sys.stderr)
+    sys.exit(11)
+print(base_sha)
+PY
+)"
+meta_rc=$?
+set -e
+if [ "$meta_rc" -ne 0 ]; then
+  echo "관측 불가: live PR metadata invalid or --head does not match live head" >&2
+  exit 1
+fi
+
+# Read policy strictly from immutable base commit (never local checkout or PR head).
+POLICY_FILE=""
+for candidate in ".gira/config.yaml" ".gira/config.toml"; do
+  set +e
+  gh api "repos/${REPO}/contents/${candidate}" --method GET -f "ref=${base_sha}" > "${TMP_DIR}/cfg.json" 2>/dev/null
+  cfg_rc=$?
+  set -e
+  if [ "$cfg_rc" -eq 0 ]; then
+    POLICY_FILE="$candidate"
+    break
+  fi
+done
+if [ -z "$POLICY_FILE" ]; then
+  echo "관측 불가: base commit ${base_sha} has no readable .gira/config.yaml or .gira/config.toml" >&2
+  exit 1
+fi
+
+set +e
+gh api "repos/${REPO}/pulls/${PR}/reviews" --paginate --slurp > "${TMP_DIR}/reviews.json" 2>/dev/null
+rev_rc=$?
+set -e
+if [ "$rev_rc" -ne 0 ]; then
+  echo "관측 불가: failed to read PR reviews (gh_exit=${rev_rc})" >&2
+  exit 1
+fi
+
+python3 - "$REPO" "$PR" "${TMP_DIR}/pr.json" "${TMP_DIR}/cfg.json" "$POLICY_FILE" "${TMP_DIR}/reviews.json" <<'PY'
+import base64
 import datetime as dt
 import json
 import re
 import sys
+import urllib.parse
 
-comments_path, live_head, target_req, authors_csv, max_age_str, pr_num = sys.argv[1:7]
-allowed_authors = {a.strip() for a in authors_csv.split(",") if a.strip()}
-max_age = dt.timedelta(hours=int(max_age_str))
-future_skew = dt.timedelta(minutes=5)
-now = dt.datetime.now(dt.timezone.utc)
+MARKER = "<!-- gira:independent-review/v1 -->"
+SCHEMA = "gira-independent-review/v1"
+SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+ALLOWED_KEYS = {
+    "schema_version",
+    "repository",
+    "pull_request",
+    "head_sha",
+    "base_ref",
+    "base_sha",
+    "verdict",
+    "reviewer",
+    "implementer",
+    "recorder",
+    "independent",
+    "evidence_refs",
+    "findings",
+    "supersedes_review_ids",
+    "limitations",
+}
+IDENTITY_KEYS = {"id", "kind", "run_ref"}
+FINDING_KEYS = {"id", "severity", "status", "summary", "evidence_refs"}
 
-raw = open(comments_path, encoding="utf-8").read()
-decoder = json.JSONDecoder()
-idx = 0
-length = len(raw)
-comments = []
+
+def fail(code: int, msg: str) -> None:
+    print(msg)
+    sys.exit(code)
+
+
+def parse_rfc3339(raw: str) -> dt.datetime:
+    val = raw.strip()
+    if val.endswith("Z"):
+        val = val[:-1] + "+00:00"
+    parsed = dt.datetime.fromisoformat(val)
+    if parsed.tzinfo is None:
+        raise ValueError("missing timezone")
+    return parsed
+
+
+def is_full_sha(val) -> bool:
+    return isinstance(val, str) and bool(SHA_RE.fullmatch(val.strip()))
+
+
+def valid_evidence_refs(refs) -> bool:
+    if not isinstance(refs, list) or len(refs) == 0:
+        return False
+    for ref in refs:
+        if not isinstance(ref, str):
+            return False
+        parsed = urllib.parse.urlparse(ref.strip())
+        if parsed.scheme != "https" or not parsed.netloc or parsed.username is not None or parsed.password is not None:
+            return False
+    return True
+
+
+def non_empty_strings(vals) -> bool:
+    return isinstance(vals, list) and len(vals) > 0 and all(isinstance(v, str) and v.strip() != "" for v in vals)
+
+
+def parse_policy_yaml(text: str) -> dict:
+    # Minimal strict subset parser matching .gira/config.yaml structure.
+    cfg = {
+        "repo": "",
+        "finish_review_policy": "",
+        "allowed_recorders": [],
+        "allowed_base_branches": [],
+    }
+    in_recorded = False
+    list_target = None
+    for raw_line in text.replace("\r\n", "\n").split("\n"):
+        line = raw_line.split("#", 1)[0].rstrip()
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        stripped = line.strip()
+        if indent == 0:
+            in_recorded = False
+            list_target = None
+            if stripped.startswith("repo:"):
+                cfg["repo"] = stripped.split(":", 1)[1].strip().strip("\"'")
+            elif stripped.startswith("finish_review_policy:"):
+                cfg["finish_review_policy"] = stripped.split(":", 1)[1].strip().strip("\"'")
+            elif stripped == "recorded_review:":
+                in_recorded = True
+        elif in_recorded:
+            if stripped.startswith("allowed_recorders:"):
+                list_target = "allowed_recorders"
+                rest = stripped.split(":", 1)[1].strip()
+                if rest.startswith("[") and rest.endswith("]"):
+                    inner = rest[1:-1].strip()
+                    if inner:
+                        cfg[list_target].extend([x.strip().strip("\"'") for x in inner.split(",") if x.strip()])
+                    list_target = None
+            elif stripped.startswith("allowed_base_branches:"):
+                list_target = "allowed_base_branches"
+                rest = stripped.split(":", 1)[1].strip()
+                if rest.startswith("[") and rest.endswith("]"):
+                    inner = rest[1:-1].strip()
+                    if inner:
+                        cfg[list_target].extend([x.strip().strip("\"'") for x in inner.split(",") if x.strip()])
+                    list_target = None
+            elif stripped.startswith("- ") and list_target:
+                cfg[list_target].append(stripped[2:].strip().strip("\"'"))
+            elif indent <= 2 and ":" in stripped:
+                list_target = None
+    return cfg
+
+
+def decode_receipt(body: str):
+    trimmed = (body or "").strip()
+    if not trimmed.startswith(MARKER):
+        return None, False, None
+    raw = trimmed[len(MARKER):].strip()
+    decoder = json.JSONDecoder()
+    try:
+        obj, end_idx = decoder.raw_decode(raw, 0)
+    except Exception as exc:
+        return None, True, f"invalid JSON: {exc}"
+    if raw[end_idx:].strip() != "":
+        return None, True, "receipt contains trailing JSON"
+    if not isinstance(obj, dict):
+        return None, True, "receipt root must be JSON object"
+    extra = set(obj.keys()) - ALLOWED_KEYS
+    if extra:
+        return None, True, f"unknown fields: {sorted(extra)}"
+    return obj, True, None
+
+
+def validate_receipt_history(repo: str, pr_num: int, allowed_recorders: set, login: str, receipt: dict) -> None:
+    if receipt.get("schema_version") != SCHEMA:
+        raise ValueError("unsupported schema_version")
+    rec_repo = receipt.get("repository")
+    if not isinstance(rec_repo, str) or rec_repo.strip().lower() != repo.lower():
+        raise ValueError("repository mismatch")
+    if not isinstance(receipt.get("pull_request"), int) or isinstance(receipt.get("pull_request"), bool) or receipt.get("pull_request") != pr_num:
+        raise ValueError("pull_request mismatch")
+    if not is_full_sha(receipt.get("head_sha")) or not is_full_sha(receipt.get("base_sha")):
+        raise ValueError("head_sha or base_sha must be 40-char hex")
+    if not isinstance(receipt.get("base_ref"), str) or not receipt["base_ref"].strip():
+        raise ValueError("missing base_ref")
+    rec_login = receipt.get("recorder")
+    if not isinstance(rec_login, str) or rec_login.strip().lower() != login.lower() or login.lower() not in allowed_recorders:
+        raise ValueError("untrusted recorder")
+    if receipt.get("independent") is not True:
+        raise ValueError("independent must be true")
+
+    reviewer = receipt.get("reviewer")
+    implementer = receipt.get("implementer")
+    if not isinstance(reviewer, dict) or not isinstance(implementer, dict):
+        raise ValueError("reviewer and implementer must be objects")
+    if set(reviewer.keys()) - IDENTITY_KEYS or set(implementer.keys()) - IDENTITY_KEYS:
+        raise ValueError("unknown identity fields")
+    r_id = str(reviewer.get("id", "")).strip()
+    i_id = str(implementer.get("id", "")).strip()
+    r_kind = reviewer.get("kind")
+    i_kind = implementer.get("kind")
+    r_ref = str(reviewer.get("run_ref", "")).strip()
+    i_ref = str(implementer.get("run_ref", "")).strip()
+    if not r_id or not i_id or r_id.lower() == i_id.lower():
+        raise ValueError("reviewer and implementer IDs must be distinct")
+    if r_kind not in ("human", "ai") or i_kind not in ("human", "ai"):
+        raise ValueError("reviewer/implementer kind must be human or ai")
+    if not r_ref or not i_ref or r_ref.lower() == i_ref.lower():
+        raise ValueError("reviewer and implementer run_ref must be distinct")
+
+    verdict = receipt.get("verdict")
+    if verdict not in ("GO", "BLOCKED"):
+        raise ValueError("verdict must be GO or BLOCKED")
+    if not valid_evidence_refs(receipt.get("evidence_refs")):
+        raise ValueError("evidence_refs must contain valid https URLs")
+    if not non_empty_strings(receipt.get("limitations")):
+        raise ValueError("limitations must be non-empty strings")
+
+    findings = receipt.get("findings")
+    if not isinstance(findings, list):
+        raise ValueError("findings must be an array")
+    seen_ids = set()
+    has_open_blocking = False
+    for f in findings:
+        if not isinstance(f, dict) or set(f.keys()) - FINDING_KEYS:
+            raise ValueError("invalid finding object")
+        fid = str(f.get("id", "")).strip()
+        summary = str(f.get("summary", "")).strip()
+        sev = f.get("severity")
+        st = f.get("status")
+        if not fid or not summary or sev not in ("blocking", "non_blocking") or st not in ("open", "resolved"):
+            raise ValueError("incomplete finding")
+        if fid in seen_ids:
+            raise ValueError("duplicate finding id")
+        seen_ids.add(fid)
+        if st == "resolved" and not valid_evidence_refs(f.get("evidence_refs")):
+            raise ValueError("resolved finding requires valid https evidence_refs")
+        if sev == "blocking" and st == "open":
+            has_open_blocking = True
+    if verdict == "GO" and has_open_blocking:
+        raise ValueError("GO receipt cannot contain open blocking findings")
+    if verdict == "BLOCKED" and not has_open_blocking:
+        raise ValueError("BLOCKED receipt must contain an open blocking finding")
+
+    supersedes = receipt.get("supersedes_review_ids")
+    if supersedes is not None:
+        if not isinstance(supersedes, list):
+            raise ValueError("supersedes_review_ids must be an array")
+        seen_sup = set()
+        for sid in supersedes:
+            if not isinstance(sid, int) or isinstance(sid, bool) or sid <= 0 or sid in seen_sup:
+                raise ValueError("invalid or duplicate superseded review ID")
+            seen_sup.add(sid)
+
+
+repo, pr_arg, pr_path, cfg_path, policy_file, reviews_path = sys.argv[1:7]
+pr_num = int(pr_arg)
+
+pr_data = json.load(open(pr_path, encoding="utf-8"))
+live_head = pr_data["head"]["sha"].strip().lower()
+live_base_sha = pr_data["base"]["sha"].strip().lower()
+live_base_ref = pr_data["base"]["ref"].strip()
+
+cfg_meta = json.load(open(cfg_path, encoding="utf-8"))
+if cfg_meta.get("type") != "file" or cfg_meta.get("path") != policy_file or cfg_meta.get("encoding") != "base64":
+    fail(1, f"관측 불가: base policy file {policy_file} metadata invalid")
 try:
-    while idx < length:
-        while idx < length and raw[idx].isspace():
-            idx += 1
-        if idx >= length:
-            break
-        chunk, next_idx = decoder.raw_decode(raw, idx)
-        if not isinstance(chunk, list):
-            raise ValueError("expected JSON array of comments")
-        comments.extend(chunk)
-        idx = next_idx
+    cfg_text = base64.b64decode("".join((cfg_meta.get("content") or "").split())).decode("utf-8")
 except Exception:
-    print("관측 불가: invalid PR comments JSON", file=sys.stderr)
-    sys.exit(1)
+    fail(1, f"관측 불가: cannot decode base policy {policy_file}")
 
-marker_re = re.compile(
-    r"^ASTRA_VERDICT request_id=([A-Za-z0-9._-]{1,128}) head=([0-9a-fA-F]{40}) 판정=(확인됨|확인 안 됨)$"
-)
+if policy_file.endswith(".toml"):
+    try:
+        import tomllib
+        parsed_toml = tomllib.loads(cfg_text)
+        rr = parsed_toml.get("recorded_review") or {}
+        policy = {
+            "repo": str(parsed_toml.get("repo") or ""),
+            "finish_review_policy": str(parsed_toml.get("finish_review_policy") or ""),
+            "allowed_recorders": [str(x) for x in (rr.get("allowed_recorders") or [])],
+            "allowed_base_branches": [str(x) for x in (rr.get("allowed_base_branches") or [])],
+        }
+    except Exception:
+        fail(1, "관측 불가: invalid TOML base policy")
+else:
+    policy = parse_policy_yaml(cfg_text)
 
-last_state = None
-last_req = None
+if policy["repo"] and policy["repo"].strip().lower() != repo.lower():
+    fail(1, f"관측 불가: base policy repo binding {policy['repo']} != {repo}")
 
-for comment in comments:
-    if not isinstance(comment, dict):
+if policy["finish_review_policy"].strip().lower() != "required_or_recorded_independent":
+    fail(1, f"관측 불가: base finish_review_policy={policy['finish_review_policy'] or 'missing'} does not enable recorded independent reviews")
+
+allowed_recorders = {x.strip().lower() for x in policy["allowed_recorders"] if x.strip()}
+allowed_bases = {x.strip() for x in policy["allowed_base_branches"] if x.strip()}
+if not allowed_recorders:
+    fail(1, "관측 불가: base policy has empty allowed_recorders")
+if live_base_ref not in allowed_bases:
+    fail(1, f"관측 불가: PR base_ref={live_base_ref} is not in base-committed allowed_base_branches")
+
+try:
+    raw_reviews = json.load(open(reviews_path, encoding="utf-8"))
+except Exception:
+    fail(1, "관측 불가: invalid PR reviews JSON")
+
+if isinstance(raw_reviews, list) and raw_reviews and all(isinstance(page, list) for page in raw_reviews):
+    reviews = [item for page in raw_reviews for item in page]
+elif isinstance(raw_reviews, list):
+    reviews = raw_reviews
+else:
+    fail(1, "관측 불가: unexpected PR reviews structure")
+
+# Sort and validate relevant reviews (matching sortAndValidateFinishReviews).
+ordered = []
+seen_review_ids = set()
+for r in reviews:
+    if not isinstance(r, dict):
+        fail(1, "관측 불가: invalid review record")
+    state = str(r.get("state") or "").strip().upper()
+    body = str(r.get("body") or "")
+    relevant = state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED") or body.strip().startswith(MARKER)
+    if not relevant:
+        ordered.append((False, None, 0, r))
         continue
-    user = comment.get("user") or {}
-    author = user.get("login")
-    if author not in allowed_authors:
+    rid = r.get("id")
+    if not isinstance(rid, int) or isinstance(rid, bool) or rid <= 0 or rid in seen_review_ids:
+        fail(1, "관측 불가: relevant review missing valid unique positive ID")
+    seen_review_ids.add(rid)
+    sub_raw = r.get("submitted_at")
+    if not isinstance(sub_raw, str):
+        fail(1, "관측 불가: relevant review missing submitted_at")
+    try:
+        submitted = parse_rfc3339(sub_raw)
+    except Exception:
+        fail(1, "관측 불가: relevant review has invalid submitted_at")
+    ordered.append((True, submitted, rid, r))
+
+ordered.sort(key=lambda item: (0 if item[0] else 1, item[1] or dt.datetime.min.replace(tzinfo=dt.timezone.utc), item[2]))
+sorted_reviews = [item[3] for item in ordered]
+
+# Check active CHANGES_REQUESTED reviews.
+latest_native = {}
+for r in sorted_reviews:
+    state = str(r.get("state") or "").strip().upper()
+    if state not in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
         continue
-    created_raw = comment.get("created_at")
-    if not isinstance(created_raw, str):
+    login = str((r.get("user") or {}).get("login") or "").strip().lower()
+    if not login:
+        if state == "CHANGES_REQUESTED":
+            fail(3, "확인 안 됨: active CHANGES_REQUESTED review present")
+        continue
+    latest_native[login] = state
+if any(st == "CHANGES_REQUESTED" for st in latest_native.values()):
+    fail(3, "확인 안 됨: active CHANGES_REQUESTED review blocks merge")
+
+# Evaluate recorded independent review receipts.
+unresolved_findings = set()  # (recorder_lower, reviewer_id_lower, finding_id)
+unresolved_malformed = {}    # review_id -> recorder_lower
+latest_current = None
+stale = False
+
+for r in sorted_reviews:
+    receipt, marked, dec_err = decode_receipt(r.get("body") or "")
+    if not marked:
+        continue
+    login = str((r.get("user") or {}).get("login") or "").strip()
+    login_lower = login.lower()
+    if login_lower not in allowed_recorders:
+        continue
+    rid = r.get("id")
+    r_state = str(r.get("state") or "").strip().upper()
+    r_commit = str(r.get("commit_id") or "").strip().lower()
+
+    if r_state != "COMMENTED" or dec_err is not None:
+        unresolved_malformed[rid] = login_lower
+        latest_current = ("malformed", dec_err or f"review state must be COMMENTED, got {r_state}")
         continue
     try:
-        created_at = dt.datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
-        if created_at.tzinfo is None:
-            continue
-    except ValueError:
+        validate_receipt_history(repo, pr_num, allowed_recorders, login, receipt)
+    except ValueError as exc:
+        unresolved_malformed[rid] = login_lower
+        latest_current = ("malformed", str(exc))
         continue
-    age = now - created_at
-    if age > max_age or age < -future_skew:
+    if r_commit != receipt["head_sha"].strip().lower():
+        unresolved_malformed[rid] = login_lower
+        latest_current = ("malformed", "review commit_id does not match receipt head_sha")
         continue
-    body = comment.get("body")
-    if not isinstance(body, str):
-        continue
-    for raw_line in body.replace("\r\n", "\n").split("\n"):
-        line = raw_line.rstrip("\r")
-        match = marker_re.fullmatch(line)
-        if not match:
-            continue
-        req_id, head_sha, state = match.groups()
-        if head_sha.lower() != live_head:
-            continue
-        if target_req and req_id != target_req:
-            continue
-        last_state = state
-        last_req = req_id
 
-if last_state == "확인됨":
-    print(f"확인됨 request_id={last_req} pr={pr_num} head={live_head}")
-    sys.exit(0)
-if last_state == "확인 안 됨":
-    print(f"확인 안 됨 request_id={last_req} pr={pr_num} head={live_head}")
-    sys.exit(3)
+    current = (
+        receipt["head_sha"].strip().lower() == live_head
+        and receipt["base_sha"].strip().lower() == live_base_sha
+        and receipt["base_ref"].strip() == live_base_ref
+    )
+    if not current:
+        stale = True
 
-print(f"관측 불가: no valid fresh ASTRA_VERDICT for live head={live_head}")
-sys.exit(1)
+    staged_malformed = dict(unresolved_malformed)
+    staged_findings = set(unresolved_findings)
+    invalid_sup = False
+    for sid in receipt.get("supersedes_review_ids") or []:
+        if staged_malformed.get(sid) != login_lower:
+            invalid_sup = True
+            break
+    if invalid_sup:
+        unresolved_malformed[rid] = login_lower
+        latest_current = ("malformed", "supersedes_review_ids may only reference earlier malformed receipts from same recorder")
+        continue
+    for sid in receipt.get("supersedes_review_ids") or []:
+        staged_malformed.pop(sid, None)
+
+    reviewer_lower = receipt["reviewer"]["id"].strip().lower()
+    for f in receipt["findings"]:
+        if f["severity"] != "blocking":
+            continue
+        fkey = (login_lower, reviewer_lower, f["id"].strip())
+        if f["status"] == "open":
+            staged_findings.add(fkey)
+        elif f["status"] == "resolved":
+            if fkey not in staged_findings:
+                unresolved_malformed[rid] = login_lower
+                latest_current = ("malformed", f"resolution references no open finding: {f['id']}")
+                invalid_sup = True
+                break
+            staged_findings.discard(fkey)
+    if invalid_sup:
+        continue
+
+    unresolved_malformed = staged_malformed
+    unresolved_findings = staged_findings
+    if receipt["verdict"] == "BLOCKED":
+        if current:
+            latest_current = ("blocked", rid, login, receipt["reviewer"]["id"].strip())
+        continue
+    if current:
+        latest_current = ("go", rid, login, receipt["reviewer"]["id"].strip())
+
+if unresolved_malformed:
+    fail(1, f"관측 불가: unresolved malformed receipt(s) {sorted(unresolved_malformed.keys())}")
+if unresolved_findings:
+    ids = sorted(k[2] for k in unresolved_findings)
+    fail(3, f"확인 안 됨: unresolved blocking finding(s): {','.join(ids)}")
+if latest_current and latest_current[0] == "go":
+    _, rid, login, reviewer_id = latest_current
+    fail(0, f"확인됨 review_id={rid} recorder={login} reviewer={reviewer_id} pr={pr_num} head={live_head} base={live_base_sha}")
+if latest_current and latest_current[0] == "blocked":
+    _, rid, login, reviewer_id = latest_current
+    fail(3, f"확인 안 됨 review_id={rid} recorder={login} reviewer={reviewer_id} pr={pr_num} head={live_head}")
+if stale:
+    fail(1, f"관측 불가: recorded review is stale for live head={live_head} base={live_base_sha}")
+fail(1, f"관측 불가: no valid gira:independent-review/v1 receipt for live head={live_head}")
 PY
