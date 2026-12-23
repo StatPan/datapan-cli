@@ -43,7 +43,9 @@ This repository delivers a local CLI for install → search → access guidance 
 ## Delegation and safety
 - One issue and one branch per change; state scope and acceptance criteria before delegation.
 - 머지 전 독립 리뷰를 별도 프로세스로 실행한다: `gira run start <이슈번호> --repo StatPan/datapan-cli --role reviewer --apply --exec` 로 리뷰어 실행(구현 실행과 별도 run ID)을 띄우고 `gira run collect --id <REVIEW_RUN_ID> --repo StatPan/datapan-cli` 로 해당 실행 ID 결과를 고정 회수한다(`--latest` 사용 금지). `product-main`은 판정을 만들지 않고 전달·확인만 한다(`scripts/request-astra-review.sh`의 종료 코드 `0`은 `REQUEST_SENT` 전송 완료일 뿐 통과가 아니며 stdout·stderr에 판정 단어를 출력하지 않는다).
-- 머지 실행은 `scripts/merge-with-astra-review.sh --pr <번호>` 만 사용한다. 이 스크립트는 머지 직전 `scripts/verify-astra-review.sh` 로 현재 원격 `head`·`base` SHA·`base_ref` 결속 `<!-- gira:independent-review/v1 -->` PR review receipt(base 커밋 정책 기준)를 재검증한 뒤 `--match-head-commit <SHA>` 로 머지를 고정한다. 미해결 차단 사항·`CHANGES_REQUESTED`·검증 불가 시 머지하지 않는다. 상태는 `요청 전송 / 검토 중 / 결과 수신 / 수정 필요 / 검증 불가 / 승인 확인`으로 구분하고, 판정 어휘는 `확인됨` / `확인 안 됨` / `관측 불가` 셋만 사용한다.
+- 머지 실행은 `scripts/merge-with-astra-review.sh --pr <번호>` 만 사용한다. 이 스크립트는 머지 직전 `scripts/verify-astra-review.sh` 로 현재 원격 `head`·`base` SHA·`base_ref` 결속 `<!-- gira:independent-review/v1 -->` PR review receipt를 재검증한 뒤 `--match-head-commit <SHA>` 로 머지를 고정한다. 미해결 차단 사항·`CHANGES_REQUESTED`·검증 불가 시 머지하지 않는다. 상태는 `요청 전송 / 검토 중 / 결과 수신 / 수정 필요 / 검증 불가 / 승인 확인`으로 구분하고, 판정 어휘는 `확인됨` / `확인 안 됨` / `관측 불가` 셋만 사용한다.
+- 정직한 한계: GitHub App 신원이 붙기 전까지 receipt의 `리뷰어≠구현자` 구분은 자기 신고(절차 준수 기록)이며 암호학적 신원 분리가 아니다. App 신원 연동 전에는 "작성자가 자기 승인을 못 한다"고 표기하지 않는다.
+- 정책 파일 위치: `.gira/config.yaml`은 `finish_review_policy: none`을 유지한다. 공통 정책 파일(`config/independent-review-gate.v1.json`) 스펙과 적합성 시험이 확정·배포되면 base SHA에서 해당 파일을 읽도록 전환한다.
 - Never perform live calls without permission; use offline mocks for provider work.
 - Never rotate secrets, expose credentials, publish releases, create release tags, or make destructive infrastructure changes.
 - CLI release publication is an operator-approved step.
