@@ -1,17 +1,19 @@
 #!/bin/sh
 set -eu
 
-# Code-enforced merge wrapper: immediately re-verifies the independent review
-# receipt on the live PR head commit, then pins gh pr merge to that exact SHA.
+# Code-enforced merge wrapper: re-verifies the independent review receipt on
+# the live remote PR head/base, resolves the linked ticket from the remote PR,
+# and delegates the merge to `gira ticket finish --expect-head <FULL>`, which
+# re-reads the immutable base review policy and pins the reviewed head.
 
 usage() {
   cat >&2 <<'EOF'
 Usage:
-  scripts/merge-with-astra-review.sh --pr PR_NUMBER [--repo OWNER/REPO] [--method squash|merge|rebase] [--dry-run]
+  scripts/merge-with-astra-review.sh --pr PR_NUMBER [--repo OWNER/REPO] [--method squash] [--dry-run]
 
 Exit codes:
-  0  verified and merged (or --dry-run preview after verification)
-  1  unavailable (verification unavailable / stale / malformed / policy error)
+  0  delegated finish succeeded (or --dry-run preview after verification)
+  1  unavailable (verification unavailable / stale / malformed / policy error / no unique linked ticket)
   2  usage or validation error
   3  blocked (review findings or CHANGES_REQUESTED)
 EOF
@@ -46,7 +48,7 @@ require_flag_value() {
   esac
 }
 
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname "$0")" && pwd)"
 VERIFY="${SCRIPT_DIR}/verify-astra-review.sh"
 
 PR=""
@@ -104,14 +106,21 @@ fi
 printf '%s\n' "$PR" | grep -Eq '^[0-9]+$' || { echo "invalid --pr" >&2; exit 2; }
 printf '%s\n' "$REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' || { echo "invalid --repo" >&2; exit 2; }
 case "$METHOD" in
-  squash|merge|rebase) ;;
-  *) echo "invalid --method: must be squash, merge, or rebase" >&2; exit 2 ;;
+  squash) ;;
+  *) echo "invalid --method: gira ticket finish only supports squash" >&2; exit 2 ;;
 esac
 
 if ! command -v gh >/dev/null 2>&1; then
   echo "관측 불가: gh command not found" >&2
   exit 1
 fi
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "관측 불가: python3 command not found" >&2
+  exit 1
+fi
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
 
 set +e
 live_head="$(gh api "repos/${REPO}/pulls/${PR}" --jq '.head.sha' 2>/dev/null)"
@@ -133,16 +142,65 @@ if [ "$ver_rc" -ne 0 ]; then
   exit "$ver_rc"
 fi
 
-if [ "$DRY_RUN" -eq 1 ]; then
-  if [ "$METHOD" = "rebase" ]; then
-    echo "DRY_RUN gh pr merge ${PR} --repo ${REPO} --${METHOD} --delete-branch --match-head-commit ${live_head}"
-  else
-    echo "DRY_RUN gh pr merge ${PR} --repo ${REPO} --${METHOD} --delete-branch --match-head-commit ${live_head} --body \"Verified-by: scripts/verify-astra-review.sh (head=${live_head})\""
-  fi
-  exit 0
+# Bind to the exact single closing issue reference of this remote PR.
+set +e
+gh pr view "$PR" --repo "$REPO" --json closingIssuesReferences > "${TMP_DIR}/closing.json" 2>/dev/null
+closing_rc=$?
+set -e
+if [ "$closing_rc" -ne 0 ]; then
+  echo "관측 불가: failed to query remote closing issue references (gh_exit=${closing_rc})" >&2
+  exit 1
 fi
 
-if [ "$METHOD" = "rebase" ]; then
-  exec gh pr merge "$PR" --repo "$REPO" "--${METHOD}" --delete-branch --match-head-commit "$live_head"
+set +e
+ticket_out="$(python3 - "${TMP_DIR}/closing.json" "$REPO" <<'PY'
+import json, sys
+try:
+    data = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    sys.exit(10)
+repo = sys.argv[2].strip().lower()
+refs = data.get("closingIssuesReferences") if isinstance(data, dict) else None
+if not isinstance(refs, list) or len(refs) != 1:
+    sys.exit(11)
+item = refs[0]
+if not isinstance(item, dict):
+    sys.exit(12)
+target = item.get("repository")
+full = ""
+if isinstance(target, dict):
+    full = str(target.get("nameWithOwner") or target.get("full_name") or "").strip()
+    if not full:
+        owner = str(((target.get("owner") or {}) if isinstance(target.get("owner"), dict) else {}).get("login") or "").strip()
+        name = str(target.get("name") or "").strip()
+        if owner and name:
+            full = f"{owner}/{name}"
+if full.lower() != repo:
+    sys.exit(13)
+number = item.get("number")
+if not isinstance(number, int) or isinstance(number, bool) or number <= 0:
+    sys.exit(14)
+print(number)
+PY
+)"
+ticket_rc=$?
+set -e
+if [ "$ticket_rc" -ne 0 ]; then
+  echo "관측 불가: remote PR has no unique closing issue reference in ${REPO}" >&2
+  exit 1
 fi
-exec gh pr merge "$PR" --repo "$REPO" "--${METHOD}" --delete-branch --match-head-commit "$live_head" --body "Verified-by: scripts/verify-astra-review.sh (head=${live_head})"
+TICKET="$(printf '%s' "$ticket_out" | tr -d '\r\n')"
+printf '%s\n' "$TICKET" | grep -Eq '^[1-9][0-9]*$' || { echo "관측 불가: invalid linked ticket number" >&2; exit 1; }
+
+if ! command -v gira >/dev/null 2>&1; then
+  echo "관측 불가: gira command not found" >&2
+  exit 1
+fi
+
+rc=0
+if [ "$DRY_RUN" -eq 1 ]; then
+  gira ticket finish "$TICKET" --repo "$REPO" --expect-head "$live_head" --dry-run || rc=$?
+else
+  gira ticket finish "$TICKET" --repo "$REPO" --expect-head "$live_head" --apply || rc=$?
+fi
+exit "$rc"

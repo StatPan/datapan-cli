@@ -22,11 +22,19 @@ Defaults:
   --repo  auto-detected from git remote origin (OWNER/REPO)
 
 Notes:
-  - Always reads policy from the immutable PR base commit
-    (config/independent-review-gate.v1.json), never from local checkout or PR head.
+  - Reads .gira/config.yaml and config/independent-review-gate.v1.json from
+    the immutable PR base commit, never from local checkout or PR head.
+    The CLI gate supports finish_review_policy=required_or_recorded_independent only.
   - Always queries live remote PR head SHA, base SHA, and base ref.
+  - Rejects duplicate/non-ASCII JSON keys and non-RFC3339Nano submitted_at values.
   - Evaluates GitHub PR reviews (state=COMMENTED) beginning with:
       <!-- gira:independent-review/v1 -->
+  - GO receipts require structured behavioral evidence in a PR comment
+    referenced by evidence_refs:
+      https://github.com/OWNER/REPO/pull/PR#issuecomment-ID
+    authored by the trusted recorder with marker:
+      <!-- gira:independent-review-evidence/v1 -->
+    and bound to the same repository, PR, head SHA, base SHA, and base ref.
 
 Exit codes:
   0  verified GO receipt for live PR head/base
@@ -152,7 +160,7 @@ gh api "repos/${REPO}/pulls/${PR}" > "${TMP_DIR}/pr.json" 2>/dev/null
 pr_rc=$?
 set -e
 if [ "$pr_rc" -ne 0 ]; then
-  echo "관측 불가: failed to query live PR metadata (gh_exit=${pr_rc})" >&2
+  echo "관측 불가: reason=review_evidence_unavailable failed to query live PR metadata (gh_exit=${pr_rc})" >&2
   exit 1
 fi
 
@@ -179,7 +187,7 @@ PY
 meta_rc=$?
 set -e
 if [ "$meta_rc" -ne 0 ]; then
-  echo "관측 불가: live PR metadata invalid or --head does not match live head" >&2
+  echo "관측 불가: reason=review_evidence_unavailable live PR metadata invalid or --head does not match live head" >&2
   exit 1
 fi
 base_sha="$(printf '%s\n' "$meta_out" | sed -n '1p')"
@@ -191,7 +199,7 @@ gh api "repos/${REPO}/git/ref/heads/${base_ref}" > "${TMP_DIR}/base_ref.json" 2>
 ref_rc=$?
 set -e
 if [ "$ref_rc" -ne 0 ]; then
-  echo "관측 불가: reason=live_base_tip_unavailable (${base_ref})" >&2
+  echo "관측 불가: reason=review_evidence_unavailable detail=live_base_tip_unavailable (${base_ref})" >&2
   exit 1
 fi
 
@@ -208,23 +216,107 @@ PY
 tip_meta_rc=$?
 set -e
 if [ "$tip_meta_rc" -ne 0 ]; then
-  echo "관측 불가: reason=live_base_tip_unavailable (${base_ref})" >&2
+  echo "관측 불가: reason=review_evidence_unavailable detail=live_base_tip_unavailable (${base_ref})" >&2
   exit 1
 fi
 
 if [ "$live_base_tip" != "$base_sha" ]; then
-  echo "관측 불가: reason=base_sha_stale pr_base=${base_sha} live_tip=${live_base_tip} base_ref=${base_ref}" >&2
+  echo "관측 불가: reason=review_policy_stale_base detail=base_sha_stale pr_base=${base_sha} base_tip_sha=${live_base_tip} live_tip=${live_base_tip} base_ref=${base_ref}" >&2
   exit 1
 fi
 
-# Read policy strictly from immutable base commit (never local checkout or PR head).
+# Read committed base .gira/config.yaml strictly from the immutable base commit.
+# We only inspect the exact top-level finish_review_policy scalar; this avoids
+# duplicating Gira's full YAML/TOML parser and rejects nested/duplicate policy keys.
+set +e
+gh api "repos/${REPO}/contents/.gira/config.yaml" --method GET -f "ref=${base_sha}" > "${TMP_DIR}/gira_cfg.json" 2>"${TMP_DIR}/gira_cfg.err"
+gira_yaml_rc=$?
+set -e
+CONFIG_PATH=".gira/config.yaml"
+if [ "$gira_yaml_rc" -ne 0 ]; then
+  if grep -Eqi '404|not found' "${TMP_DIR}/gira_cfg.err"; then
+    echo "관측 불가: reason=review_policy_not_configured no committed ${CONFIG_PATH} at base ${base_sha}" >&2
+  else
+    echo "관측 불가: reason=review_evidence_unavailable failed to read base ${CONFIG_PATH} at ${base_sha} (gh_exit=${gira_yaml_rc})" >&2
+  fi
+  exit 1
+fi
+
+set +e
+base_policy="$(python3 - "${TMP_DIR}/gira_cfg.json" "$CONFIG_PATH" <<'PY'
+import base64, json, re, sys
+meta_path, path = sys.argv[1:3]
+try:
+    meta = json.load(open(meta_path, encoding="utf-8"))
+    if meta.get("type") != "file" or meta.get("path") != path or meta.get("encoding") != "base64":
+        raise ValueError("metadata")
+    text = base64.b64decode("".join((meta.get("content") or "").split())).decode("utf-8")
+except Exception:
+    print("INVALID")
+    sys.exit(0)
+policy_values = []
+saw_nested_policy = False
+for raw_line in text.splitlines():
+    stripped = raw_line.strip()
+    if not stripped or stripped.startswith("#"):
+        continue
+    if re.match(r"^finish_review_policy\s*:", stripped):
+        if raw_line[:1] in (" ", "\t"):
+            saw_nested_policy = True
+            continue
+        value = stripped.split(":", 1)[1].strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1].strip()
+        elif " #" in value:
+            value = value.split(" #", 1)[0].strip()
+        policy_values.append(value)
+if saw_nested_policy or len(policy_values) > 1:
+    print("INVALID")
+elif not policy_values:
+    print("NOT_CONFIGURED")
+else:
+    value = policy_values[0]
+    if value == "required_or_recorded_independent":
+        print("required_or_recorded_independent")
+    elif value in ("required", "none"):
+        print(f"UNSUPPORTED:{value}")
+    else:
+        print("INVALID")
+PY
+)"
+base_policy_rc=$?
+set -e
+if [ "$base_policy_rc" -ne 0 ]; then
+  echo "관측 불가: reason=review_policy_invalid failed to parse base ${CONFIG_PATH} at ${base_sha}" >&2
+  exit 1
+fi
+case "$base_policy" in
+  required_or_recorded_independent) ;;
+  UNSUPPORTED:required|UNSUPPORTED:none)
+    echo "관측 불가: reason=review_policy_invalid detail=unsupported_finish_review_policy finish_review_policy=${base_policy#UNSUPPORTED:} (datapan-cli independent-review gate supports required_or_recorded_independent only)" >&2
+    exit 1
+    ;;
+  NOT_CONFIGURED)
+    echo "관측 불가: reason=review_policy_not_configured no top-level finish_review_policy in base ${CONFIG_PATH} at ${base_sha}" >&2
+    exit 1
+    ;;
+  *)
+    echo "관측 불가: reason=review_policy_invalid invalid, duplicate, or nested finish_review_policy in base ${CONFIG_PATH} at ${base_sha}" >&2
+    exit 1
+    ;;
+esac
+
 POLICY_FILE="config/independent-review-gate.v1.json"
 set +e
 gh api "repos/${REPO}/contents/${POLICY_FILE}" --method GET -f "ref=${base_sha}" > "${TMP_DIR}/cfg.json" 2>"${TMP_DIR}/cfg.err"
 cfg_rc=$?
 set -e
 if [ "$cfg_rc" -ne 0 ]; then
-  echo "관측 불가: failed to read base policy ${POLICY_FILE} at ref=${base_sha} (gh_exit=${cfg_rc})" >&2
+  if grep -Eqi '404|not found' "${TMP_DIR}/cfg.err"; then
+    echo "관측 불가: reason=review_policy_invalid recorded review gate ${POLICY_FILE} missing at base ${base_sha}" >&2
+  else
+    echo "관측 불가: reason=review_evidence_unavailable failed to read base policy ${POLICY_FILE} at ref=${base_sha} (gh_exit=${cfg_rc})" >&2
+  fi
   exit 1
 fi
 
@@ -233,11 +325,20 @@ gh api "repos/${REPO}/pulls/${PR}/reviews" --paginate --slurp > "${TMP_DIR}/revi
 rev_rc=$?
 set -e
 if [ "$rev_rc" -ne 0 ]; then
-  echo "관측 불가: failed to read PR reviews (gh_exit=${rev_rc})" >&2
+  echo "관측 불가: reason=review_evidence_unavailable failed to read PR reviews (gh_exit=${rev_rc})" >&2
   exit 1
 fi
 
-python3 - "$REPO" "$PR" "${TMP_DIR}/pr.json" "${TMP_DIR}/cfg.json" "$POLICY_FILE" "${TMP_DIR}/reviews.json" <<'PY'
+set +e
+gh api "repos/${REPO}/issues/${PR}/comments" --paginate --slurp > "${TMP_DIR}/comments.json" 2>/dev/null
+cmt_rc=$?
+set -e
+if [ "$cmt_rc" -ne 0 ]; then
+  echo "관측 불가: reason=review_evidence_unavailable failed to read PR comments (gh_exit=${cmt_rc})" >&2
+  exit 1
+fi
+
+python3 - "$REPO" "$PR" "${TMP_DIR}/pr.json" "${TMP_DIR}/cfg.json" "$POLICY_FILE" "${TMP_DIR}/reviews.json" "${TMP_DIR}/comments.json" "$base_policy" <<'PY'
 import base64
 import datetime as dt
 import json
@@ -247,7 +348,11 @@ import urllib.parse
 
 MARKER = "<!-- gira:independent-review/v1 -->"
 SCHEMA = "gira-independent-review/v1"
+EVIDENCE_MARKER = "<!-- gira:independent-review-evidence/v1 -->"
+EVIDENCE_SCHEMA = "gira-independent-review-evidence/v1"
 SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+# Keep receipt keys exactly aligned with gira's IndependentReviewReceipt so a
+# receipt accepted here is also accepted by `gira ticket finish`.
 ALLOWED_KEYS = {
     "schema_version",
     "repository",
@@ -264,14 +369,23 @@ ALLOWED_KEYS = {
     "findings",
     "supersedes_review_ids",
     "limitations",
-    "acceptance_evidence",
-    "falsification",
-    "code_notes",
 }
 IDENTITY_KEYS = {"id", "kind", "run_ref"}
 FINDING_KEYS = {"id", "severity", "status", "summary", "evidence_refs"}
 ACCEPTANCE_KEYS = {"criterion", "command", "observed_output", "status", "environment", "scope_note"}
 FALSIFICATION_KEYS = {"if_wrong_signal", "observed"}
+EVIDENCE_ALLOWED_KEYS = {
+    "schema_version",
+    "repository",
+    "pull_request",
+    "head_sha",
+    "base_sha",
+    "base_ref",
+    "acceptance_evidence",
+    "falsification",
+    "code_notes",
+}
+EVIDENCE_REQUIRED_KEYS = EVIDENCE_ALLOWED_KEYS - {"code_notes"}
 
 
 def fail(code: int, msg: str) -> None:
@@ -279,14 +393,51 @@ def fail(code: int, msg: str) -> None:
     sys.exit(code)
 
 
+def _reject_duplicate_keys(pairs):
+    obj = {}
+    seen = set()
+    for key, value in pairs:
+        if any(ord(ch) > 127 for ch in key):
+            raise ValueError(f"non-ASCII JSON key {key!r}")
+        folded = key.lower()
+        if folded in seen:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        seen.add(folded)
+        obj[key] = value
+    return obj
+
+
+def strict_decoder():
+    return json.JSONDecoder(object_pairs_hook=_reject_duplicate_keys)
+
+
+RFC3339_NANO_RE = re.compile(
+    r"^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})"
+    r"(?:\.([0-9]{1,9}))?(Z|[+-][0-9]{2}:[0-9]{2})$"
+)
+
+
 def parse_rfc3339(raw: str) -> dt.datetime:
     val = raw.strip()
-    if val.endswith("Z"):
-        val = val[:-1] + "+00:00"
-    parsed = dt.datetime.fromisoformat(val)
-    if parsed.tzinfo is None:
-        raise ValueError("missing timezone")
-    return parsed
+    match = RFC3339_NANO_RE.fullmatch(val)
+    if not match:
+        raise ValueError("invalid RFC3339Nano timestamp")
+    year, month, day, hour, minute, second, frac, zone = match.groups()
+    micro = int((frac or "").ljust(6, "0")[:6])
+    if zone == "Z":
+        tz = dt.timezone.utc
+    else:
+        off_hour = int(zone[1:3])
+        off_minute = int(zone[4:6])
+        if off_hour > 23 or off_minute > 59:
+            raise ValueError("invalid RFC3339Nano offset")
+        delta = dt.timedelta(hours=off_hour, minutes=off_minute)
+        if zone[0] == "-":
+            delta = -delta
+        tz = dt.timezone(delta)
+    return dt.datetime(
+        int(year), int(month), int(day), int(hour), int(minute), int(second), micro, tzinfo=tz
+    )
 
 
 def is_full_sha(val) -> bool:
@@ -336,46 +487,90 @@ GATE_POLICY = "required_or_recorded_independent"
 GATE_KEYS = {"schema_version", "policy", "allowed_recorders", "allowed_base_branches"}
 
 
+def valid_github_login(login: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?", login))
+
+
 def parse_gate_policy(text: str) -> dict:
     try:
-        obj = json.loads(text)
-    except Exception:
-        fail(1, "관측 불가: base gate policy is invalid JSON")
+        obj = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
+    except Exception as exc:
+        fail(1, f"관측 불가: reason=review_policy_invalid base gate policy is invalid JSON: {exc}")
     if not isinstance(obj, dict):
-        fail(1, "관측 불가: base gate policy root must be a JSON object")
+        fail(1, "관측 불가: reason=review_policy_invalid base gate policy root must be a JSON object")
     extra = set(obj.keys()) - GATE_KEYS
     if extra:
-        fail(1, f"관측 불가: base gate policy has unknown field(s): {sorted(extra)}")
+        fail(1, f"관측 불가: reason=review_policy_invalid base gate policy has unknown field(s): {sorted(extra)}")
     schema_version = obj.get("schema_version")
     if not is_non_empty_str(schema_version) or schema_version.strip() != GATE_SCHEMA:
-        fail(1, f"관측 불가: unsupported base gate schema_version={schema_version!r}")
+        fail(1, f"관측 불가: reason=review_policy_invalid unsupported base gate schema_version={schema_version!r}")
     policy_val = obj.get("policy")
     if not is_non_empty_str(policy_val) or policy_val.strip().lower() != GATE_POLICY:
-        fail(1, f"관측 불가: base gate policy={policy_val!r} does not enable recorded independent reviews")
+        fail(1, f"관측 불가: reason=review_policy_invalid base gate policy={policy_val!r} does not enable recorded independent reviews")
     recorders = obj.get("allowed_recorders")
     if not non_empty_strings(recorders):
-        fail(1, "관측 불가: base gate policy has empty or invalid allowed_recorders")
+        fail(1, "관측 불가: reason=review_policy_invalid base gate policy has empty or invalid allowed_recorders")
+    seen_recorders = set()
+    clean_recorders = []
+    for raw in recorders:
+        recorder = raw.strip()
+        if not valid_github_login(recorder):
+            fail(1, "관측 불가: reason=review_policy_invalid base gate policy has invalid allowed_recorders")
+        if recorder.lower() in seen_recorders:
+            fail(1, "관측 불가: reason=review_policy_invalid base gate policy has duplicate allowed_recorders")
+        seen_recorders.add(recorder.lower())
+        clean_recorders.append(recorder)
     bases = obj.get("allowed_base_branches")
     if not non_empty_strings(bases):
-        fail(1, "관측 불가: base gate policy has empty or invalid allowed_base_branches")
+        fail(1, "관측 불가: reason=review_policy_invalid base gate policy has empty or invalid allowed_base_branches")
     return {
         "schema_version": schema_version.strip(),
         "policy": policy_val.strip().lower(),
-        "allowed_recorders": [x.strip() for x in recorders],
+        "allowed_recorders": clean_recorders,
         "allowed_base_branches": [x.strip() for x in bases],
     }
 
 
-def validate_go_behavioral_evidence(receipt: dict):
-    # Return a failure reason if a GO receipt lacks complete observed acceptance
-    # evidence or falsification. Code notes are never accepted as pass evidence.
-    code_notes = receipt.get("code_notes")
+def parse_target_pr_comment_ref(ref, repo: str, pr_num: int):
+    if not isinstance(ref, str):
+        return None
+    s = ref.strip()
+    if not s or any(ch.isspace() for ch in s):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(s)
+    except Exception:
+        return None
+    if parsed.scheme.lower() != "https" or parsed.netloc.lower() != "github.com":
+        return None
+    if parsed.query:
+        return None
+    parts = parsed.path.split("/")
+    if len(parts) != 5 or parts[0] != "":
+        return None
+    _, owner, name, kind, pr_text = parts
+    if kind != "pull":
+        return None
+    if f"{owner}/{name}".lower() != repo.strip().lower():
+        return None
+    if pr_text != str(pr_num):
+        return None
+    match = re.fullmatch(r"issuecomment-([1-9][0-9]*)", parsed.fragment)
+    if not match:
+        return None
+    return int(match.group(1))
+
+
+def validate_behavioral_evidence(evidence: dict):
+    # Return a failure reason if GO lacks complete observed acceptance evidence
+    # or falsification. Code notes are never accepted as pass evidence.
+    code_notes = evidence.get("code_notes")
     if code_notes is not None and not (
         isinstance(code_notes, list) and all(is_non_empty_str(n) for n in code_notes)
     ):
         return "code_notes must be an array of non-empty strings"
 
-    ev = receipt.get("acceptance_evidence")
+    ev = evidence.get("acceptance_evidence")
     if not isinstance(ev, list) or len(ev) == 0:
         return "GO receipt requires non-empty acceptance_evidence"
     for item in ev:
@@ -393,11 +588,92 @@ def validate_go_behavioral_evidence(receipt: dict):
         if env in ("substitute", "대체") and not is_non_empty_str(item.get("scope_note")):
             return "substitute environment evidence requires non-empty scope_note"
 
-    fals = receipt.get("falsification")
+    fals = evidence.get("falsification")
     if not isinstance(fals, dict) or set(fals.keys()) != FALSIFICATION_KEYS:
         return "GO receipt requires falsification object with if_wrong_signal and observed"
     if not is_non_empty_str(fals.get("if_wrong_signal")) or not is_non_empty_str(fals.get("observed")):
         return "falsification requires non-empty if_wrong_signal and observed"
+    return None
+
+
+def validate_go_behavioral_evidence(
+    receipt: dict,
+    repo: str,
+    pr_num: int,
+    live_head: str,
+    live_base_sha: str,
+    live_base_ref: str,
+    login: str,
+    comments_by_id: dict,
+):
+    refs = receipt.get("evidence_refs")
+    comment_ids = []
+    if isinstance(refs, list):
+        for ref in refs:
+            cid = parse_target_pr_comment_ref(ref, repo, pr_num)
+            if cid is not None:
+                comment_ids.append(cid)
+    distinct_ids = sorted(set(comment_ids))
+    if not distinct_ids:
+        return "GO receipt requires evidence_refs PR comment URL bound to this pull request"
+
+    structured_ids = []
+    for cid in distinct_ids:
+        comment = comments_by_id.get(cid)
+        if not isinstance(comment, dict):
+            return "referenced PR comment not found"
+        evidence, marked, dec_err = decode_evidence_comment(str(comment.get("body") or ""))
+        if not marked:
+            # Ordinary PR comment links may accompany the evidence reference.
+            continue
+        if dec_err is not None:
+            return f"structured evidence PR comment invalid: {dec_err}"
+
+        author = (comment.get("user") or {}).get("login")
+        if not is_non_empty_str(author) or author.strip().lower() != login.strip().lower():
+            return "structured evidence PR comment author does not match trusted recorder"
+        if parse_target_pr_comment_ref(comment.get("html_url"), repo, pr_num) != cid:
+            return "structured evidence PR comment target does not match pull request"
+        if evidence.get("schema_version") != EVIDENCE_SCHEMA:
+            return "structured evidence schema_version is unsupported"
+
+        ev_repo = evidence.get("repository")
+        if not isinstance(ev_repo, str) or ev_repo.strip().lower() != repo.strip().lower():
+            return "structured evidence repository mismatch"
+        ev_pr = evidence.get("pull_request")
+        if not isinstance(ev_pr, int) or isinstance(ev_pr, bool) or ev_pr != pr_num:
+            return "structured evidence pull_request mismatch"
+
+        rec_head = str(receipt.get("head_sha") or "").strip().lower()
+        if (
+            not is_full_sha(evidence.get("head_sha"))
+            or evidence["head_sha"].strip().lower() != live_head.strip().lower()
+            or evidence["head_sha"].strip().lower() != rec_head
+        ):
+            return "structured evidence head_sha mismatch"
+        rec_base = str(receipt.get("base_sha") or "").strip().lower()
+        if (
+            not is_full_sha(evidence.get("base_sha"))
+            or evidence["base_sha"].strip().lower() != live_base_sha.strip().lower()
+            or evidence["base_sha"].strip().lower() != rec_base
+        ):
+            return "structured evidence base_sha mismatch"
+        ev_base_ref = evidence.get("base_ref")
+        if (
+            not isinstance(ev_base_ref, str)
+            or ev_base_ref.strip() != live_base_ref.strip()
+            or ev_base_ref.strip() != str(receipt.get("base_ref") or "").strip()
+        ):
+            return "structured evidence base_ref mismatch"
+        ev_err = validate_behavioral_evidence(evidence)
+        if ev_err is not None:
+            return ev_err
+        structured_ids.append(cid)
+
+    if not structured_ids:
+        return "GO receipt requires structured evidence PR comment bound to this pull request"
+    if len(structured_ids) > 1:
+        return "GO receipt requires exactly one structured evidence PR comment"
     return None
 
 
@@ -406,7 +682,7 @@ def decode_receipt(body: str):
     if not trimmed.startswith(MARKER):
         return None, False, None
     raw = trimmed[len(MARKER):].strip()
-    decoder = json.JSONDecoder()
+    decoder = strict_decoder()
     try:
         obj, end_idx = decoder.raw_decode(raw, 0)
     except Exception as exc:
@@ -418,6 +694,44 @@ def decode_receipt(body: str):
     extra = set(obj.keys()) - ALLOWED_KEYS
     if extra:
         return None, True, f"unknown fields: {sorted(extra)}"
+    return obj, True, None
+
+
+def decode_evidence_comment(body: str):
+    normalized = (body or "").replace("\r\n", "\n").replace("\r", "\n")
+    trimmed = normalized.strip()
+    used_check_prefix = False
+    if trimmed.startswith("## Check\n\n"):
+        used_check_prefix = True
+        trimmed = trimmed[len("## Check\n\n"):].strip()
+    if not trimmed.startswith(EVIDENCE_MARKER):
+        return None, False, None
+    raw = trimmed[len(EVIDENCE_MARKER):].strip()
+    decoder = strict_decoder()
+    try:
+        obj, end_idx = decoder.raw_decode(raw, 0)
+    except Exception as exc:
+        return None, True, f"invalid JSON: {exc}"
+    trailing = raw[end_idx:]
+    if trailing.strip() != "":
+        # Accept the exact context trailer appended by
+        # `gira ticket note --kind check --target pr`.
+        if not (
+            used_check_prefix
+            and re.fullmatch(
+                r"\n\nContext:\n- Ticket: #[0-9]+\n- Status: [^\n]*\n- Linked PR: (?:#[0-9]+|none)\n- Blockers: [^\n]*\n- Next: [^\n]*",
+                trailing,
+            )
+        ):
+            return None, True, "evidence contains trailing data"
+    if not isinstance(obj, dict):
+        return None, True, "evidence root must be JSON object"
+    extra = set(obj.keys()) - EVIDENCE_ALLOWED_KEYS
+    if extra:
+        return None, True, f"unknown fields: {sorted(extra)}"
+    missing = EVIDENCE_REQUIRED_KEYS - set(obj.keys())
+    if missing:
+        return None, True, f"missing fields: {sorted(missing)}"
     return obj, True, None
 
 
@@ -512,7 +826,9 @@ def validate_receipt_history(repo: str, pr_num: int, allowed_recorders: set, log
             seen_sup.add(sid)
 
 
-repo, pr_arg, pr_path, cfg_path, policy_file, reviews_path = sys.argv[1:7]
+repo, pr_arg, pr_path, cfg_path, policy_file, reviews_path, comments_path, base_policy = sys.argv[1:9]
+if base_policy != "required_or_recorded_independent":
+    raise SystemExit("unexpected base_policy")
 pr_num = int(pr_arg)
 
 pr_data = json.load(open(pr_path, encoding="utf-8"))
@@ -522,22 +838,22 @@ live_base_ref = pr_data["base"]["ref"].strip()
 
 cfg_meta = json.load(open(cfg_path, encoding="utf-8"))
 if cfg_meta.get("type") != "file" or cfg_meta.get("path") != policy_file or cfg_meta.get("encoding") != "base64":
-    fail(1, f"관측 불가: base policy file {policy_file} metadata invalid")
+    fail(1, f"관측 불가: reason=review_policy_invalid base policy file {policy_file} metadata invalid")
 try:
     cfg_text = base64.b64decode("".join((cfg_meta.get("content") or "").split())).decode("utf-8")
 except Exception:
-    fail(1, f"관측 불가: cannot decode base policy {policy_file}")
+    fail(1, f"관측 불가: reason=review_policy_invalid cannot decode base policy {policy_file}")
 
 policy = parse_gate_policy(cfg_text)
 
 allowed_recorders = {x.lower() for x in policy["allowed_recorders"]}
 allowed_bases = set(policy["allowed_base_branches"])
 if not allowed_recorders:
-    fail(1, "관측 불가: base gate policy has empty allowed_recorders")
+    fail(1, "관측 불가: reason=review_policy_invalid base gate policy has empty allowed_recorders")
 if not allowed_bases:
-    fail(1, "관측 불가: base gate policy has empty allowed_base_branches")
+    fail(1, "관측 불가: reason=review_policy_invalid base gate policy has empty allowed_base_branches")
 if live_base_ref not in allowed_bases:
-    fail(1, f"관측 불가: PR base_ref={live_base_ref} is not in base-committed allowed_base_branches")
+    fail(1, f"관측 불가: reason=review_required_but_absent PR base_ref={live_base_ref} is not in base-committed allowed_base_branches")
 
 try:
     raw_reviews = json.load(open(reviews_path, encoding="utf-8"))
@@ -550,6 +866,29 @@ elif isinstance(raw_reviews, list):
     reviews = raw_reviews
 else:
     fail(1, "관측 불가: unexpected PR reviews structure")
+
+try:
+    raw_comments = json.load(open(comments_path, encoding="utf-8"))
+except Exception:
+    fail(1, "관측 불가: invalid PR comments JSON")
+
+if isinstance(raw_comments, list) and raw_comments and all(isinstance(page, list) for page in raw_comments):
+    comments = [item for page in raw_comments for item in page]
+elif isinstance(raw_comments, list):
+    comments = raw_comments
+else:
+    fail(1, "관측 불가: unexpected PR comments structure")
+
+comments_by_id = {}
+for c in comments:
+    if not isinstance(c, dict):
+        fail(1, "관측 불가: invalid PR comment record")
+    cid = c.get("id")
+    if not isinstance(cid, int) or isinstance(cid, bool) or cid <= 0:
+        fail(1, "관측 불가: PR comment missing valid positive ID")
+    if cid in comments_by_id:
+        fail(1, "관측 불가: duplicate PR comment ID")
+    comments_by_id[cid] = c
 
 # Sort and validate relevant reviews (matching sortAndValidateFinishReviews).
 ordered = []
@@ -565,15 +904,15 @@ for r in reviews:
         continue
     rid = r.get("id")
     if not isinstance(rid, int) or isinstance(rid, bool) or rid <= 0 or rid in seen_review_ids:
-        fail(1, "관측 불가: relevant review missing valid unique positive ID")
+        fail(1, "관측 불가: reason=review_evidence_unavailable relevant review missing valid unique positive ID")
     seen_review_ids.add(rid)
     sub_raw = r.get("submitted_at")
     if not isinstance(sub_raw, str):
-        fail(1, "관측 불가: relevant review missing submitted_at")
+        fail(1, "관측 불가: reason=review_evidence_unavailable relevant review missing submitted_at")
     try:
         submitted = parse_rfc3339(sub_raw)
     except Exception:
-        fail(1, "관측 불가: relevant review has invalid submitted_at")
+        fail(1, "관측 불가: reason=review_evidence_unavailable relevant review has invalid submitted_at")
     ordered.append((True, submitted, rid, r))
 
 ordered.sort(key=lambda item: (0 if item[0] else 1, item[1] or dt.datetime.min.replace(tzinfo=dt.timezone.utc), item[2]))
@@ -588,11 +927,12 @@ for r in sorted_reviews:
     login = str((r.get("user") or {}).get("login") or "").strip().lower()
     if not login:
         if state == "CHANGES_REQUESTED":
-            fail(3, "확인 안 됨: active CHANGES_REQUESTED review present")
+            fail(3, "확인 안 됨: reason=review_changes_requested active CHANGES_REQUESTED review present")
         continue
     latest_native[login] = state
 if any(st == "CHANGES_REQUESTED" for st in latest_native.values()):
-    fail(3, "확인 안 됨: active CHANGES_REQUESTED review blocks merge")
+    fail(3, "확인 안 됨: reason=review_changes_requested active CHANGES_REQUESTED review blocks merge")
+
 
 # Evaluate recorded independent review receipts.
 unresolved_findings = set()  # (recorder_lower, reviewer_id_lower, finding_id)
@@ -673,17 +1013,26 @@ for r in sorted_reviews:
             latest_current = ("blocked", rid, login, receipt["reviewer"]["id"].strip())
         continue
     if current:
-        ev_err = validate_go_behavioral_evidence(receipt)
+        ev_err = validate_go_behavioral_evidence(
+            receipt,
+            repo,
+            pr_num,
+            live_head,
+            live_base_sha,
+            live_base_ref,
+            login,
+            comments_by_id,
+        )
         if ev_err is not None:
             latest_current = ("evidence_blocked", rid, login, receipt["reviewer"]["id"].strip(), ev_err)
         else:
             latest_current = ("go", rid, login, receipt["reviewer"]["id"].strip())
 
 if unresolved_malformed:
-    fail(1, f"관측 불가: unresolved malformed receipt(s) {sorted(unresolved_malformed.keys())}")
+    fail(1, f"관측 불가: reason=recorded_review_invalid unresolved malformed receipt(s) {sorted(unresolved_malformed.keys())}")
 if unresolved_findings:
     ids = sorted(k[2] for k in unresolved_findings)
-    fail(3, f"확인 안 됨: unresolved blocking finding(s): {','.join(ids)}")
+    fail(3, f"확인 안 됨: reason=recorded_review_blocked unresolved blocking finding(s): {','.join(ids)}")
 if latest_current and latest_current[0] == "go":
     _, rid, login, reviewer_id = latest_current
     fail(0, f"확인됨 review_id={rid} recorder={login} reviewer={reviewer_id} pr={pr_num} head={live_head} base={live_base_sha}")
@@ -692,8 +1041,8 @@ if latest_current and latest_current[0] == "evidence_blocked":
     fail(3, f"확인 안 됨 review_id={rid} recorder={login} reviewer={reviewer_id} pr={pr_num} head={live_head} reason={ev_err}")
 if latest_current and latest_current[0] == "blocked":
     _, rid, login, reviewer_id = latest_current
-    fail(3, f"확인 안 됨 review_id={rid} recorder={login} reviewer={reviewer_id} pr={pr_num} head={live_head}")
+    fail(3, f"확인 안 됨: reason=recorded_review_blocked review_id={rid} recorder={login} reviewer={reviewer_id} pr={pr_num} head={live_head}")
 if stale:
-    fail(1, f"관측 불가: recorded review is stale for live head={live_head} base={live_base_sha}")
-fail(1, f"관측 불가: no valid gira:independent-review/v1 receipt for live head={live_head}")
+    fail(1, f"관측 불가: reason=recorded_review_stale recorded review is stale for live head={live_head} base={live_base_sha}")
+fail(1, f"관측 불가: reason=review_required_but_absent no valid gira:independent-review/v1 receipt for live head={live_head} base={live_base_sha}")
 PY

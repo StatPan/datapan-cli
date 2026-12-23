@@ -1,0 +1,19 @@
+{
+  "schema_version": "work-finish-result/v1",
+  "repo": "StatPan/datapan-cli",
+  "issue": 255,
+  "dry_run": true,
+  "pr_number": 256,
+  "blockers": ["review_policy_not_configured"],
+  "review_policy": {
+    "value": "not_configured",
+    "source": "base_commit:f1476f867c59e22b09e9712b2de414cc70eefc0a:repo_config_missing:policy_missing"
+  },
+  "review_evidence": {
+    "status": "blocked",
+    "head_sha": "38a633d2c8e9b204cc4ccef7fa3c8dbff380ae6b",
+    "base_sha": "f1476f867c59e22b09e9712b2de414cc70eefc0a",
+    "base_tip_sha": "f1476f867c59e22b09e9712b2de414cc70eefc0a",
+    "blocker": "review_policy_not_configured"
+  }
+}
