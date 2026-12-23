@@ -156,6 +156,13 @@ type app struct {
 	installRecovered    bool
 	healthCatalogTrust  *registryTrustContext
 	healthOperationPlan *healthOperationPlanLoadResult
+	progress            func(string)
+}
+
+func (a app) reportProgress(format string, args ...any) {
+	if a.progress != nil {
+		a.progress(fmt.Sprintf(format, args...))
+	}
 }
 
 func Run(args []string, stdout, stderr io.Writer, env Env, httpClient HTTPClient) int {
@@ -982,9 +989,16 @@ func (a app) searchOrList(args []string, jsonOut bool, allowEmpty bool) int {
 	}
 	if len(results) == 0 {
 		fmt.Fprintf(a.stdout, "No matching data.go.kr specs for %q.\n", query)
+		if a.registrySource == "embedded" {
+			fmt.Fprintln(a.stdout, "  note: searching built-in sample catalog only; run 'datapan init' to search the full public catalog")
+		}
 		return exitOK
 	}
 	printRegistryTrustBrief(a.stdout, trust)
+	if trust.Status == "embedded" || a.registrySource == "embedded" {
+		fmt.Fprintln(a.stdout, "  note: showing built-in sample catalog only; run 'datapan init' to download the full public catalog")
+	}
+	hasNonCallReady := false
 	for _, spec := range results {
 		fmt.Fprintf(a.stdout, "%s  %s  [%s]\n", spec.ID, spec.Title, spec.Priority)
 		if spec.Organization != "" {
@@ -998,6 +1012,9 @@ func (a app) searchOrList(args []string, jsonOut bool, allowEmpty bool) int {
 			printVerificationBrief(a.stdout, verificationContextForOperation(verificationIndex, spec, spec.Operations[0]))
 		}
 		callRoute := specCallRoute(spec)
+		if !callRoute.Ready {
+			hasNonCallReady = true
+		}
 		support := specSupport(spec)
 		fmt.Fprintf(a.stdout, "  callable: %s\n", yesNo(specHasCallableOperation(spec)))
 		fmt.Fprintf(a.stdout, "  call ready: %s (%s)\n", yesNo(callRoute.Ready), formatCallRoute(callRoute))
@@ -1012,6 +1029,13 @@ func (a app) searchOrList(args []string, jsonOut bool, allowEmpty bool) int {
 		}
 		if kit := exampleKitCommand(spec); kit != "" {
 			fmt.Fprintf(a.stdout, "  kit: %s\n", kit)
+		}
+	}
+	if !callReadyOnly && hasNonCallReady {
+		if query != "" {
+			fmt.Fprintf(a.stdout, "\nTip: some results need an external portal. Run 'datapan search %q --call-ready' (or 'datapan ready %q') to see only APIs ready to call now.\n", query, query)
+		} else {
+			fmt.Fprintln(a.stdout, "\nTip: some results need an external portal. Run 'datapan list --call-ready' (or 'datapan ready') to see only APIs ready to call now.")
 		}
 	}
 	return exitOK
@@ -1730,6 +1754,7 @@ func (a app) installDatapanRegistry(registryPath, assetURL, releaseURL string) (
 	normalizedReleaseURL := normalizeGitHubReleaseURL(releaseURL)
 	var release datapanRegistryRelease
 	if assetURL == "" {
+		a.reportProgress("[1/4] Checking latest public Registry release...")
 		var err error
 		release, err = a.fetchDatapanRegistryRelease(releaseURL)
 		if err != nil {
@@ -1786,6 +1811,7 @@ func (a app) installDatapanRegistry(registryPath, assetURL, releaseURL string) (
 			}
 		}
 	} else {
+		a.reportProgress("[2/4] Downloading Registry release archive...")
 		zipData, err := a.downloadBytes(assetURL)
 		if err != nil {
 			return datapanRegistryInstall{}, err
@@ -1883,6 +1909,7 @@ func (a app) installDatapanRegistry(registryPath, assetURL, releaseURL string) (
 	if err != nil {
 		return datapanRegistryInstall{}, fmt.Errorf("encode registry install provenance: %w", err)
 	}
+	a.reportProgress("[4/4] Verifying digests and saving to %s...", filepath.Dir(registryPath))
 	if err := commitRegistryInstall(registryPath, snapshot.RegistryData, releaseDir, snapshot.ReleaseFiles, defaultRegistryInstallProvenancePath, provenanceData); err != nil {
 		return datapanRegistryInstall{}, err
 	}
@@ -2011,6 +2038,11 @@ func (a app) init(args []string, jsonOut bool) int {
 	}
 	if registryPath == "-" {
 		return a.fail(exitUsage, "datapan init requires --registry PATH; use catalog install with --registry - to write raw registry JSON to stdout")
+	}
+	if !jsonOut {
+		a.progress = func(msg string) {
+			fmt.Fprintln(a.stderr, msg)
+		}
 	}
 	install, err := a.installDatapanRegistry(registryPath, assetURL, releaseURL)
 	if err != nil {
@@ -2316,6 +2348,7 @@ func (a app) fetchHuggingFaceDistributionRelease(datasetID, pointerRevision stri
 	}
 	evidence := map[string][]byte{}
 	var registryData []byte
+	a.reportProgress("[2/4] Downloading Registry catalog and verification files (%d core files)...", len(required))
 	for _, path := range required {
 		record, ok := records[path]
 		if !ok {
@@ -2339,10 +2372,17 @@ func (a app) fetchHuggingFaceDistributionRelease(datasetID, pointerRevision stri
 	if len(manifestData) == 0 {
 		return datapanRegistryRelease{}, fmt.Errorf("Hugging Face distribution is missing the installed Registry manifest")
 	}
+	evidenceCount := 0
 	planProjection, err := datapanRegistryHealthOperationPlanProjection(manifestData, evidence, func(path string, maximumBytes int64) ([]byte, error) {
 		record, ok := records[path]
 		if !ok || record.Bytes < 1 || record.Bytes > maximumBytes {
 			return nil, fmt.Errorf("artifact is absent or exceeds its declared operation-plan byte bound")
+		}
+		evidenceCount++
+		if evidenceCount == 1 {
+			a.reportProgress("[3/4] Downloading operation-plan evidence files...")
+		} else if evidenceCount%100 == 0 {
+			a.reportProgress("  downloaded %d evidence files...", evidenceCount)
 		}
 		data, err := a.downloadBytesBounded(huggingFaceResolveURL(datasetID, manifest.Dataset.Revision, path), maximumBytes)
 		if err != nil {
@@ -13321,71 +13361,27 @@ func (a app) fail(code int, format string, args ...any) int {
 func (a app) printHelp() {
 	fmt.Fprintln(a.stdout, `datapan is an agent-friendly CLI for Korean public data.
 
-Usage:
-  datapan init [--registry PATH] [--url URL] [--release-url URL] [--json]
-  datapan search [query] [--org NAME] [--category NAME] [--priority P0] [--provider NAME] [--callable] [--call-ready] [--json] [--limit N]
-  datapan ready [query] [--org NAME] [--category NAME] [--priority P0] [--provider NAME] [--json] [--limit N]
-  datapan try [query] [KEY=VALUE ...] [--org NAME] [--category NAME] [--provider NAME] [--priority P0] [--operation NAME] [--any] [--params-output PATH] [--output-dir DIR] [--json]
-  datapan coverage [--registry PATH] [--verification REPORT] [--route-disposition REPORT] [--limit N] [--json]
-  datapan studio [--registry PATH] [--output-dir DIR] [--limit N] [--query TEXT] [--org NAME] [--category NAME] [--provider NAME] [--priority P0] [--json]
-  datapan providers --split [--registry PATH] [--verification REPORT] [--limit N] [--json]
-  datapan providers [--adapters|--gaps] [--limit N] [--sample N] [--provider NAME] [--json]
-  datapan targets [--limit N] [--sample N] [--provider NAME] [--host HOST] [--kind KIND] [--json]
-  datapan ops [--limit N] [--kind KIND] [--status STATUS] [--provider NAME] [--host HOST] [--json]
-  datapan verify [--ref REF] [--operation NAME] [--limit N] [--provider NAME] [--org NAME] [--host HOST] [--kind KIND] [--timeout DURATION] [--json]
-  datapan verify --ref REF --operation NAME --health [--timeout DURATION] [--output PATH] [--json]
-  datapan health observe --plan PATH --plan-sha256 SHA --shard-index N
-  datapan list [query] [--org NAME] [--category NAME] [--priority P0] [--provider NAME] [--callable] [--call-ready] [--json] [--limit N]
-  datapan ls [query] [--org NAME] [--category NAME] [--priority P0] [--provider NAME] [--callable] [--call-ready] [--json] [--limit N]
-  datapan catalog import data-go-kr [--output PATH|-] [--page N] [--per-page N] [--pages N|--all] [--max-pages N] [--retries N] [--retry-delay-ms N] [--timeout DURATION] [--query TEXT] [--org NAME] [--category NAME] [--enrich-link-details] [--enrich-limit N] [--json]
-  datapan catalog update data-go-kr [--registry PATH] [--apply] [--backup] [--diff-limit N] [--retries N] [--retry-delay-ms N] [--enrich-link-details] [--enrich-limit N] [--json]
-  datapan catalog enrich link-details [--registry PATH] [--output PATH|-] [--limit N] [--json]
-  datapan catalog install datapan-registry [--registry PATH] [--url URL] [--release-url URL] [--json]
-  datapan catalog overview [--registry PATH] [--limit N] [--output PATH|-] [--json]
-  datapan catalog coverage [--registry PATH] [--verification REPORT] [--route-disposition REPORT] [--limit N] [--output PATH|-] [--json]
-  datapan catalog studio [--registry PATH] [--output-dir DIR] [--limit N] [--query TEXT] [--org NAME] [--category NAME] [--provider NAME] [--priority P0] [--json]
-  datapan catalog diff --old OLD --new NEW [--limit N] [--output PATH|-] [--json]
-  datapan catalog audit [--registry PATH] [--sample N] [--output PATH|-] [--json]
-  datapan catalog errors [--registry PATH] [--limit N] [--output PATH|-] [--json]
-  datapan catalog providers [--registry PATH] [--limit N] [--sample N] [--status STATUS] [--kind KIND] [--provider NAME] [--output PATH|-] [--json]
-  datapan catalog dependencies [--registry PATH] [--limit N] [--kind KIND] [--status STATUS] [--provider NAME] [--host HOST] [--output PATH|-] [--json]
-  datapan catalog adapter-targets [--registry PATH] [--limit N] [--sample N] [--provider NAME] [--host HOST] [--kind KIND] [--output PATH|-] [--json]
-  datapan catalog verify [--registry PATH] [--ref REF] [--operation NAME] [--limit N] [--provider NAME] [--org NAME] [--host HOST] [--kind KIND] [--exclude-input REPORT] [--probe-unadapted] [--timeout DURATION] [--output PATH|-] [--json]
-  datapan catalog verify --input REPORT [--status verified|failed|skipped|unknown] [--limit N] [--output PATH|-] [--json]
-  datapan catalog verify plan [--registry PATH] [--verification REPORT] [--org NAME] [--batch-size N] [--limit N] [--timeout DURATION] [--output PATH|-] [--json]
-  datapan catalog verify summary --input REPORT [--limit N] [--output PATH|-] [--json]
-  datapan catalog verify merge --input REPORT --input REPORT [--input REPORT ...] --output PATH|- [--json]
-  datapan catalog release draft --registry PATH [--previous-registry PATH] [--output-dir DIR] [--verification PATH] [--provider-limit N] [--json]
-  datapan catalog release verify --manifest PATH [--output PATH|-] [--json]
-  datapan catalog release readiness --manifest PATH [--output PATH|-] [--json]
-  datapan show <ref> [--json]
-  datapan use <ref> [KEY=VALUE ...] [--operation NAME] [--param k=v] [--params-file PATH|-] [--output-dir DIR] [--json]
-  datapan kit <ref> [KEY=VALUE ...] [--operation NAME] [--param k=v] [--params-file PATH|-] [--output-dir DIR] [--json]
-  datapan params <ref> [KEY=VALUE ...] [--operation NAME] [--param k=v] [--output PATH|-] [--provenance-output PATH] [--json]
-  datapan auth check [--json]
-  datapan auth audit --live --ref REF --operation NAME --output PATH [--timeout DURATION] [--json]
-  datapan status [--json]
-  datapan doctor [--json]
-  datapan access <ref> [--open] [--copy-purpose] [--start] [--purpose] [--json]
-  datapan access login [--headed] [--manual-login-wait-ms N] [--profile-dir PATH] [--browser-path PATH] [--browser-debug-url URL] [--json]
-  datapan access <ref> [--dry-run|--apply] [--profile-dir PATH] [--browser-path PATH] [--browser-debug-url URL] [--json]
-  datapan access plan --input VERIFICATION [--output PATH] [--limit N] [--profile-dir PATH] [--browser-path PATH] [--browser-debug-url URL] [--json]
-  datapan access apply --plan PLAN --limit N [--output PATH] [--profile-dir PATH] [--browser-path PATH] [--browser-debug-url URL] [--json]
-  datapan get <ref> [KEY=VALUE ...] [--operation NAME] [--param k=v] [--params-file PATH|-] [--timeout DURATION] [--dry-run] [--json]
-  datapan curl <ref> [KEY=VALUE ...] [--operation NAME] [--param k=v] [--params-file PATH|-] [--json]
-  datapan save <ref> [KEY=VALUE ...] [--operation NAME] [--param k=v] [--params-file PATH|-] [--format csv|json] [--output PATH|-] [--timeout DURATION] [--json]
-  datapan sync <ref> [KEY=VALUE ...] [--operation NAME] [--param k=v] [--params-file PATH|-] [--output-dir DIR] [--timeout DURATION] [--json]
-  datapan call <ref> [KEY=VALUE ...] [--operation NAME] [--param k=v] [--params-file PATH|-] [--timeout DURATION] [--dry-run] [--json]
-  datapan export --input PATH|- [--format csv|json]
-  datapan preview --input PATH|- [--format auto|json|csv] [--limit N] [--json]
-  datapan export --format curl <ref> [KEY=VALUE ...] [--operation NAME] [--param k=v] [--params-file PATH|-]
-  datapan export --format postman <ref> [KEY=VALUE ...] [--operation NAME] [--param k=v] [--params-file PATH|-] [--output PATH|-] [--provenance-output PATH]
-  datapan export --format openapi <ref> [KEY=VALUE ...] [--operation NAME] [--param k=v] [--params-file PATH|-] [--output PATH|-] [--provenance-output PATH]
-  datapan export [--format csv|json] <ref> [KEY=VALUE ...] [--timeout DURATION]
-  datapan codegen go <ref> [KEY=VALUE ...] [--operation NAME] [--param k=v] [--params-file PATH|-] [--package NAME] [--output PATH|-] [--provenance-output PATH]
-  datapan codegen node <ref> [KEY=VALUE ...] [--operation NAME] [--param k=v] [--params-file PATH|-] [--output PATH|-] [--provenance-output PATH]
-  datapan codegen python <ref> [KEY=VALUE ...] [--operation NAME] [--param k=v] [--params-file PATH|-] [--output PATH|-] [--provenance-output PATH]
-  datapan version [--json]
+Quickstart:
+  1. datapan init                            Download the public API catalog
+  2. datapan search "아파트" --call-ready    Find APIs ready to call now
+  3. datapan get <id> --dry-run              Preview a request (no API key needed)
+
+Core commands:
+  init       Download and verify the public Registry catalog
+  search     Search public data APIs (aliases: list, ls, ready)
+  show       Inspect one API, operations, and parameters
+  try        Pick a call-ready API and print next-step commands
+  access     Show portal access link and application purpose text
+  get        Call an API or preview with --dry-run (alias: call)
+  save       Save API response as JSON or CSV
+  export     Export responses or specs (csv, json, curl, postman, openapi)
+  doctor     Check local catalog, auth, and readiness
+  status     Show current Registry and credential status
+  version    Print CLI version
+
+More help:
+  datapan help <command>    Detailed help for one command
+  datapan help all          Full command reference (catalog, admin, codegen, studio)
 
 Accepted data.go.kr key env vars:
   DATAPAN_DATA_GO_KR_KEY, DATA_PORTAL_API_KEY, DATA_GO_KR_SERVICE_KEY
@@ -13464,6 +13460,74 @@ func helpKey(args []string) string {
 
 func commandHelpText(key string) (string, bool) {
 	switch key {
+	case "all", "admin":
+		return `Full command reference (user, catalog, verification, health, and codegen):
+
+Usage:
+  datapan init [--registry PATH] [--url URL] [--release-url URL] [--json]
+  datapan search [query] [--org NAME] [--category NAME] [--priority P0] [--provider NAME] [--callable] [--call-ready] [--json] [--limit N]
+  datapan ready [query] [--org NAME] [--category NAME] [--priority P0] [--provider NAME] [--json] [--limit N]
+  datapan try [query] [KEY=VALUE ...] [--org NAME] [--category NAME] [--provider NAME] [--priority P0] [--operation NAME] [--any] [--params-output PATH] [--output-dir DIR] [--json]
+  datapan coverage [--registry PATH] [--verification REPORT] [--route-disposition REPORT] [--limit N] [--json]
+  datapan studio [--registry PATH] [--output-dir DIR] [--limit N] [--query TEXT] [--org NAME] [--category NAME] [--provider NAME] [--priority P0] [--json]
+  datapan providers --split [--registry PATH] [--verification REPORT] [--limit N] [--json]
+  datapan providers [--adapters|--gaps] [--limit N] [--sample N] [--provider NAME] [--json]
+  datapan targets [--limit N] [--sample N] [--provider NAME] [--host HOST] [--kind KIND] [--json]
+  datapan ops [--limit N] [--kind KIND] [--status STATUS] [--provider NAME] [--host HOST] [--json]
+  datapan verify [--ref REF] [--operation NAME] [--limit N] [--provider NAME] [--org NAME] [--host HOST] [--kind KIND] [--timeout DURATION] [--json]
+  datapan verify --ref REF --operation NAME --health [--timeout DURATION] [--output PATH] [--json]
+  datapan health observe --plan PATH --plan-sha256 SHA --shard-index N
+  datapan list [query] [--org NAME] [--category NAME] [--priority P0] [--provider NAME] [--callable] [--call-ready] [--json] [--limit N]
+  datapan ls [query] [--org NAME] [--category NAME] [--priority P0] [--provider NAME] [--callable] [--call-ready] [--json] [--limit N]
+  datapan catalog import data-go-kr [--output PATH|-] [--page N] [--per-page N] [--pages N|--all] [--max-pages N] [--retries N] [--retry-delay-ms N] [--timeout DURATION] [--query TEXT] [--org NAME] [--category NAME] [--enrich-link-details] [--enrich-limit N] [--json]
+  datapan catalog update data-go-kr [--registry PATH] [--apply] [--backup] [--diff-limit N] [--retries N] [--retry-delay-ms N] [--enrich-link-details] [--enrich-limit N] [--json]
+  datapan catalog enrich link-details [--registry PATH] [--output PATH|-] [--limit N] [--json]
+  datapan catalog install datapan-registry [--registry PATH] [--url URL] [--release-url URL] [--json]
+  datapan catalog overview [--registry PATH] [--limit N] [--output PATH|-] [--json]
+  datapan catalog coverage [--registry PATH] [--verification REPORT] [--route-disposition REPORT] [--limit N] [--output PATH|-] [--json]
+  datapan catalog studio [--registry PATH] [--output-dir DIR] [--limit N] [--query TEXT] [--org NAME] [--category NAME] [--provider NAME] [--priority P0] [--json]
+  datapan catalog diff --old OLD --new NEW [--limit N] [--output PATH|-] [--json]
+  datapan catalog audit [--registry PATH] [--sample N] [--output PATH|-] [--json]
+  datapan catalog errors [--registry PATH] [--limit N] [--output PATH|-] [--json]
+  datapan catalog providers [--registry PATH] [--limit N] [--sample N] [--status STATUS] [--kind KIND] [--provider NAME] [--output PATH|-] [--json]
+  datapan catalog dependencies [--registry PATH] [--limit N] [--kind KIND] [--status STATUS] [--provider NAME] [--host HOST] [--output PATH|-] [--json]
+  datapan catalog adapter-targets [--registry PATH] [--limit N] [--sample N] [--provider NAME] [--host HOST] [--kind KIND] [--output PATH|-] [--json]
+  datapan catalog verify [--registry PATH] [--ref REF] [--operation NAME] [--limit N] [--provider NAME] [--org NAME] [--host HOST] [--kind KIND] [--exclude-input REPORT] [--probe-unadapted] [--timeout DURATION] [--output PATH|-] [--json]
+  datapan catalog verify --input REPORT [--status verified|failed|skipped|unknown] [--limit N] [--output PATH|-] [--json]
+  datapan catalog verify plan [--registry PATH] [--verification REPORT] [--org NAME] [--batch-size N] [--limit N] [--timeout DURATION] [--output PATH|-] [--json]
+  datapan catalog verify summary --input REPORT [--limit N] [--output PATH|-] [--json]
+  datapan catalog verify merge --input REPORT --input REPORT [--input REPORT ...] --output PATH|- [--json]
+  datapan catalog release draft --registry PATH [--previous-registry PATH] [--output-dir DIR] [--verification PATH] [--provider-limit N] [--json]
+  datapan catalog release verify --manifest PATH [--output PATH|-] [--json]
+  datapan catalog release readiness --manifest PATH [--output PATH|-] [--json]
+  datapan show <ref> [--json]
+  datapan use <ref> [KEY=VALUE ...] [--operation NAME] [--param k=v] [--params-file PATH|-] [--output-dir DIR] [--json]
+  datapan kit <ref> [KEY=VALUE ...] [--operation NAME] [--param k=v] [--params-file PATH|-] [--output-dir DIR] [--json]
+  datapan params <ref> [KEY=VALUE ...] [--operation NAME] [--param k=v] [--output PATH|-] [--provenance-output PATH] [--json]
+  datapan auth check [--json]
+  datapan auth audit --live --ref REF --operation NAME --output PATH [--timeout DURATION] [--json]
+  datapan status [--json]
+  datapan doctor [--json]
+  datapan access <ref> [--open] [--copy-purpose] [--start] [--purpose] [--json]
+  datapan access login [--headed] [--manual-login-wait-ms N] [--profile-dir PATH] [--browser-path PATH] [--browser-debug-url URL] [--json]
+  datapan access <ref> [--dry-run|--apply] [--profile-dir PATH] [--browser-path PATH] [--browser-debug-url URL] [--json]
+  datapan access plan --input VERIFICATION [--output PATH] [--limit N] [--profile-dir PATH] [--browser-path PATH] [--browser-debug-url URL] [--json]
+  datapan access apply --plan PLAN --limit N [--output PATH] [--profile-dir PATH] [--browser-path PATH] [--browser-debug-url URL] [--json]
+  datapan get <ref> [KEY=VALUE ...] [--operation NAME] [--param k=v] [--params-file PATH|-] [--timeout DURATION] [--dry-run] [--json]
+  datapan curl <ref> [KEY=VALUE ...] [--operation NAME] [--param k=v] [--params-file PATH|-] [--json]
+  datapan save <ref> [KEY=VALUE ...] [--operation NAME] [--param k=v] [--params-file PATH|-] [--format csv|json] [--output PATH|-] [--timeout DURATION] [--json]
+  datapan sync <ref> [KEY=VALUE ...] [--operation NAME] [--param k=v] [--params-file PATH|-] [--output-dir DIR] [--timeout DURATION] [--json]
+  datapan call <ref> [KEY=VALUE ...] [--operation NAME] [--param k=v] [--params-file PATH|-] [--timeout DURATION] [--dry-run] [--json]
+  datapan export --input PATH|- [--format csv|json]
+  datapan preview --input PATH|- [--format auto|json|csv] [--limit N] [--json]
+  datapan export --format curl <ref> [KEY=VALUE ...] [--operation NAME] [--param k=v] [--params-file PATH|-]
+  datapan export --format postman <ref> [KEY=VALUE ...] [--operation NAME] [--param k=v] [--params-file PATH|-] [--output PATH|-] [--provenance-output PATH]
+  datapan export --format openapi <ref> [KEY=VALUE ...] [--operation NAME] [--param k=v] [--params-file PATH|-] [--output PATH|-] [--provenance-output PATH]
+  datapan export [--format csv|json] <ref> [KEY=VALUE ...] [--timeout DURATION]
+  datapan codegen go <ref> [KEY=VALUE ...] [--operation NAME] [--param k=v] [--params-file PATH|-] [--package NAME] [--output PATH|-] [--provenance-output PATH]
+  datapan codegen node <ref> [KEY=VALUE ...] [--operation NAME] [--param k=v] [--params-file PATH|-] [--output PATH|-] [--provenance-output PATH]
+  datapan codegen python <ref> [KEY=VALUE ...] [--operation NAME] [--param k=v] [--params-file PATH|-] [--output PATH|-] [--provenance-output PATH]
+  datapan version [--json]`, true
 	case "init":
 		return `Usage:
   datapan init [--registry PATH] [--url URL] [--release-url URL] [--json]
