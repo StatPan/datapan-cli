@@ -42,7 +42,7 @@ This repository delivers a local CLI for install → search → access guidance 
 
 ## Delegation and safety
 - One issue and one branch per change; state scope and acceptance criteria before delegation.
-- 머지 전 Astra 리뷰를 요청한다 (`scripts/request-astra-review.sh`로 `product-main`에 검토 요청).
+- 머지 전 Astra 리뷰를 요청한다 (`scripts/request-astra-review.sh`로 `product-main`에 검토 요청). 스크립트 종료 코드 `0`은 요청 전송 완료(`verdict="관측 불가"`)만 뜻하며 통과 판정이 아니다.
 - 리뷰 판정이 통과(`확인됨`)가 아니면 머지하지 않는다. 판정 어휘는 `확인됨` / `확인 안 됨` / `관측 불가` 셋만 사용한다.
 - Never perform live calls without permission; use offline mocks for provider work.
 - Never rotate secrets, expose credentials, publish releases, create release tags, or make destructive infrastructure changes.

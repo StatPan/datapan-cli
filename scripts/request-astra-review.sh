@@ -18,10 +18,10 @@ Defaults:
   --pr      auto-detected from current git branch
 
 Exit codes:
-  0    request sent successfully (or printed in --dry-run)
-  2    invalid usage or missing required field
+  0    request delivered only (or printed in --dry-run); NOT review approval (verdict=관측 불가)
+  2    invalid usage or missing/option-like required field
+  3    herdr delivery failed (underlying herdr exit code logged to stderr)
   127  herdr command not found
-  *    exact non-zero exit code returned by herdr agent prompt
 EOF
 }
 
@@ -80,7 +80,23 @@ ACCEPTANCE=""
 DRY_RUN=0
 
 pos_count=0
+end_opts=0
 while [ $# -gt 0 ]; do
+  if [ "$end_opts" -eq 1 ]; then
+    pos_count=$((pos_count + 1))
+    case "$pos_count" in
+      1) PR="$1" ;;
+      2) SCOPE="$1" ;;
+      3) ACCEPTANCE="$1" ;;
+      *)
+        echo "unexpected positional argument: $1" >&2
+        usage
+        exit 2
+        ;;
+    esac
+    shift
+    continue
+  fi
   case "$1" in
     -h|--help)
       usage
@@ -116,8 +132,8 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     --)
+      end_opts=1
       shift
-      break
       ;;
     -*)
       echo "unknown option: $1" >&2
@@ -175,6 +191,7 @@ MSG="[ASTRA-REVIEW] repo=${REPO} pr=${PR} 범위=${SCOPE} 수용시험=${ACCEPTA
 
 if [ "$DRY_RUN" -eq 1 ]; then
   printf 'herdr agent prompt %s %s\n' "$TARGET" "$MSG"
+  printf 'delivery=dry_run verdict="관측 불가" note="전송하지 않음; 실제 리뷰 판정 아님"\n'
   exit 0
 fi
 
@@ -189,9 +206,9 @@ rc=$?
 set -e
 
 if [ "$rc" -ne 0 ]; then
-  echo "error: failed to deliver Astra review request to ${TARGET} (exit ${rc})" >&2
-  exit "$rc"
+  echo "error: failed to deliver Astra review request to ${TARGET} (herdr_exit=${rc})" >&2
+  exit 3
 fi
 
-echo "sent Astra review request to ${TARGET}: repo=${REPO} pr=${PR}"
+printf 'delivery=sent verdict="관측 불가" target=%s repo=%s pr=%s note="요청 전송만 완료됨; product-main의 '\''확인됨'\'' 판정 전 머지 금지"\n' "$TARGET" "$REPO" "$PR"
 exit 0
