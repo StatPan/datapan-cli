@@ -29,10 +29,10 @@ Notes:
       <!-- gira:independent-review/v1 -->
 
 Exit codes:
-  0  확인됨
-  1  관측 불가
+  0  verified GO receipt for live PR head/base
+  1  unavailable (missing, stale, malformed, policy error, or API failure)
   2  usage or validation error
-  3  확인 안 됨
+  3  blocked (BLOCKED receipt, unresolved blocking finding, or CHANGES_REQUESTED)
 EOF
 }
 
@@ -60,7 +60,7 @@ require_flag_value() {
   fi
   case "$val" in
     -*)
-      echo "missing value for ${flag}: got option ${val}" >&2
+      echo "missing value for ${flag}: option token rejected" >&2
       usage
       exit 2
       ;;
@@ -97,12 +97,12 @@ while [ $# -gt 0 ]; do
       shift 2
       ;;
     -*)
-      echo "unknown option: $1" >&2
+      echo "unknown option" >&2
       usage
       exit 2
       ;;
     *)
-      echo "unexpected positional argument: $1" >&2
+      echo "unexpected positional argument" >&2
       usage
       exit 2
       ;;
@@ -183,16 +183,22 @@ if [ "$meta_rc" -ne 0 ]; then
 fi
 
 # Read policy strictly from immutable base commit (never local checkout or PR head).
+# Only fall back from .gira/config.yaml to .gira/config.toml on HTTP 404.
 POLICY_FILE=""
 for candidate in ".gira/config.yaml" ".gira/config.toml"; do
   set +e
-  gh api "repos/${REPO}/contents/${candidate}" --method GET -f "ref=${base_sha}" > "${TMP_DIR}/cfg.json" 2>/dev/null
+  gh api "repos/${REPO}/contents/${candidate}" --method GET -f "ref=${base_sha}" > "${TMP_DIR}/cfg.json" 2>"${TMP_DIR}/cfg.err"
   cfg_rc=$?
   set -e
   if [ "$cfg_rc" -eq 0 ]; then
     POLICY_FILE="$candidate"
     break
   fi
+  if grep -Eqi '(http 404|404 not found|"status"[[:space:]]*:[[:space:]]*"404")' "${TMP_DIR}/cfg.err" "${TMP_DIR}/cfg.json" 2>/dev/null; then
+    continue
+  fi
+  echo "관측 불가: failed to read base policy ${candidate} at ref=${base_sha} (gh_exit=${cfg_rc})" >&2
+  exit 1
 done
 if [ -z "$POLICY_FILE" ]; then
   echo "관측 불가: base commit ${base_sha} has no readable .gira/config.yaml or .gira/config.toml" >&2
@@ -259,20 +265,38 @@ def is_full_sha(val) -> bool:
     return isinstance(val, str) and bool(SHA_RE.fullmatch(val.strip()))
 
 
+HOST_RE = re.compile(r"^[A-Za-z0-9.-]+$")
+
+
 def valid_evidence_refs(refs) -> bool:
     if not isinstance(refs, list) or len(refs) == 0:
         return False
     for ref in refs:
         if not isinstance(ref, str):
             return False
-        parsed = urllib.parse.urlparse(ref.strip())
-        if parsed.scheme != "https" or not parsed.netloc or parsed.username is not None or parsed.password is not None:
+        s = ref.strip()
+        if not s or any(ch.isspace() for ch in s):
+            return False
+        parsed = urllib.parse.urlparse(s)
+        host = parsed.hostname or ""
+        if (
+            parsed.scheme != "https"
+            or not parsed.netloc
+            or not host
+            or not HOST_RE.fullmatch(host)
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
             return False
     return True
 
 
+def is_non_empty_str(val) -> bool:
+    return isinstance(val, str) and val.strip() != ""
+
+
 def non_empty_strings(vals) -> bool:
-    return isinstance(vals, list) and len(vals) > 0 and all(isinstance(v, str) and v.strip() != "" for v in vals)
+    return isinstance(vals, list) and len(vals) > 0 and all(is_non_empty_str(v) for v in vals)
 
 
 def parse_policy_yaml(text: str) -> dict:
@@ -280,10 +304,11 @@ def parse_policy_yaml(text: str) -> dict:
     cfg = {
         "repo": "",
         "finish_review_policy": "",
+        "branch_policy": {"mode": "", "development_base": "", "production_base": ""},
         "allowed_recorders": [],
         "allowed_base_branches": [],
     }
-    in_recorded = False
+    section = ""
     list_target = None
     for raw_line in text.replace("\r\n", "\n").split("\n"):
         line = raw_line.split("#", 1)[0].rstrip()
@@ -292,15 +317,23 @@ def parse_policy_yaml(text: str) -> dict:
         indent = len(line) - len(line.lstrip(" "))
         stripped = line.strip()
         if indent == 0:
-            in_recorded = False
+            section = ""
             list_target = None
             if stripped.startswith("repo:"):
                 cfg["repo"] = stripped.split(":", 1)[1].strip().strip("\"'")
             elif stripped.startswith("finish_review_policy:"):
                 cfg["finish_review_policy"] = stripped.split(":", 1)[1].strip().strip("\"'")
             elif stripped == "recorded_review:":
-                in_recorded = True
-        elif in_recorded:
+                section = "recorded_review"
+            elif stripped == "branch_policy:":
+                section = "branch_policy"
+        elif section == "branch_policy":
+            if ":" in stripped:
+                k, v = stripped.split(":", 1)
+                k = k.strip()
+                if k in cfg["branch_policy"]:
+                    cfg["branch_policy"][k] = v.strip().strip("\"'")
+        elif section == "recorded_review":
             if stripped.startswith("allowed_recorders:"):
                 list_target = "allowed_recorders"
                 rest = stripped.split(":", 1)[1].strip()
@@ -368,17 +401,25 @@ def validate_receipt_history(repo: str, pr_num: int, allowed_recorders: set, log
         raise ValueError("reviewer and implementer must be objects")
     if set(reviewer.keys()) - IDENTITY_KEYS or set(implementer.keys()) - IDENTITY_KEYS:
         raise ValueError("unknown identity fields")
-    r_id = str(reviewer.get("id", "")).strip()
-    i_id = str(implementer.get("id", "")).strip()
+    r_id_raw = reviewer.get("id")
+    i_id_raw = implementer.get("id")
     r_kind = reviewer.get("kind")
     i_kind = implementer.get("kind")
-    r_ref = str(reviewer.get("run_ref", "")).strip()
-    i_ref = str(implementer.get("run_ref", "")).strip()
-    if not r_id or not i_id or r_id.lower() == i_id.lower():
+    r_ref_raw = reviewer.get("run_ref")
+    i_ref_raw = implementer.get("run_ref")
+    if not is_non_empty_str(r_id_raw) or not is_non_empty_str(i_id_raw):
+        raise ValueError("reviewer and implementer IDs must be non-empty strings")
+    if not is_non_empty_str(r_ref_raw) or not is_non_empty_str(i_ref_raw):
+        raise ValueError("reviewer and implementer run_ref must be non-empty strings")
+    r_id = r_id_raw.strip()
+    i_id = i_id_raw.strip()
+    r_ref = r_ref_raw.strip()
+    i_ref = i_ref_raw.strip()
+    if r_id.lower() == i_id.lower():
         raise ValueError("reviewer and implementer IDs must be distinct")
     if r_kind not in ("human", "ai") or i_kind not in ("human", "ai"):
         raise ValueError("reviewer/implementer kind must be human or ai")
-    if not r_ref or not i_ref or r_ref.lower() == i_ref.lower():
+    if r_ref.lower() == i_ref.lower():
         raise ValueError("reviewer and implementer run_ref must be distinct")
 
     verdict = receipt.get("verdict")
@@ -397,12 +438,13 @@ def validate_receipt_history(repo: str, pr_num: int, allowed_recorders: set, log
     for f in findings:
         if not isinstance(f, dict) or set(f.keys()) - FINDING_KEYS:
             raise ValueError("invalid finding object")
-        fid = str(f.get("id", "")).strip()
-        summary = str(f.get("summary", "")).strip()
+        fid_raw = f.get("id")
+        summary_raw = f.get("summary")
         sev = f.get("severity")
         st = f.get("status")
-        if not fid or not summary or sev not in ("blocking", "non_blocking") or st not in ("open", "resolved"):
+        if not is_non_empty_str(fid_raw) or not is_non_empty_str(summary_raw) or sev not in ("blocking", "non_blocking") or st not in ("open", "resolved"):
             raise ValueError("incomplete finding")
+        fid = fid_raw.strip()
         if fid in seen_ids:
             raise ValueError("duplicate finding id")
         seen_ids.add(fid)
@@ -447,9 +489,15 @@ if policy_file.endswith(".toml"):
         import tomllib
         parsed_toml = tomllib.loads(cfg_text)
         rr = parsed_toml.get("recorded_review") or {}
+        bp = parsed_toml.get("branch_policy") or {}
         policy = {
             "repo": str(parsed_toml.get("repo") or ""),
             "finish_review_policy": str(parsed_toml.get("finish_review_policy") or ""),
+            "branch_policy": {
+                "mode": str(bp.get("mode") or ""),
+                "development_base": str(bp.get("development_base") or ""),
+                "production_base": str(bp.get("production_base") or ""),
+            },
             "allowed_recorders": [str(x) for x in (rr.get("allowed_recorders") or [])],
             "allowed_base_branches": [str(x) for x in (rr.get("allowed_base_branches") or [])],
         }
@@ -464,10 +512,18 @@ if policy["repo"] and policy["repo"].strip().lower() != repo.lower():
 if policy["finish_review_policy"].strip().lower() != "required_or_recorded_independent":
     fail(1, f"관측 불가: base finish_review_policy={policy['finish_review_policy'] or 'missing'} does not enable recorded independent reviews")
 
+bp = policy["branch_policy"]
+dev_base = bp["development_base"].strip()
+prod_base = bp["production_base"].strip()
+if not dev_base or not prod_base or dev_base == prod_base:
+    fail(1, "관측 불가: base policy requires distinct branch_policy.development_base and production_base")
+
 allowed_recorders = {x.strip().lower() for x in policy["allowed_recorders"] if x.strip()}
 allowed_bases = {x.strip() for x in policy["allowed_base_branches"] if x.strip()}
 if not allowed_recorders:
     fail(1, "관측 불가: base policy has empty allowed_recorders")
+if not allowed_bases or prod_base in allowed_bases or any(b != dev_base for b in allowed_bases):
+    fail(1, f"관측 불가: allowed_base_branches must contain only development_base={dev_base} (never production_base={prod_base})")
 if live_base_ref not in allowed_bases:
     fail(1, f"관측 불가: PR base_ref={live_base_ref} is not in base-committed allowed_base_branches")
 

@@ -64,7 +64,7 @@ require_flag_value() {
   fi
   case "$val" in
     -*)
-      echo "missing value for ${flag}: got option ${val}" >&2
+      echo "missing value for ${flag}: option token rejected" >&2
       usage
       exit 2
       ;;
@@ -151,7 +151,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     -*)
-      echo "unknown option: $1" >&2
+      echo "unknown option" >&2
       usage
       exit 2
       ;;
@@ -162,7 +162,7 @@ while [ $# -gt 0 ]; do
         2) SCOPE="$1" ;;
         3) ACCEPTANCE="$1" ;;
         *)
-          echo "unexpected positional argument: $1" >&2
+          echo "unexpected positional argument" >&2
           usage
           exit 2
           ;;

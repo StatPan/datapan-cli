@@ -42,8 +42,8 @@ This repository delivers a local CLI for install → search → access guidance 
 
 ## Delegation and safety
 - One issue and one branch per change; state scope and acceptance criteria before delegation.
-- 머지 전 독립 리뷰를 별도 프로세스로 실행한다: `gira run start <이슈번호> --repo StatPan/datapan-cli --role reviewer --apply --exec` 로 리뷰어 실행(구현 실행과 별도 run ID)을 띄우고 `gira run collect --latest --ticket <이슈번호> --repo StatPan/datapan-cli` 로 결과를 회수한다. `product-main`은 판정을 만들지 않고 전달·확인만 한다(`scripts/request-astra-review.sh`의 종료 코드 `0`은 `REQUEST_SENT` 전송 완료일 뿐 통과가 아니며 stdout·stderr에 판정 단어를 출력하지 않는다).
-- 머지 게이트는 `scripts/verify-astra-review.sh`만 사용한다. 판정 증빙은 PR review(`COMMENTED`) 본문의 `<!-- gira:independent-review/v1 -->` JSON receipt(`gira`의 `finish_review_policy` 규칙 동일)로 제출하며, 정책은 PR이 아니라 base 커밋에서 읽는다. 현재 원격 `head`·`base` SHA 결속 `GO`(종료 코드 `0`)가 아니거나 미해결 차단 사항·`CHANGES_REQUESTED`가 남아 있으면 머지하지 않는다. 상태는 `요청 전송 / 검토 중 / 결과 수신 / 수정 필요 / 검증 불가 / 승인 확인`으로 구분하고, 판정 어휘는 `확인됨` / `확인 안 됨` / `관측 불가` 셋만 사용한다.
+- 머지 전 독립 리뷰를 별도 프로세스로 실행한다: `gira run start <이슈번호> --repo StatPan/datapan-cli --role reviewer --apply --exec` 로 리뷰어 실행(구현 실행과 별도 run ID)을 띄우고 `gira run collect --id <REVIEW_RUN_ID> --repo StatPan/datapan-cli` 로 해당 실행 ID 결과를 고정 회수한다(`--latest` 사용 금지). `product-main`은 판정을 만들지 않고 전달·확인만 한다(`scripts/request-astra-review.sh`의 종료 코드 `0`은 `REQUEST_SENT` 전송 완료일 뿐 통과가 아니며 stdout·stderr에 판정 단어를 출력하지 않는다).
+- 머지 실행은 `scripts/merge-with-astra-review.sh --pr <번호>` 만 사용한다. 이 스크립트는 머지 직전 `scripts/verify-astra-review.sh` 로 현재 원격 `head`·`base` SHA·`base_ref` 결속 `<!-- gira:independent-review/v1 -->` PR review receipt(base 커밋 정책 기준)를 재검증한 뒤 `--match-head-commit <SHA>` 로 머지를 고정한다. 미해결 차단 사항·`CHANGES_REQUESTED`·검증 불가 시 머지하지 않는다. 상태는 `요청 전송 / 검토 중 / 결과 수신 / 수정 필요 / 검증 불가 / 승인 확인`으로 구분하고, 판정 어휘는 `확인됨` / `확인 안 됨` / `관측 불가` 셋만 사용한다.
 - Never perform live calls without permission; use offline mocks for provider work.
 - Never rotate secrets, expose credentials, publish releases, create release tags, or make destructive infrastructure changes.
 - CLI release publication is an operator-approved step.
