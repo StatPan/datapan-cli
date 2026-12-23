@@ -107,7 +107,7 @@ while [ $# -gt 0 ]; do
       2) SCOPE="$1" ;;
       3) ACCEPTANCE="$1" ;;
       *)
-        echo "unexpected positional argument: $1" >&2
+        echo "unexpected positional argument" >&2
         usage
         exit 2
         ;;

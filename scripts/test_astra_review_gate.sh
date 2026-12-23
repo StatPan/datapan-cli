@@ -484,6 +484,18 @@ rc=$?; set -e
 assert_no_verdict_words "$(cat "${TMP}/o7")$(cat "${TMP}/e7")" "test 7"
 pass "request unknown option never echoes raw verdict word (exit 2)"
 
+# Extra positional arguments must not appear in diagnostics, even after --.
+SENT_EXTRA="${TMP}/sent-extra"; make_herdr "${TMP}/h-extra" 0 "ok" "$SENT_EXTRA"
+for mode in normal end_opts; do
+  set -- 256 scope accept '확인됨'
+  if [ "$mode" = end_opts ]; then set -- -- "$@"; fi
+  rc=0
+  env PATH="${TMP}/h-extra:${VENV_PREFIX}/usr/bin:/bin" "$REQ" "$@" >"${TMP}/extra" 2>&1 || rc=$?
+  [ "$rc" -eq 2 ] && [ ! -e "$SENT_EXTRA" ] || fail "extra positional ($mode) exit=$rc"
+  assert_no_verdict_words "$(cat "${TMP}/extra")" "extra positional ($mode)"
+done
+pass "request rejects extra arguments before and after -- without echo or send"
+
 # 7b. --help/-h is usage, distinct from delivery success (exit 2, no send).
 SENT8="${TMP}/sent8"; make_herdr "${TMP}/h8" 0 "ok" "$SENT8"
 for flag in --help -h; do
