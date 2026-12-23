@@ -354,11 +354,10 @@ for bad_url in "https://bad host.example/pr/1" "https://bad..test/pr/1" "https:/
 done
 pass "verify rejects malformed HTTPS URLs (space, empty label, bad port, dot host)"
 
-# 18b. Recorder == PR author must be rejected (exit 1)
+# 18b. Same GitHub account (pr_author == recorder) with distinct reviewer/implementer run IDs is allowed (exit 0)
 make_gh_fixture "${TMP}/g18b" "$HEAD_A" dev "$BASE_A" "$POLICY_YAML" "$R_OK" "ok" "${TMP}/g18b/merge.log" "review-bot"
-set +e; env PATH="${TMP}/g18b:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null; rc=$?; set -e
-[ "$rc" -eq 1 ] || fail "test 18b exit=$rc want 1"
-pass "verify rejects recorder matching PR author (exit 1)"
+env PATH="${TMP}/g18b:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null || fail "test 18b expected exit 0"
+pass "verify allows same GitHub account when reviewer/implementer run IDs and run_refs are distinct (exit 0)"
 
 make_gh_fixture "${TMP}/g19" "$HEAD_A" dev "$BASE_A" "$POLICY_YAML" "$R_OK" "500"
 set +e; env PATH="${TMP}/g19:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null 2>&1; rc=$?; set -e

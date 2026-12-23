@@ -479,9 +479,6 @@ pr_data = json.load(open(pr_path, encoding="utf-8"))
 live_head = pr_data["head"]["sha"].strip().lower()
 live_base_sha = pr_data["base"]["sha"].strip().lower()
 live_base_ref = pr_data["base"]["ref"].strip()
-pr_author = str((pr_data.get("user") or {}).get("login") or "").strip().lower()
-if not pr_author:
-    fail(1, "관측 불가: PR author login is missing")
 
 cfg_meta = json.load(open(cfg_path, encoding="utf-8"))
 if cfg_meta.get("type") != "file" or cfg_meta.get("path") != policy_file or cfg_meta.get("encoding") != "base64":
@@ -604,10 +601,6 @@ for r in sorted_reviews:
     if login_lower not in allowed_recorders:
         continue
     rid = r.get("id")
-    if login_lower == pr_author:
-        unresolved_malformed[rid] = login_lower
-        latest_current = ("malformed", "recorded_review_author: PR author cannot record their own review receipt")
-        continue
     r_state = str(r.get("state") or "").strip().upper()
     r_commit = str(r.get("commit_id") or "").strip().lower()
 
