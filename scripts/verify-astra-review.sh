@@ -184,7 +184,7 @@ fi
 
 set +e
 meta_out="$(python3 - "${TMP_DIR}/pr.json" "$EXPECTED_HEAD" <<'PY'
-import json, re, sys
+import json, re, sys, unicodedata
 pr_path, exp_head = sys.argv[1:3]
 data = json.load(open(pr_path, encoding="utf-8"))
 head_raw = (data.get("head") or {}).get("sha")
@@ -192,14 +192,19 @@ base = data.get("base") or {}
 base_sha_raw = base.get("sha")
 base_ref = base.get("ref")
 sha_re = re.compile(r"^[0-9a-fA-F]{40}$")
-ref_re = re.compile(r"^[^\s\x00-\x1f\x7f]+$")
+def valid_ref(value):
+    if not isinstance(value, str) or not value or value != value.strip():
+        return False
+    for ch in value:
+        if ch.isspace() or unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp"):
+            return False
+    return True
 if (
     not isinstance(head_raw, str)
     or not isinstance(base_sha_raw, str)
     or not sha_re.fullmatch(head_raw)
     or not sha_re.fullmatch(base_sha_raw)
-    or not isinstance(base_ref, str)
-    or not ref_re.fullmatch(base_ref)
+    or not valid_ref(base_ref)
 ):
     print("INVALID_PR_META", file=sys.stderr)
     sys.exit(10)
@@ -372,6 +377,7 @@ import datetime as dt
 import json
 import re
 import sys
+import unicodedata
 import urllib.parse
 
 MARKER = "<!-- gira:independent-review/v1 -->"
@@ -418,7 +424,7 @@ EVIDENCE_REQUIRED_KEYS = EVIDENCE_ALLOWED_KEYS - {"code_notes"}
 
 
 def fail(code: int, msg: str) -> None:
-    print(msg)
+    print(one_line(msg))
     sys.exit(code)
 
 
@@ -427,10 +433,10 @@ def _reject_duplicate_keys(pairs):
     seen = set()
     for key, value in pairs:
         if any(ord(ch) > 127 for ch in key):
-            raise ValueError(f"non-ASCII JSON key {key!r}")
+            raise ValueError("non-ASCII JSON key rejected")
         folded = key.lower()
         if folded in seen:
-            raise ValueError(f"duplicate JSON key {key!r}")
+            raise ValueError("duplicate JSON key rejected")
         seen.add(folded)
         obj[key] = value
     return obj
@@ -480,10 +486,8 @@ def valid_evidence_refs(refs) -> bool:
     if not isinstance(refs, list) or len(refs) == 0:
         return False
     for ref in refs:
-        if not isinstance(ref, str):
-            return False
-        s = ref.strip()
-        if not s or any(ch.isspace() for ch in s):
+        s = strict_url_identifier(ref)
+        if s is None:
             return False
         parsed = urllib.parse.urlparse(s)
         if parsed.scheme != "https" or not parsed.netloc:
@@ -507,6 +511,47 @@ def is_non_empty_str(val) -> bool:
     return isinstance(val, str) and val.strip() != ""
 
 
+def strict_identifier(val):
+    """Return raw identifier iff single-line, no controls/line separators,
+    and no leading/trailing whitespace. Never strip whitespace as acceptance."""
+    if not isinstance(val, str) or val == "":
+        return None
+    if val != val.strip():
+        return None
+    for ch in val:
+        if ch in "\r\n" or unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp"):
+            return None
+    return val
+
+
+def valid_ref_identifier(val) -> bool:
+    ref = strict_identifier(val)
+    if ref is None or not BASE_REF_RE.fullmatch(ref):
+        return False
+    return True
+
+
+def strict_url_identifier(val):
+    raw = strict_identifier(val)
+    if raw is None or any(ch.isspace() for ch in raw):
+        return None
+    return raw
+
+
+def one_line(text) -> str:
+    return "".join(
+        " " if ch in "\r\n" or unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") else ch
+        for ch in str(text)
+    )
+
+
+DISPLAY_SAFE = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:/@-"
+
+
+def display_identifier(value) -> str:
+    return urllib.parse.quote(str(value), safe=DISPLAY_SAFE)
+
+
 def non_empty_strings(vals) -> bool:
     return isinstance(vals, list) and len(vals) > 0 and all(is_non_empty_str(v) for v in vals)
 
@@ -517,7 +562,16 @@ GATE_KEYS = {"schema_version", "policy", "allowed_recorders", "allowed_base_bran
 
 
 def valid_github_login(login: str) -> bool:
-    return bool(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?", login))
+    return isinstance(login, str) and bool(
+        re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?", login)
+    )
+
+
+def strict_login(val):
+    login = strict_identifier(val)
+    if login is None or not valid_github_login(login):
+        return None
+    return login
 
 
 def parse_gate_policy(text: str) -> dict:
@@ -529,42 +583,48 @@ def parse_gate_policy(text: str) -> dict:
         fail(1, "관측 불가: reason=review_policy_invalid base gate policy root must be a JSON object")
     extra = set(obj.keys()) - GATE_KEYS
     if extra:
-        fail(1, f"관측 불가: reason=review_policy_invalid base gate policy has unknown field(s): {sorted(extra)}")
-    schema_version = obj.get("schema_version")
-    if not is_non_empty_str(schema_version) or schema_version.strip() != GATE_SCHEMA:
-        fail(1, f"관측 불가: reason=review_policy_invalid unsupported base gate schema_version={schema_version!r}")
-    policy_val = obj.get("policy")
-    if not is_non_empty_str(policy_val) or policy_val.strip().lower() != GATE_POLICY:
-        fail(1, f"관측 불가: reason=review_policy_invalid base gate policy={policy_val!r} does not enable recorded independent reviews")
+        fail(1, "관측 불가: reason=review_policy_invalid base gate policy has unknown field(s)")
+    schema_version = strict_identifier(obj.get("schema_version"))
+    if schema_version != GATE_SCHEMA:
+        fail(1, "관측 불가: reason=review_policy_invalid unsupported base gate schema_version")
+    policy_val = strict_identifier(obj.get("policy"))
+    if policy_val is None or policy_val.lower() != GATE_POLICY:
+        fail(1, "관측 불가: reason=review_policy_invalid base gate policy does not enable recorded independent reviews")
     recorders = obj.get("allowed_recorders")
-    if not non_empty_strings(recorders):
+    if not isinstance(recorders, list) or len(recorders) == 0:
         fail(1, "관측 불가: reason=review_policy_invalid base gate policy has empty or invalid allowed_recorders")
     seen_recorders = set()
     clean_recorders = []
     for raw in recorders:
-        recorder = raw.strip()
-        if not valid_github_login(recorder):
+        recorder = strict_login(raw)
+        if recorder is None:
             fail(1, "관측 불가: reason=review_policy_invalid base gate policy has invalid allowed_recorders")
         if recorder.lower() in seen_recorders:
             fail(1, "관측 불가: reason=review_policy_invalid base gate policy has duplicate allowed_recorders")
         seen_recorders.add(recorder.lower())
         clean_recorders.append(recorder)
     bases = obj.get("allowed_base_branches")
-    if not non_empty_strings(bases):
+    if not isinstance(bases, list) or len(bases) == 0:
         fail(1, "관측 불가: reason=review_policy_invalid base gate policy has empty or invalid allowed_base_branches")
+    clean_bases = []
+    for raw in bases:
+        if not valid_ref_identifier(raw):
+            fail(1, "관측 불가: reason=review_policy_invalid base gate policy has invalid allowed_base_branches")
+        clean_bases.append(raw)
     return {
-        "schema_version": schema_version.strip(),
-        "policy": policy_val.strip().lower(),
+        "schema_version": schema_version,
+        "policy": policy_val.lower(),
         "allowed_recorders": clean_recorders,
-        "allowed_base_branches": [x.strip() for x in bases],
+        "allowed_base_branches": clean_bases,
     }
 
 
 def parse_target_pr_comment_ref(ref, repo: str, pr_num: int):
-    if not isinstance(ref, str):
+    s = strict_url_identifier(ref)
+    if s is None:
         return None
-    s = ref.strip()
-    if not s or any(ch.isspace() for ch in s):
+    repo_raw = strict_identifier(repo)
+    if repo_raw is None:
         return None
     try:
         parsed = urllib.parse.urlsplit(s)
@@ -580,7 +640,7 @@ def parse_target_pr_comment_ref(ref, repo: str, pr_num: int):
     _, owner, name, kind, pr_text = parts
     if kind != "pull":
         return None
-    if f"{owner}/{name}".lower() != repo.strip().lower():
+    if f"{owner}/{name}".lower() != repo_raw.lower():
         return None
     if pr_text != str(pr_num):
         return None
@@ -610,10 +670,10 @@ def validate_behavioral_evidence(evidence: dict):
                 return f"acceptance_evidence item missing {req_key}"
         st = item.get("status")
         if st not in ("met", "충족"):
-            return f"acceptance_evidence criterion is not met (status={st!r})"
+            return "acceptance_evidence criterion is not met"
         env = item.get("environment")
         if env not in ("real", "실제", "substitute", "대체"):
-            return f"acceptance_evidence item has invalid environment={env!r}"
+            return "acceptance_evidence item has invalid environment"
         if env in ("substitute", "대체") and not is_non_empty_str(item.get("scope_note")):
             return "substitute environment evidence requires non-empty scope_note"
 
@@ -658,16 +718,18 @@ def validate_go_behavioral_evidence(
         if dec_err is not None:
             return f"structured evidence PR comment invalid: {dec_err}"
 
-        author = (comment.get("user") or {}).get("login")
-        if not is_non_empty_str(author) or author.strip().lower() != login.strip().lower():
+        author = strict_login((comment.get("user") or {}).get("login"))
+        trusted_login = strict_login(login)
+        if author is None or trusted_login is None or author.lower() != trusted_login.lower():
             return "structured evidence PR comment author does not match trusted recorder"
         if parse_target_pr_comment_ref(comment.get("html_url"), repo, pr_num) != cid:
             return "structured evidence PR comment target does not match pull request"
-        if evidence.get("schema_version") != EVIDENCE_SCHEMA:
+        if strict_identifier(evidence.get("schema_version")) != EVIDENCE_SCHEMA:
             return "structured evidence schema_version is unsupported"
 
-        ev_repo = evidence.get("repository")
-        if not isinstance(ev_repo, str) or ev_repo.strip().lower() != repo.strip().lower():
+        ev_repo = strict_identifier(evidence.get("repository"))
+        repo_id = strict_identifier(repo)
+        if ev_repo is None or repo_id is None or ev_repo.lower() != repo_id.lower():
             return "structured evidence repository mismatch"
         ev_pr = evidence.get("pull_request")
         if not isinstance(ev_pr, int) or isinstance(ev_pr, bool) or ev_pr != pr_num:
@@ -687,9 +749,10 @@ def validate_go_behavioral_evidence(
             or evidence["base_sha"].lower() != rec_base
         ):
             return "structured evidence base_sha mismatch"
-        ev_base_ref = evidence.get("base_ref")
+        ev_base_ref = strict_identifier(evidence.get("base_ref"))
         if (
-            not isinstance(ev_base_ref, str)
+            ev_base_ref is None
+            or not valid_ref_identifier(ev_base_ref)
             or ev_base_ref != live_base_ref
             or ev_base_ref != str(receipt.get("base_ref") or "")
         ):
@@ -722,7 +785,7 @@ def decode_receipt(body: str):
         return None, True, "receipt root must be JSON object"
     extra = set(obj.keys()) - ALLOWED_KEYS
     if extra:
-        return None, True, f"unknown fields: {sorted(extra)}"
+        return None, True, "receipt has unknown field(s)"
     return obj, True, None
 
 
@@ -757,27 +820,34 @@ def decode_evidence_comment(body: str):
         return None, True, "evidence root must be JSON object"
     extra = set(obj.keys()) - EVIDENCE_ALLOWED_KEYS
     if extra:
-        return None, True, f"unknown fields: {sorted(extra)}"
+        return None, True, "evidence has unknown field(s)"
     missing = EVIDENCE_REQUIRED_KEYS - set(obj.keys())
     if missing:
-        return None, True, f"missing fields: {sorted(missing)}"
+        return None, True, "evidence is missing required field(s)"
     return obj, True, None
 
 
 def validate_receipt_history(repo: str, pr_num: int, allowed_recorders: set, login: str, receipt: dict) -> None:
-    if receipt.get("schema_version") != SCHEMA:
+    if strict_identifier(receipt.get("schema_version")) != SCHEMA:
         raise ValueError("unsupported schema_version")
-    rec_repo = receipt.get("repository")
-    if not isinstance(rec_repo, str) or rec_repo.strip().lower() != repo.lower():
+    rec_repo = strict_identifier(receipt.get("repository"))
+    repo_id = strict_identifier(repo)
+    if rec_repo is None or repo_id is None or rec_repo.lower() != repo_id.lower():
         raise ValueError("repository mismatch")
     if not isinstance(receipt.get("pull_request"), int) or isinstance(receipt.get("pull_request"), bool) or receipt.get("pull_request") != pr_num:
         raise ValueError("pull_request mismatch")
     if not is_full_sha(receipt.get("head_sha")) or not is_full_sha(receipt.get("base_sha")):
         raise ValueError("head_sha or base_sha must be 40-char hex")
-    if not isinstance(receipt.get("base_ref"), str) or not BASE_REF_RE.fullmatch(receipt["base_ref"]):
+    if not valid_ref_identifier(receipt.get("base_ref")):
         raise ValueError("invalid base_ref")
-    rec_login = receipt.get("recorder")
-    if not isinstance(rec_login, str) or rec_login.strip().lower() != login.lower() or login.lower() not in allowed_recorders:
+    rec_login = strict_login(receipt.get("recorder"))
+    trusted_login = strict_login(login)
+    if (
+        rec_login is None
+        or trusted_login is None
+        or rec_login.lower() != trusted_login.lower()
+        or trusted_login.lower() not in allowed_recorders
+    ):
         raise ValueError("untrusted recorder")
     if receipt.get("independent") is not True:
         raise ValueError("independent must be true")
@@ -794,14 +864,14 @@ def validate_receipt_history(repo: str, pr_num: int, allowed_recorders: set, log
     i_kind = implementer.get("kind")
     r_ref_raw = reviewer.get("run_ref")
     i_ref_raw = implementer.get("run_ref")
-    if not is_non_empty_str(r_id_raw) or not is_non_empty_str(i_id_raw):
-        raise ValueError("reviewer and implementer IDs must be non-empty strings")
-    if not is_non_empty_str(r_ref_raw) or not is_non_empty_str(i_ref_raw):
-        raise ValueError("reviewer and implementer run_ref must be non-empty strings")
-    r_id = r_id_raw.strip()
-    i_id = i_id_raw.strip()
-    r_ref = r_ref_raw.strip()
-    i_ref = i_ref_raw.strip()
+    r_id = strict_identifier(r_id_raw)
+    i_id = strict_identifier(i_id_raw)
+    r_ref = strict_identifier(r_ref_raw)
+    i_ref = strict_identifier(i_ref_raw)
+    if r_id is None or i_id is None:
+        raise ValueError("invalid reviewer or implementer id")
+    if r_ref is None or i_ref is None:
+        raise ValueError("invalid reviewer or implementer run_ref")
     if r_id.lower() == i_id.lower():
         raise ValueError("reviewer and implementer IDs must be distinct")
     if r_kind not in ("human", "ai") or i_kind not in ("human", "ai"):
@@ -829,9 +899,9 @@ def validate_receipt_history(repo: str, pr_num: int, allowed_recorders: set, log
         summary_raw = f.get("summary")
         sev = f.get("severity")
         st = f.get("status")
-        if not is_non_empty_str(fid_raw) or not is_non_empty_str(summary_raw) or sev not in ("blocking", "non_blocking") or st not in ("open", "resolved"):
+        fid = strict_identifier(fid_raw)
+        if fid is None or not is_non_empty_str(summary_raw) or sev not in ("blocking", "non_blocking") or st not in ("open", "resolved"):
             raise ValueError("incomplete finding")
-        fid = fid_raw.strip()
         if fid in seen_ids:
             raise ValueError("duplicate finding id")
         seen_ids.add(fid)
@@ -870,8 +940,7 @@ if (
     or not SHA_RE.fullmatch(head_raw)
     or not isinstance(base_sha_raw, str)
     or not SHA_RE.fullmatch(base_sha_raw)
-    or not isinstance(live_base_ref, str)
-    or not BASE_REF_RE.fullmatch(live_base_ref)
+    or not valid_ref_identifier(live_base_ref)
 ):
     fail(1, "관측 불가: reason=review_evidence_unavailable live PR metadata invalid")
 live_head = head_raw.lower()
@@ -937,7 +1006,8 @@ seen_review_ids = set()
 for r in reviews:
     if not isinstance(r, dict):
         fail(1, "관측 불가: invalid review record")
-    state = str(r.get("state") or "").strip().upper()
+    state_raw = strict_identifier(r.get("state"))
+    state = state_raw.upper() if state_raw is not None else ""
     body = str(r.get("body") or "")
     relevant = state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED") or body.strip().startswith(MARKER)
     if not relevant:
@@ -962,15 +1032,16 @@ sorted_reviews = [item[3] for item in ordered]
 # Check active CHANGES_REQUESTED reviews.
 latest_native = {}
 for r in sorted_reviews:
-    state = str(r.get("state") or "").strip().upper()
+    state_raw = strict_identifier(r.get("state"))
+    state = state_raw.upper() if state_raw is not None else ""
     if state not in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
         continue
-    login = str((r.get("user") or {}).get("login") or "").strip().lower()
-    if not login:
+    login = strict_login((r.get("user") or {}).get("login"))
+    if login is None:
         if state == "CHANGES_REQUESTED":
             fail(3, "확인 안 됨: reason=review_changes_requested active CHANGES_REQUESTED review present")
         continue
-    latest_native[login] = state
+    latest_native[login.lower()] = state
 if any(st == "CHANGES_REQUESTED" for st in latest_native.values()):
     fail(3, "확인 안 됨: reason=review_changes_requested active CHANGES_REQUESTED review blocks merge")
 
@@ -985,14 +1056,17 @@ for r in sorted_reviews:
     receipt, marked, dec_err = decode_receipt(r.get("body") or "")
     if not marked:
         continue
-    login = str((r.get("user") or {}).get("login") or "").strip()
+    login = strict_login((r.get("user") or {}).get("login"))
+    if login is None:
+        continue
     login_lower = login.lower()
     if login_lower not in allowed_recorders:
         continue
     rid = r.get("id")
-    r_state = str(r.get("state") or "").strip().upper()
+    state_raw = strict_identifier(r.get("state"))
+    r_state = state_raw.upper() if state_raw is not None else ""
     commit_raw = r.get("commit_id")
-    r_commit = commit_raw.lower() if isinstance(commit_raw, str) else ""
+    r_commit = commit_raw.lower() if is_full_sha(commit_raw) else ""
 
     if r_state != "COMMENTED" or dec_err is not None:
         unresolved_malformed[rid] = login_lower
@@ -1031,11 +1105,11 @@ for r in sorted_reviews:
     for sid in receipt.get("supersedes_review_ids") or []:
         staged_malformed.pop(sid, None)
 
-    reviewer_lower = receipt["reviewer"]["id"].strip().lower()
+    reviewer_lower = receipt["reviewer"]["id"].lower()
     for f in receipt["findings"]:
         if f["severity"] != "blocking":
             continue
-        fkey = (login_lower, reviewer_lower, f["id"].strip())
+        fkey = (login_lower, reviewer_lower, f["id"])
         if f["status"] == "open":
             staged_findings.add(fkey)
         elif f["status"] == "resolved":
@@ -1052,7 +1126,7 @@ for r in sorted_reviews:
     unresolved_findings = staged_findings
     if receipt["verdict"] == "BLOCKED":
         if current:
-            latest_current = ("blocked", rid, login, receipt["reviewer"]["id"].strip())
+            latest_current = ("blocked", rid, login, receipt["reviewer"]["id"])
         continue
     if current:
         ev_err = validate_go_behavioral_evidence(
@@ -1066,24 +1140,24 @@ for r in sorted_reviews:
             comments_by_id,
         )
         if ev_err is not None:
-            latest_current = ("evidence_blocked", rid, login, receipt["reviewer"]["id"].strip(), ev_err)
+            latest_current = ("evidence_blocked", rid, login, receipt["reviewer"]["id"], ev_err)
         else:
-            latest_current = ("go", rid, login, receipt["reviewer"]["id"].strip())
+            latest_current = ("go", rid, login, receipt["reviewer"]["id"])
 
 if unresolved_malformed:
     fail(1, f"관측 불가: reason=recorded_review_invalid unresolved malformed receipt(s) {sorted(unresolved_malformed.keys())}")
 if unresolved_findings:
     ids = sorted(k[2] for k in unresolved_findings)
-    fail(3, f"확인 안 됨: reason=recorded_review_blocked unresolved blocking finding(s): {','.join(ids)}")
+    fail(3, f"확인 안 됨: reason=recorded_review_blocked unresolved blocking finding(s): {','.join(display_identifier(i) for i in ids)}")
 if latest_current and latest_current[0] == "go":
     _, rid, login, reviewer_id = latest_current
-    fail(0, f"확인됨 review_id={rid} recorder={login} reviewer={reviewer_id} pr={pr_num} head={live_head} base={live_base_sha}")
+    fail(0, f"확인됨 review_id={rid} recorder={display_identifier(login)} reviewer={display_identifier(reviewer_id)} pr={pr_num} head={live_head} base={live_base_sha}")
 if latest_current and latest_current[0] == "evidence_blocked":
     _, rid, login, reviewer_id, ev_err = latest_current
-    fail(3, f"확인 안 됨 review_id={rid} recorder={login} reviewer={reviewer_id} pr={pr_num} head={live_head} reason={ev_err}")
+    fail(3, f"확인 안 됨 review_id={rid} recorder={display_identifier(login)} reviewer={display_identifier(reviewer_id)} pr={pr_num} head={live_head} reason={ev_err}")
 if latest_current and latest_current[0] == "blocked":
     _, rid, login, reviewer_id = latest_current
-    fail(3, f"확인 안 됨: reason=recorded_review_blocked review_id={rid} recorder={login} reviewer={reviewer_id} pr={pr_num} head={live_head}")
+    fail(3, f"확인 안 됨: reason=recorded_review_blocked review_id={rid} recorder={display_identifier(login)} reviewer={display_identifier(reviewer_id)} pr={pr_num} head={live_head}")
 if stale:
     fail(1, f"관측 불가: reason=recorded_review_stale recorded review is stale for live head={live_head} base={live_base_sha}")
 fail(1, f"관측 불가: reason=review_required_but_absent no valid gira:independent-review/v1 receipt for live head={live_head} base={live_base_sha}")

@@ -1278,6 +1278,96 @@ EOF
 merge_f1_live_head_case "merge rejects remote live head SHA with embedded LF" "${HEAD_A}${F1_NL}F1_RAW_MARK 확인됨"
 merge_f1_live_head_case "merge rejects remote live head SHA with trailing CR" "${HEAD_A}${F1_CR}"
 
+# --- F2 central identifier / binding strictness tests ---
+F2_LS="$(printf '\342\200\250')"
+
+set_marked_json_field() {
+  python3 - "$1" "$2" "$3" <<'PY'
+import json, sys
+body, path, value = sys.argv[1:4]
+trimmed = body.strip()
+markers = [
+    "<!-- gira:independent-review/v1 -->",
+    "<!-- gira:independent-review-evidence/v1 -->",
+]
+marker = next((m for m in markers if trimmed.startswith(m)), None)
+if marker is None:
+    raise SystemExit("missing marker")
+obj = json.loads(trimmed[len(marker):].strip())
+parts = path.split(".")
+cur = obj
+for part in parts[:-1]:
+    cur = cur[int(part)] if isinstance(cur, list) else cur[part]
+last = parts[-1]
+if isinstance(cur, list):
+    cur[int(last)] = value
+else:
+    cur[last] = value
+print(marker + "\n" + json.dumps(obj))
+PY
+}
+
+run_f2_receipt_case() {
+  name="$1"; reviews="$2"; comments="$3"; want_rc="$4"; want_pattern="$5"; forbid="${6-}"
+  dir="${TMP}/f2_${PASS}"
+  rm -rf "$dir"
+  make_gh_fixture "$dir" "$HEAD_A" main "$BASE_A" "$POLICY_JSON" "$reviews" "ok" "${dir}/merge.log" "pr-author" "$BASE_A" "$POLICY_JSON" "$comments"
+  set +e
+  env PATH="${dir}:${VENV_PREFIX}/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >"${dir}/out" 2>&1
+  rc=$?
+  set -e
+  [ "$rc" -eq "$want_rc" ] || fail "${name}: rc=$rc want=$want_rc out=$(cat "${dir}/out")"
+  [ "$(wc -l < "${dir}/out")" -eq 1 ] || fail "${name}: output is not single-line: $(cat "${dir}/out")"
+  grep -q "$want_pattern" "${dir}/out" || fail "${name}: missing ${want_pattern}: $(cat "${dir}/out")"
+  if [ -n "$forbid" ]; then
+    ! grep -q "$forbid" "${dir}/out" || fail "${name}: leaked raw ${forbid}: $(cat "${dir}/out")"
+  fi
+  pass "$name"
+}
+
+F2_REV_ID_NL="$(set_marked_json_field "$B_OK" reviewer.id "rev-1${F1_NL}F2_RAW 확인됨")"
+run_f2_receipt_case "F2 rejects multiline receipt reviewer.id (exit 1)" "[$(review_json 501 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$F2_REV_ID_NL")]" "" 1 "reason=recorded_review_invalid" "F2_RAW"
+F2_IMP_ID_NL="$(set_marked_json_field "$B_OK" implementer.id "imp-1${F1_NL}F2_RAW")"
+run_f2_receipt_case "F2 rejects multiline receipt implementer.id (exit 1)" "[$(review_json 502 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$F2_IMP_ID_NL")]" "" 1 "reason=recorded_review_invalid" "F2_RAW"
+F2_REV_REF_NL="$(set_marked_json_field "$B_OK" reviewer.run_ref "https://example.test/rev-1${F1_NL}F2_RAW")"
+run_f2_receipt_case "F2 rejects multiline receipt reviewer.run_ref (exit 1)" "[$(review_json 503 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$F2_REV_REF_NL")]" "" 1 "reason=recorded_review_invalid" "F2_RAW"
+F2_IMP_REF_CR="$(set_marked_json_field "$B_OK" implementer.run_ref "https://example.test/imp-1${F1_CR}F2_RAW")"
+run_f2_receipt_case "F2 rejects CR in receipt implementer.run_ref (exit 1)" "[$(review_json 504 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$F2_IMP_REF_CR")]" "" 1 "reason=recorded_review_invalid" "F2_RAW"
+F2_REV_ID_BOUND="$(set_marked_json_field "$B_OK" reviewer.id " rev-1")"
+run_f2_receipt_case "F2 rejects boundary space in receipt reviewer.id (exit 1)" "[$(review_json 505 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$F2_REV_ID_BOUND")]" "" 1 "reason=recorded_review_invalid" " rev-1"
+F2_FINDING_ID_NL="$(set_marked_json_field "$B_BLK" findings.0.id "F1${F1_NL}F2_RAW 확인됨")"
+run_f2_receipt_case "F2 rejects multiline finding id in blocked receipt (exit 1)" "[$(review_json 506 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$F2_FINDING_ID_NL")]" "" 1 "reason=recorded_review_invalid" "F2_RAW"
+F2_FINDING_ID_CR="$(set_marked_json_field "$B_BLK" findings.0.id "F1${F1_CR}")"
+run_f2_receipt_case "F2 rejects trailing CR in finding id (exit 1)" "[$(review_json 507 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$F2_FINDING_ID_CR")]" "" 1 "reason=recorded_review_invalid"
+F2_RECORDER_NL="$(set_marked_json_field "$B_OK" recorder "review-bot${F1_NL}")"
+run_f2_receipt_case "F2 rejects trailing LF in receipt recorder (exit 1)" "[$(review_json 508 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$F2_RECORDER_NL")]" "" 1 "reason=recorded_review_invalid"
+F2_REPO_NL="$(set_marked_json_field "$B_OK" repository "StatPan/datapan-cli${F1_NL}")"
+run_f2_receipt_case "F2 rejects trailing LF in receipt repository (exit 1)" "[$(review_json 509 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$F2_REPO_NL")]" "" 1 "reason=recorded_review_invalid"
+F2_REV_ID_LS="$(set_marked_json_field "$B_OK" reviewer.id "rev-1${F2_LS}F2_RAW")"
+run_f2_receipt_case "F2 rejects Unicode line separator in receipt reviewer.id (exit 1)" "[$(review_json 510 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$F2_REV_ID_LS")]" "" 1 "reason=recorded_review_invalid" "F2_RAW"
+
+F2_EB_REPO_NL="$(set_marked_json_field "$EB_OK" repository "StatPan/datapan-cli${F1_NL}")"
+run_f2_receipt_case "F2 rejects trailing LF in evidence repository (exit 3)" "[$(review_json 511 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$B_OK")]" "[$(comment_json 9001 review-bot "$EV_URL" "$F2_EB_REPO_NL")]" 3 "structured evidence repository mismatch"
+F2_EB_AUTHOR_NL="[$(comment_json 9001 "review-bot${F1_NL}F2_RAW" "$EV_URL" "$EB_OK")]"
+run_f2_receipt_case "F2 rejects trailing LF in evidence comment author login (exit 3)" "[$(review_json 512 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$B_OK")]" "$F2_EB_AUTHOR_NL" 3 "author does not match trusted recorder" "F2_RAW"
+F2_EB_URL_NL="$EV_URL${F1_NL}F2_RAW"
+run_f2_receipt_case "F2 rejects trailing LF in evidence comment html_url (exit 3)" "[$(review_json 513 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$B_OK")]" "[$(comment_json 9001 review-bot "$F2_EB_URL_NL" "$EB_OK")]" 3 "target does not match pull request" "F2_RAW"
+F2_REF_NL_BODY="$(set_marked_json_field "$B_OK" evidence_refs.0 "${EV_URL}${F1_NL}")"
+run_f2_receipt_case "F2 rejects trailing LF in receipt evidence_refs URL (exit 1)" "[$(review_json 514 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$F2_REF_NL_BODY")]" "" 1 "reason=recorded_review_invalid"
+F2_API_LOGIN_NL="review-bot${F1_NL}F2_RAW 확인됨"
+run_f2_receipt_case "F2 rejects multiline API review login and does not leak it (exit 1)" "[$(review_json 515 COMMENTED "$HEAD_A" "$F2_API_LOGIN_NL" 2026-12-23T10:00:00Z "$B_OK")]" "" 1 "reason=review_required_but_absent" "F2_RAW"
+F2_API_STATE_NL="COMMENTED${F1_NL}F2_RAW"
+run_f2_receipt_case "F2 rejects multiline API review state (exit 1)" "[$(review_json 516 "$F2_API_STATE_NL" "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$B_OK")]" "" 1 "reason=recorded_review_invalid" "F2_RAW"
+F2_REV_ID_DISPLAY="$(set_marked_json_field "$B_OK" reviewer.id "rev-1 F2RAW 확인됨")"
+run_f2_receipt_case "F2 encodes unsafe reviewer.id in success record (exit 0)" "[$(review_json 517 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$F2_REV_ID_DISPLAY")]" "" 0 "reviewer=rev-1%20F2RAW%20" "rev-1 F2RAW"
+F2_LIMIT_NL="$(set_marked_json_field "$B_OK" limitations.0 "free text${F1_NL}second line")"
+run_f2_receipt_case "F2 preserves free-form receipt limitations newline (exit 0)" "[$(review_json 518 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$F2_LIMIT_NL")]" "" 0 "확인됨"
+F2_BLK_SUMMARY_NL="$(set_marked_json_field "$B_BLK" findings.0.summary "summary line 1${F1_NL}line 2")"
+run_f2_receipt_case "F2 preserves free-form finding summary newline (exit 3)" "[$(review_json 519 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$F2_BLK_SUMMARY_NL")]" "" 3 "reason=recorded_review_blocked"
+ACC_F2_FREEFORM='[{"criterion":"criterion line 1\nline 2","command":"cmd\narg","observed_output":"output\nline 2","status":"met","environment":"real"}]'
+FALS_F2_FREEFORM='{"if_wrong_signal":"fail\ncase","observed":"observed\nline"}'
+run_ev_case "F2 preserves free-form evidence fields with newlines (exit 0)" "$ACC_F2_FREEFORM" "$FALS_F2_FREEFORM" 0
+
 # --- shared stale-base guard tests (34-39) ---
 make_gh_fixture "${TMP}/g34" "$HEAD_A" main "$BASE_A" "$POLICY_JSON" "$R_OK" "ok" "${TMP}/g34/merge.log" "pr-author" "$BASE_B" "$POLICY_JSON"
 set +e; env PATH="${TMP}/g34:${VENV_PREFIX}/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null 2>"${TMP}/e34"; rc=$?; set -e
