@@ -148,22 +148,44 @@ jobs:
       - test
     if: always()
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      checks: read
+      contents: read
     steps:
-      - name: Enforce required CI results
-        env:
-          CHANGES_RESULT: ${{ needs.changes.result }}
-          GOVERNANCE_RESULT: ${{ needs.governance.result }}
-          TEST_RESULT: ${{ needs.test.result }}
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Enforce non-cancelled CI results
+        if: >-
+          needs.changes.result != 'cancelled' &&
+          needs.governance.result != 'cancelled' &&
+          needs.test.result != 'cancelled'
         run: |
-          echo "changes=${CHANGES_RESULT} governance=${GOVERNANCE_RESULT} test=${TEST_RESULT}"
-          if [ "${CHANGES_RESULT}" != "success" ]; then
-            echo "changes job did not succeed: ${CHANGES_RESULT}" >&2
-            exit 1
-          fi
-          for res in "${GOVERNANCE_RESULT}" "${TEST_RESULT}"; do
-            if [ "${res}" != "success" ] && [ "${res}" != "skipped" ]; then
-              echo "dependent job failed or was cancelled: ${res}" >&2
-              exit 1
-            fi
-          done
-          echo "CI Gate passed"
+          python3 scripts/ci-gate.py results \
+            --require-success changes \
+            --result "changes=${{ needs.changes.result }}" \
+            --result "governance=${{ needs.governance.result }}" \
+            --result "test=${{ needs.test.result }}"
+
+      - name: Adjudicate cancelled CI results
+        if: >-
+          success() && (
+            needs.changes.result == 'cancelled' ||
+            needs.governance.result == 'cancelled' ||
+            needs.test.result == 'cancelled'
+          )
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/ci-gate.py cancelled \
+            --require-success changes \
+            --result "changes=${{ needs.changes.result }}" \
+            --result "governance=${{ needs.governance.result }}" \
+            --result "test=${{ needs.test.result }}" \
+            --repository "${{ github.repository }}" \
+            --run-id "${{ github.run_id }}" \
+            --run-attempt "${{ github.run_attempt }}" \
+            --head-sha "${{ github.event.pull_request.head.sha || github.sha }}"

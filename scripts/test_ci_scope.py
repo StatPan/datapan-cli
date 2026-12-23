@@ -27,6 +27,14 @@ class TestCIScope(unittest.TestCase):
         self.assertTrue(res["run_go"])
         self.assertTrue(res["run_journey"])
         self.assertFalse(res["docs_only"])
+        self.assertEqual(res["os_matrix"], '["ubuntu-latest"]')
+
+    def test_pr_full_suite_change_uses_linux_matrix(self) -> None:
+        for path in ("go.mod", "schemas/example.json"):
+            with self.subTest(path=path):
+                res = ci_scope.classify("pull_request", set(), [path])
+                self.assertTrue(res["run_full"])
+                self.assertEqual(res["os_matrix"], '["ubuntu-latest"]')
 
     def test_pure_docs_skips_heavy_checks(self) -> None:
         res = ci_scope.classify("pull_request", set(), ["docs/guide.md"])
@@ -36,6 +44,7 @@ class TestCIScope(unittest.TestCase):
         self.assertFalse(res["run_build"])
         self.assertFalse(res["run_scripts"])
         self.assertFalse(res["run_journey"])
+        self.assertEqual(res["os_matrix"], '["ubuntu-latest"]')
 
     def test_readme_runs_governance_only(self) -> None:
         res = ci_scope.classify("pull_request", set(), ["README.md"])
@@ -43,6 +52,7 @@ class TestCIScope(unittest.TestCase):
         self.assertTrue(res["docs_only"])
         self.assertFalse(res["run_go"])
         self.assertFalse(res["run_journey"])
+        self.assertEqual(res["os_matrix"], '["ubuntu-latest"]')
 
     def test_internal_datago_fans_out_to_cli(self) -> None:
         res = ci_scope.classify("pull_request", set(), ["internal/datago/client.go"])
@@ -51,10 +61,14 @@ class TestCIScope(unittest.TestCase):
         self.assertEqual(res["go_packages"], "./internal/cli/... ./internal/datago/...")
         self.assertTrue(res["run_build"])
         self.assertTrue(res["run_journey"])
-        self.assertEqual(
-            res["os_matrix"],
-            '["ubuntu-latest","macos-latest","windows-latest"]',
-        )
+        self.assertEqual(res["os_matrix"], '["ubuntu-latest"]')
+
+    def test_pr_build_scope_uses_linux_matrix(self) -> None:
+        res = ci_scope.classify("pull_request", set(), ["cmd/datapan/main.go"])
+        self.assertFalse(res["run_full"])
+        self.assertTrue(res["run_build"])
+        self.assertTrue(res["run_journey"])
+        self.assertEqual(res["os_matrix"], '["ubuntu-latest"]')
 
     def test_verify_consumer_receipt_runs_linux_only_without_build_or_journey(self) -> None:
         res = ci_scope.classify(
@@ -70,25 +84,24 @@ class TestCIScope(unittest.TestCase):
         self.assertFalse(res["run_journey"])
         self.assertEqual(res["os_matrix"], '["ubuntu-latest"]')
 
-    def test_install_script_runs_scripts_only_3os(self) -> None:
+    def test_install_script_runs_scripts_only_linux_on_pr(self) -> None:
         res = ci_scope.classify("pull_request", set(), ["scripts/install.sh"])
         self.assertFalse(res["run_full"])
         self.assertTrue(res["run_scripts"])
         self.assertFalse(res["run_go"])
         self.assertFalse(res["run_journey"])
-        self.assertEqual(
-            res["os_matrix"],
-            '["ubuntu-latest","macos-latest","windows-latest"]',
-        )
+        self.assertEqual(res["os_matrix"], '["ubuntu-latest"]')
 
     def test_unknown_file_fails_closed_to_full(self) -> None:
         res = ci_scope.classify("pull_request", set(), ["Makefile"])
         self.assertTrue(res["run_full"])
         self.assertEqual(res["go_packages"], "./...")
+        self.assertEqual(res["os_matrix"], '["ubuntu-latest"]')
 
     def test_empty_file_list_fails_closed_to_full(self) -> None:
         res = ci_scope.classify("pull_request", set(), [])
         self.assertTrue(res["run_full"])
+        self.assertEqual(res["os_matrix"], '["ubuntu-latest"]')
 
 
 if __name__ == "__main__":
