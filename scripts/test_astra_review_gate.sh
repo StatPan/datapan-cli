@@ -1,14 +1,15 @@
 #!/bin/sh
 set -eu
 
-# Conformance tests for the hardened Astra review gate (26 cases):
+# Conformance tests for the hardened Astra review gate:
 #   - request-astra-review.sh: exit 0/1/2 only, ZERO verdict words in stdout+stderr
 #     (including unknown options & herdr failures), strict input validation
 #   - verify-astra-review.sh: gira:independent-review/v1 PR review receipts,
-#     base-commit policy (ref=${base_sha} verified, 404-only TOML fallback),
-#     branch_policy dev/prod separation, JSON null rejection, strict HTTPS host,
-#     separate ID vs run_ref checks, persistent open findings, malformed supersession,
-#     active CHANGES_REQUESTED, --help/-h exit 2
+#     base-commit policy (config/independent-review-gate.v1.json at ref=${base_sha}),
+#     fail-closed missing/invalid/empty-recorder/wrong-base policy, main allowed when listed,
+#     JSON null rejection, strict HTTPS host, separate ID vs run_ref checks,
+#     persistent open findings, malformed supersession, active CHANGES_REQUESTED,
+#     mandatory acceptance_evidence + falsification, --help/-h exit 2
 #   - merge-with-astra-review.sh: pre-merge recheck + --match-head-commit pinning
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
@@ -43,44 +44,71 @@ HEAD_B="2222222222222222222222222222222222222222"
 BASE_A="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 BASE_B="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
-POLICY_YAML="$(cat <<'EOF'
-repo: StatPan/datapan-cli
-finish_review_policy: required_or_recorded_independent
-branch_policy:
-  mode: github-flow
-  development_base: dev
-  production_base: main
-recorded_review:
-  allowed_recorders:
-    - review-bot
-  allowed_base_branches:
-    - dev
+POLICY_JSON="$(cat <<'EOF'
+{
+  "schema_version": "independent-review-gate/v1",
+  "policy": "required_or_recorded_independent",
+  "allowed_recorders": [
+    "review-bot"
+  ],
+  "allowed_base_branches": [
+    "main"
+  ]
+}
 EOF
 )"
 
-POLICY_NO_BP="$(cat <<'EOF'
-repo: StatPan/datapan-cli
-finish_review_policy: required_or_recorded_independent
-recorded_review:
-  allowed_recorders:
-    - review-bot
-  allowed_base_branches:
-    - dev
+POLICY_DEV_ONLY="$(cat <<'EOF'
+{
+  "schema_version": "independent-review-gate/v1",
+  "policy": "required_or_recorded_independent",
+  "allowed_recorders": [
+    "review-bot"
+  ],
+  "allowed_base_branches": [
+    "dev"
+  ]
+}
 EOF
 )"
 
-POLICY_ALLOW_MAIN="$(cat <<'EOF'
-repo: StatPan/datapan-cli
-finish_review_policy: required_or_recorded_independent
-branch_policy:
-  mode: github-flow
-  development_base: dev
-  production_base: main
-recorded_review:
-  allowed_recorders:
-    - review-bot
-  allowed_base_branches:
-    - main
+POLICY_EMPTY_RECORDERS="$(cat <<'EOF'
+{
+  "schema_version": "independent-review-gate/v1",
+  "policy": "required_or_recorded_independent",
+  "allowed_recorders": [],
+  "allowed_base_branches": [
+    "main"
+  ]
+}
+EOF
+)"
+
+POLICY_BAD_SCHEMA="$(cat <<'EOF'
+{
+  "schema_version": "independent-review-gate/v0",
+  "policy": "required_or_recorded_independent",
+  "allowed_recorders": [
+    "review-bot"
+  ],
+  "allowed_base_branches": [
+    "main"
+  ]
+}
+EOF
+)"
+
+POLICY_POLICY_NONE="$(cat <<'EOF'
+{
+  "schema_version": "independent-review-gate/v1",
+  "policy": "none",
+  "allowed_recorders": [
+    "review-bot"
+  ],
+  "allowed_base_branches": [
+    "main"
+  ]
+}
 EOF
 )"
 
@@ -112,7 +140,7 @@ open(os.path.join(d, "pr.json"), "w", encoding="utf-8").write(json.dumps({
 }))
 open(os.path.join(d, "cfg.json"), "w", encoding="utf-8").write(json.dumps({
     "type": "file",
-    "path": ".gira/config.yaml",
+    "path": "config/independent-review-gate.v1.json",
     "encoding": "base64",
     "content": base64.b64encode(policy_text.encode("utf-8")).decode("ascii"),
 }))
@@ -138,7 +166,7 @@ if [ "\$1" = "api" ]; then
       fi
       exit 0
       ;;
-    repos/*/contents/.gira/config.yaml)
+    repos/*/contents/config/independent-review-gate.v1.json)
       case "\$*" in
         *"ref=${base_sha}"*) ;;
         *) echo "wrong ref" >&2; exit 9 ;;
@@ -154,8 +182,8 @@ if [ "\$1" = "api" ]; then
       cat "${dir}/cfg.json"
       exit 0
       ;;
-    repos/*/contents/.gira/config.toml)
-      echo "TOML_TOUCHED" >> "${dir}/toml.log"
+    repos/*/contents/.gira/config.*)
+      echo "LEGACY_POLICY_TOUCHED" >> "${dir}/legacy.log"
       echo "HTTP 404 Not Found" >&2
       exit 1
       ;;
@@ -292,68 +320,74 @@ rc=$?; set -e
 assert_no_verdict_words "$(cat "${TMP}/o7")$(cat "${TMP}/e7")" "test 7"
 pass "request unknown option never echoes raw verdict word (exit 2)"
 
-# --- verify receipt tests (8-24) ---
-B_OK="$(receipt_body GO "$HEAD_A" dev "$BASE_A" review-bot rev-1 https://example.test/rev-1 imp-1 https://example.test/imp-1 true "$EV_OK" '[]' '[]')"
+# --- verify receipt tests (8-25) ---
+B_OK="$(receipt_body GO "$HEAD_A" main "$BASE_A" review-bot rev-1 https://example.test/rev-1 imp-1 https://example.test/imp-1 true "$EV_OK" '[]' '[]')"
 R_OK="[$(review_json 101 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$B_OK")]"
-make_gh_fixture "${TMP}/g8" "$HEAD_A" dev "$BASE_A" "$POLICY_YAML" "$R_OK"
+make_gh_fixture "${TMP}/g8" "$HEAD_A" main "$BASE_A" "$POLICY_JSON" "$R_OK"
 env PATH="${TMP}/g8:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 --head "$HEAD_A" >/dev/null || fail "test 8"
-pass "verify valid current-head/base GO receipt with ref=base_sha exits 0"
+[ ! -e "${TMP}/g8/legacy.log" ] || fail "test 8 touched legacy .gira policy"
+pass "verify valid current-head/base GO receipt on main with gate JSON at ref=base_sha exits 0"
 
-B_BLK="$(receipt_body BLOCKED "$HEAD_A" dev "$BASE_A" review-bot rev-1 https://example.test/rev-1 imp-1 https://example.test/imp-1 true "$EV_OK" "$F_OPEN" '[]')"
+B_BLK="$(receipt_body BLOCKED "$HEAD_A" main "$BASE_A" review-bot rev-1 https://example.test/rev-1 imp-1 https://example.test/imp-1 true "$EV_OK" "$F_OPEN" '[]')"
 R_BLK="[$(review_json 102 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$B_BLK")]"
-make_gh_fixture "${TMP}/g9" "$HEAD_A" dev "$BASE_A" "$POLICY_YAML" "$R_BLK"
+make_gh_fixture "${TMP}/g9" "$HEAD_A" main "$BASE_A" "$POLICY_JSON" "$R_BLK"
 set +e; env PATH="${TMP}/g9:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null; rc=$?; set -e
 [ "$rc" -eq 3 ] || fail "test 9 exit=$rc want 3"
 pass "verify current BLOCKED receipt exits 3"
 
-B_GO_B="$(receipt_body GO "$HEAD_B" dev "$BASE_A" review-bot rev-1 https://example.test/rev-1 imp-1 https://example.test/imp-1 true "$EV_OK" '[]' '[]')"
+B_GO_B="$(receipt_body GO "$HEAD_B" main "$BASE_A" review-bot rev-1 https://example.test/rev-1 imp-1 https://example.test/imp-1 true "$EV_OK" '[]' '[]')"
 R10="[$(review_json 103 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$B_BLK"),$(review_json 104 COMMENTED "$HEAD_B" review-bot 2026-12-23T10:05:00Z "$B_GO_B")]"
-make_gh_fixture "${TMP}/g10" "$HEAD_B" dev "$BASE_A" "$POLICY_YAML" "$R10"
+make_gh_fixture "${TMP}/g10" "$HEAD_B" main "$BASE_A" "$POLICY_JSON" "$R10"
 set +e; env PATH="${TMP}/g10:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null; rc=$?; set -e
 [ "$rc" -eq 3 ] || fail "test 10 exit=$rc want 3"
 pass "verify open blocking finding persists across later empty GO (exit 3)"
 
-B_RES="$(receipt_body GO "$HEAD_B" dev "$BASE_A" review-bot rev-1 https://example.test/rev-1 imp-1 https://example.test/imp-1 true "$EV_OK" "$F_RES" '[]')"
+B_RES="$(receipt_body GO "$HEAD_B" main "$BASE_A" review-bot rev-1 https://example.test/rev-1 imp-1 https://example.test/imp-1 true "$EV_OK" "$F_RES" '[]')"
 R11="[$(review_json 105 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$B_BLK"),$(review_json 106 COMMENTED "$HEAD_B" review-bot 2026-12-23T10:05:00Z "$B_RES")]"
-make_gh_fixture "${TMP}/g11" "$HEAD_B" dev "$BASE_A" "$POLICY_YAML" "$R11"
+make_gh_fixture "${TMP}/g11" "$HEAD_B" main "$BASE_A" "$POLICY_JSON" "$R11"
 env PATH="${TMP}/g11:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null || fail "test 11"
 pass "verify explicit resolved finding with evidence refs clears blocker (exit 0)"
 
-make_gh_fixture "${TMP}/g12" "$HEAD_B" dev "$BASE_A" "$POLICY_YAML" "$R_OK"
+make_gh_fixture "${TMP}/g12" "$HEAD_B" main "$BASE_A" "$POLICY_JSON" "$R_OK"
 set +e; env PATH="${TMP}/g12:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 --head "$HEAD_A" >/dev/null 2>&1; rc=$?; set -e
 [ "$rc" -eq 1 ] || fail "test 12 exit=$rc want 1"
 pass "verify rejects stale caller --head and stale receipt head (exit 1)"
 
-make_gh_fixture "${TMP}/g13" "$HEAD_A" dev "$BASE_B" "$POLICY_YAML" "$R_OK"
+make_gh_fixture "${TMP}/g13" "$HEAD_A" main "$BASE_B" "$POLICY_JSON" "$R_OK"
 set +e; env PATH="${TMP}/g13:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null; rc=$?; set -e
 [ "$rc" -eq 1 ] || fail "test 13 exit=$rc want 1"
 pass "verify rejects base_sha mismatch (exit 1)"
 
-make_gh_fixture "${TMP}/g14" "$HEAD_A" main "$BASE_A" "$POLICY_ALLOW_MAIN" "$R_OK"
+make_gh_fixture "${TMP}/g14" "$HEAD_A" main "$BASE_A" "$POLICY_DEV_ONLY" "$R_OK"
 set +e; env PATH="${TMP}/g14:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null; rc=$?; set -e
 [ "$rc" -eq 1 ] || fail "test 14 exit=$rc want 1"
-pass "verify rejects policy allowing production_base main (exit 1)"
+pass "verify rejects PR base_ref not in allowed_base_branches (exit 1)"
 
-make_gh_fixture "${TMP}/g15" "$HEAD_A" dev "$BASE_A" "$POLICY_NO_BP" "$R_OK"
-set +e; env PATH="${TMP}/g15:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null; rc=$?; set -e
-[ "$rc" -eq 1 ] || fail "test 15 exit=$rc want 1"
-pass "verify rejects policy missing branch_policy (exit 1)"
+make_gh_fixture "${TMP}/g15a" "$HEAD_A" main "$BASE_A" "$POLICY_EMPTY_RECORDERS" "$R_OK"
+make_gh_fixture "${TMP}/g15b" "$HEAD_A" main "$BASE_A" "$POLICY_BAD_SCHEMA" "$R_OK"
+make_gh_fixture "${TMP}/g15c" "$HEAD_A" main "$BASE_A" "$POLICY_POLICY_NONE" "$R_OK"
+make_gh_fixture "${TMP}/g15d" "$HEAD_A" main "$BASE_A" "{not-json" "$R_OK"
+for gd in g15a g15b g15c g15d; do
+  set +e; env PATH="${TMP}/${gd}:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null; rc=$?; set -e
+  [ "$rc" -eq 1 ] || fail "test 15 (${gd}) exit=$rc want 1"
+done
+pass "verify fails closed on empty allowed_recorders, bad schema, policy=none, and invalid JSON (exit 1)"
 
-B_NULL_IMP="$(receipt_body GO "$HEAD_A" dev "$BASE_A" review-bot rev-1 https://example.test/rev-1 __NULL__ https://example.test/imp-1 true "$EV_OK" '[]' '[]')"
-B_NULL_REF="$(receipt_body GO "$HEAD_A" dev "$BASE_A" review-bot rev-1 __NULL__ imp-1 https://example.test/imp-1 true "$EV_OK" '[]' '[]')"
-make_gh_fixture "${TMP}/g16a" "$HEAD_A" dev "$BASE_A" "$POLICY_YAML" "[$(review_json 107 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$B_NULL_IMP")]"
-make_gh_fixture "${TMP}/g16b" "$HEAD_A" dev "$BASE_A" "$POLICY_YAML" "[$(review_json 108 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$B_NULL_REF")]"
+B_NULL_IMP="$(receipt_body GO "$HEAD_A" main "$BASE_A" review-bot rev-1 https://example.test/rev-1 __NULL__ https://example.test/imp-1 true "$EV_OK" '[]' '[]')"
+B_NULL_REF="$(receipt_body GO "$HEAD_A" main "$BASE_A" review-bot rev-1 __NULL__ imp-1 https://example.test/imp-1 true "$EV_OK" '[]' '[]')"
+make_gh_fixture "${TMP}/g16a" "$HEAD_A" main "$BASE_A" "$POLICY_JSON" "[$(review_json 107 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$B_NULL_IMP")]"
+make_gh_fixture "${TMP}/g16b" "$HEAD_A" main "$BASE_A" "$POLICY_JSON" "[$(review_json 108 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$B_NULL_REF")]"
 set +e; env PATH="${TMP}/g16a:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null; rc1=$?; set -e
 set +e; env PATH="${TMP}/g16b:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null; rc2=$?; set -e
 [ "$rc1" -eq 1 ] && [ "$rc2" -eq 1 ] || fail "test 16 rc1=$rc1 rc2=$rc2"
 pass "verify rejects JSON null in implementer.id and reviewer.run_ref (exit 1)"
 
-B_SAME_ID="$(receipt_body GO "$HEAD_A" dev "$BASE_A" review-bot same-id https://example.test/rev-1 same-id https://example.test/imp-1 true "$EV_OK" '[]' '[]')"
-B_SAME_REF="$(receipt_body GO "$HEAD_A" dev "$BASE_A" review-bot rev-1 https://example.test/same imp-1 https://example.test/same true "$EV_OK" '[]' '[]')"
-B_FALSE="$(receipt_body GO "$HEAD_A" dev "$BASE_A" review-bot rev-1 https://example.test/rev-1 imp-1 https://example.test/imp-1 false "$EV_OK" '[]' '[]')"
-make_gh_fixture "${TMP}/g17a" "$HEAD_A" dev "$BASE_A" "$POLICY_YAML" "[$(review_json 109 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$B_SAME_ID")]"
-make_gh_fixture "${TMP}/g17b" "$HEAD_A" dev "$BASE_A" "$POLICY_YAML" "[$(review_json 110 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$B_SAME_REF")]"
-make_gh_fixture "${TMP}/g17c" "$HEAD_A" dev "$BASE_A" "$POLICY_YAML" "[$(review_json 111 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$B_FALSE")]"
+B_SAME_ID="$(receipt_body GO "$HEAD_A" main "$BASE_A" review-bot same-id https://example.test/rev-1 same-id https://example.test/imp-1 true "$EV_OK" '[]' '[]')"
+B_SAME_REF="$(receipt_body GO "$HEAD_A" main "$BASE_A" review-bot rev-1 https://example.test/same imp-1 https://example.test/same true "$EV_OK" '[]' '[]')"
+B_FALSE="$(receipt_body GO "$HEAD_A" main "$BASE_A" review-bot rev-1 https://example.test/rev-1 imp-1 https://example.test/imp-1 false "$EV_OK" '[]' '[]')"
+make_gh_fixture "${TMP}/g17a" "$HEAD_A" main "$BASE_A" "$POLICY_JSON" "[$(review_json 109 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$B_SAME_ID")]"
+make_gh_fixture "${TMP}/g17b" "$HEAD_A" main "$BASE_A" "$POLICY_JSON" "[$(review_json 110 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$B_SAME_REF")]"
+make_gh_fixture "${TMP}/g17c" "$HEAD_A" main "$BASE_A" "$POLICY_JSON" "[$(review_json 111 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$B_FALSE")]"
 set +e; env PATH="${TMP}/g17a:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null; r1=$?; set -e
 set +e; env PATH="${TMP}/g17b:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null; r2=$?; set -e
 set +e; env PATH="${TMP}/g17c:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null; r3=$?; set -e
@@ -361,40 +395,42 @@ set +e; env PATH="${TMP}/g17c:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli -
 pass "verify independently rejects same ID, same run_ref, and independent=false"
 
 for bad_url in "https://bad host.example/pr/1" "https://bad..test/pr/1" "https://ok.test:abc/pr/1" "https://./pr/1"; do
-  B_BAD_URL="$(receipt_body GO "$HEAD_A" dev "$BASE_A" review-bot rev-1 https://example.test/rev-1 imp-1 https://example.test/imp-1 true "[\"${bad_url}\"]" '[]' '[]')"
+  B_BAD_URL="$(receipt_body GO "$HEAD_A" main "$BASE_A" review-bot rev-1 https://example.test/rev-1 imp-1 https://example.test/imp-1 true "[\"${bad_url}\"]" '[]' '[]')"
   rm -rf "${TMP}/g18"
-  make_gh_fixture "${TMP}/g18" "$HEAD_A" dev "$BASE_A" "$POLICY_YAML" "[$(review_json 112 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$B_BAD_URL")]"
+  make_gh_fixture "${TMP}/g18" "$HEAD_A" main "$BASE_A" "$POLICY_JSON" "[$(review_json 112 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$B_BAD_URL")]"
   set +e; env PATH="${TMP}/g18:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null; rc=$?; set -e
   [ "$rc" -eq 1 ] || fail "test 18 (${bad_url}) exit=$rc want 1"
 done
 pass "verify rejects malformed HTTPS URLs (space, empty label, bad port, dot host)"
 
 # 18b. Same GitHub account (pr_author == recorder) with distinct reviewer/implementer run IDs is allowed (exit 0)
-make_gh_fixture "${TMP}/g18b" "$HEAD_A" dev "$BASE_A" "$POLICY_YAML" "$R_OK" "ok" "${TMP}/g18b/merge.log" "review-bot"
+make_gh_fixture "${TMP}/g18b" "$HEAD_A" main "$BASE_A" "$POLICY_JSON" "$R_OK" "ok" "${TMP}/g18b/merge.log" "review-bot"
 env PATH="${TMP}/g18b:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null || fail "test 18b expected exit 0"
 pass "verify allows same GitHub account when reviewer/implementer run IDs and run_refs are distinct (exit 0)"
 
-make_gh_fixture "${TMP}/g19" "$HEAD_A" dev "$BASE_A" "$POLICY_YAML" "$R_OK" "500"
-set +e; env PATH="${TMP}/g19:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null 2>&1; rc=$?; set -e
-[ "$rc" -eq 1 ] && [ ! -e "${TMP}/g19/toml.log" ] || fail "test 19 rc=$rc"
-pass "verify fails closed on non-404 YAML error without falling back to TOML"
+make_gh_fixture "${TMP}/g19a" "$HEAD_A" main "$BASE_A" "$POLICY_JSON" "$R_OK" "404"
+make_gh_fixture "${TMP}/g19b" "$HEAD_A" main "$BASE_A" "$POLICY_JSON" "$R_OK" "500"
+set +e; env PATH="${TMP}/g19a:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null 2>&1; rc404=$?; set -e
+set +e; env PATH="${TMP}/g19b:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null 2>&1; rc500=$?; set -e
+[ "$rc404" -eq 1 ] && [ "$rc500" -eq 1 ] && [ ! -e "${TMP}/g19a/legacy.log" ] && [ ! -e "${TMP}/g19b/legacy.log" ] || fail "test 19 rc404=$rc404 rc500=$rc500"
+pass "verify fails closed on missing (404) or unreadable (500) gate JSON without falling back"
 
-B_SUP="$(receipt_body GO "$HEAD_A" dev "$BASE_A" review-bot rev-1 https://example.test/rev-1 imp-1 https://example.test/imp-1 true "$EV_OK" '[]' '[113]')"
-make_gh_fixture "${TMP}/g20a" "$HEAD_A" dev "$BASE_A" "$POLICY_YAML" "[$(review_json 113 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z '<!-- gira:independent-review/v1 --> {"bad":true}')]"
+B_SUP="$(receipt_body GO "$HEAD_A" main "$BASE_A" review-bot rev-1 https://example.test/rev-1 imp-1 https://example.test/imp-1 true "$EV_OK" '[]' '[113]')"
+make_gh_fixture "${TMP}/g20a" "$HEAD_A" main "$BASE_A" "$POLICY_JSON" "[$(review_json 113 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z '<!-- gira:independent-review/v1 --> {"bad":true}')]"
 set +e; env PATH="${TMP}/g20a:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null; rc=$?; set -e
 [ "$rc" -eq 1 ] || fail "test 20a exit=$rc want 1"
-make_gh_fixture "${TMP}/g20b" "$HEAD_A" dev "$BASE_A" "$POLICY_YAML" "[$(review_json 113 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z '<!-- gira:independent-review/v1 --> {"bad":true}'),$(review_json 114 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:05:00Z "$B_SUP")]"
+make_gh_fixture "${TMP}/g20b" "$HEAD_A" main "$BASE_A" "$POLICY_JSON" "[$(review_json 113 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z '<!-- gira:independent-review/v1 --> {"bad":true}'),$(review_json 114 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:05:00Z "$B_SUP")]"
 env PATH="${TMP}/g20b:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null || fail "test 20b"
 pass "verify malformed receipt blocks until explicitly superseded by same recorder"
 
-B_UNTRUSTED="$(receipt_body GO "$HEAD_A" dev "$BASE_A" outsider rev-1 https://example.test/rev-1 imp-1 https://example.test/imp-1 true "$EV_OK" '[]' '[]')"
-make_gh_fixture "${TMP}/g21" "$HEAD_A" dev "$BASE_A" "$POLICY_YAML" "[$(review_json 115 COMMENTED "$HEAD_A" outsider 2026-12-23T10:00:00Z "$B_UNTRUSTED")]"
+B_UNTRUSTED="$(receipt_body GO "$HEAD_A" main "$BASE_A" outsider rev-1 https://example.test/rev-1 imp-1 https://example.test/imp-1 true "$EV_OK" '[]' '[]')"
+make_gh_fixture "${TMP}/g21" "$HEAD_A" main "$BASE_A" "$POLICY_JSON" "[$(review_json 115 COMMENTED "$HEAD_A" outsider 2026-12-23T10:00:00Z "$B_UNTRUSTED")]"
 set +e; env PATH="${TMP}/g21:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null; rc=$?; set -e
 [ "$rc" -eq 1 ] || fail "test 21 exit=$rc want 1"
 pass "verify ignores untrusted recorder (exit 1)"
 
 R22="[$(review_json 116 CHANGES_REQUESTED "$HEAD_A" reviewer-x 2026-12-23T10:01:00Z 'needs fix'),$(review_json 117 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:02:00Z "$B_OK")]"
-make_gh_fixture "${TMP}/g22" "$HEAD_A" dev "$BASE_A" "$POLICY_YAML" "$R22"
+make_gh_fixture "${TMP}/g22" "$HEAD_A" main "$BASE_A" "$POLICY_JSON" "$R22"
 set +e; env PATH="${TMP}/g22:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null; rc=$?; set -e
 [ "$rc" -eq 3 ] || fail "test 22 exit=$rc want 3"
 pass "verify blocks on active CHANGES_REQUESTED (exit 3)"
@@ -410,14 +446,14 @@ pass "verify --help/-h exit 2 and unknown option never echoes raw input"
 
 # --- merge wrapper tests (24-26) ---
 MLOG_OK="${TMP}/m24.log"
-make_gh_fixture "${TMP}/g24" "$HEAD_A" dev "$BASE_A" "$POLICY_YAML" "$R_OK" "ok" "$MLOG_OK"
+make_gh_fixture "${TMP}/g24" "$HEAD_A" main "$BASE_A" "$POLICY_JSON" "$R_OK" "ok" "$MLOG_OK"
 env PATH="${TMP}/g24:/usr/bin:/bin" "$MRG" --repo StatPan/datapan-cli --pr 256 >/dev/null || fail "test 24"
 grep -q "pr merge 256 --repo StatPan/datapan-cli --squash --delete-branch --match-head-commit ${HEAD_A}" "$MLOG_OK" || fail "test 24 missing match-head-commit"
 grep -q "Verified-by: scripts/verify-astra-review.sh (head=${HEAD_A})" "$MLOG_OK" || fail "test 24 missing Verified-by audit trail"
 pass "merge wrapper re-verifies, pins --match-head-commit, and records Verified-by"
 
 MLOG_BLK="${TMP}/m25.log"
-make_gh_fixture "${TMP}/g25" "$HEAD_A" dev "$BASE_A" "$POLICY_YAML" "$R_BLK" "ok" "$MLOG_BLK"
+make_gh_fixture "${TMP}/g25" "$HEAD_A" main "$BASE_A" "$POLICY_JSON" "$R_BLK" "ok" "$MLOG_BLK"
 set +e; env PATH="${TMP}/g25:/usr/bin:/bin" "$MRG" --repo StatPan/datapan-cli --pr 256 >/dev/null 2>&1; rc=$?; set -e
 [ "$rc" -eq 3 ] && [ ! -e "$MLOG_BLK" ] || fail "test 25 rc=$rc"
 pass "merge wrapper blocks merge on BLOCKED receipt without calling gh pr merge (exit 3)"
@@ -436,10 +472,10 @@ FALS_OK='{"if_wrong_signal":"exit!=0","observed":"exit=0"}'
 
 run_ev_case() {
   name="$1"; acc="$2"; fals="$3"; want="$4"
-  body="$(receipt_body GO "$HEAD_A" dev "$BASE_A" review-bot rev-1 https://example.test/rev-1 imp-1 https://example.test/imp-1 true "$EV_OK" '[]' '[]' "$acc" "$fals")"
+  body="$(receipt_body GO "$HEAD_A" main "$BASE_A" review-bot rev-1 https://example.test/rev-1 imp-1 https://example.test/imp-1 true "$EV_OK" '[]' '[]' "$acc" "$fals")"
   dir="${TMP}/ev_${PASS}"
   rm -rf "$dir"
-  make_gh_fixture "$dir" "$HEAD_A" dev "$BASE_A" "$POLICY_YAML" "[$(review_json 201 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$body")]"
+  make_gh_fixture "$dir" "$HEAD_A" main "$BASE_A" "$POLICY_JSON" "[$(review_json 201 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$body")]"
   set +e; env PATH="${dir}:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null; rc=$?; set -e
   [ "$rc" -eq "$want" ] || fail "${name}: exit=${rc}, want ${want}"
   pass "${name}"

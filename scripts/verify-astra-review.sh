@@ -22,8 +22,8 @@ Defaults:
   --repo  auto-detected from git remote origin (OWNER/REPO)
 
 Notes:
-  - Always reads policy from the immutable PR base commit (.gira/config.yaml
-    or .gira/config.toml), never from local checkout or PR head.
+  - Always reads policy from the immutable PR base commit
+    (config/independent-review-gate.v1.json), never from local checkout or PR head.
   - Always queries live remote PR head SHA, base SHA, and base ref.
   - Evaluates GitHub PR reviews (state=COMMENTED) beginning with:
       <!-- gira:independent-review/v1 -->
@@ -183,25 +183,13 @@ if [ "$meta_rc" -ne 0 ]; then
 fi
 
 # Read policy strictly from immutable base commit (never local checkout or PR head).
-# Only fall back from .gira/config.yaml to .gira/config.toml on HTTP 404.
-POLICY_FILE=""
-for candidate in ".gira/config.yaml" ".gira/config.toml"; do
-  set +e
-  gh api "repos/${REPO}/contents/${candidate}" --method GET -f "ref=${base_sha}" > "${TMP_DIR}/cfg.json" 2>"${TMP_DIR}/cfg.err"
-  cfg_rc=$?
-  set -e
-  if [ "$cfg_rc" -eq 0 ]; then
-    POLICY_FILE="$candidate"
-    break
-  fi
-  if grep -Eqi '(http 404|404 not found|"status"[[:space:]]*:[[:space:]]*"404")' "${TMP_DIR}/cfg.err" "${TMP_DIR}/cfg.json" 2>/dev/null; then
-    continue
-  fi
-  echo "관측 불가: failed to read base policy ${candidate} at ref=${base_sha} (gh_exit=${cfg_rc})" >&2
-  exit 1
-done
-if [ -z "$POLICY_FILE" ]; then
-  echo "관측 불가: base commit ${base_sha} has no readable .gira/config.yaml or .gira/config.toml" >&2
+POLICY_FILE="config/independent-review-gate.v1.json"
+set +e
+gh api "repos/${REPO}/contents/${POLICY_FILE}" --method GET -f "ref=${base_sha}" > "${TMP_DIR}/cfg.json" 2>"${TMP_DIR}/cfg.err"
+cfg_rc=$?
+set -e
+if [ "$cfg_rc" -ne 0 ]; then
+  echo "관측 불가: failed to read base policy ${POLICY_FILE} at ref=${base_sha} (gh_exit=${cfg_rc})" >&2
   exit 1
 fi
 
@@ -308,62 +296,39 @@ def non_empty_strings(vals) -> bool:
     return isinstance(vals, list) and len(vals) > 0 and all(is_non_empty_str(v) for v in vals)
 
 
-def parse_policy_yaml(text: str) -> dict:
-    # Minimal strict subset parser matching .gira/config.yaml structure.
-    cfg = {
-        "repo": "",
-        "finish_review_policy": "",
-        "branch_policy": {"mode": "", "development_base": "", "production_base": ""},
-        "allowed_recorders": [],
-        "allowed_base_branches": [],
+GATE_SCHEMA = "independent-review-gate/v1"
+GATE_POLICY = "required_or_recorded_independent"
+GATE_KEYS = {"schema_version", "policy", "allowed_recorders", "allowed_base_branches"}
+
+
+def parse_gate_policy(text: str) -> dict:
+    try:
+        obj = json.loads(text)
+    except Exception:
+        fail(1, "관측 불가: base gate policy is invalid JSON")
+    if not isinstance(obj, dict):
+        fail(1, "관측 불가: base gate policy root must be a JSON object")
+    extra = set(obj.keys()) - GATE_KEYS
+    if extra:
+        fail(1, f"관측 불가: base gate policy has unknown field(s): {sorted(extra)}")
+    schema_version = obj.get("schema_version")
+    if not is_non_empty_str(schema_version) or schema_version.strip() != GATE_SCHEMA:
+        fail(1, f"관측 불가: unsupported base gate schema_version={schema_version!r}")
+    policy_val = obj.get("policy")
+    if not is_non_empty_str(policy_val) or policy_val.strip().lower() != GATE_POLICY:
+        fail(1, f"관측 불가: base gate policy={policy_val!r} does not enable recorded independent reviews")
+    recorders = obj.get("allowed_recorders")
+    if not non_empty_strings(recorders):
+        fail(1, "관측 불가: base gate policy has empty or invalid allowed_recorders")
+    bases = obj.get("allowed_base_branches")
+    if not non_empty_strings(bases):
+        fail(1, "관측 불가: base gate policy has empty or invalid allowed_base_branches")
+    return {
+        "schema_version": schema_version.strip(),
+        "policy": policy_val.strip().lower(),
+        "allowed_recorders": [x.strip() for x in recorders],
+        "allowed_base_branches": [x.strip() for x in bases],
     }
-    section = ""
-    list_target = None
-    for raw_line in text.replace("\r\n", "\n").split("\n"):
-        line = raw_line.split("#", 1)[0].rstrip()
-        if not line.strip():
-            continue
-        indent = len(line) - len(line.lstrip(" "))
-        stripped = line.strip()
-        if indent == 0:
-            section = ""
-            list_target = None
-            if stripped.startswith("repo:"):
-                cfg["repo"] = stripped.split(":", 1)[1].strip().strip("\"'")
-            elif stripped.startswith("finish_review_policy:"):
-                cfg["finish_review_policy"] = stripped.split(":", 1)[1].strip().strip("\"'")
-            elif stripped == "recorded_review:":
-                section = "recorded_review"
-            elif stripped == "branch_policy:":
-                section = "branch_policy"
-        elif section == "branch_policy":
-            if ":" in stripped:
-                k, v = stripped.split(":", 1)
-                k = k.strip()
-                if k in cfg["branch_policy"]:
-                    cfg["branch_policy"][k] = v.strip().strip("\"'")
-        elif section == "recorded_review":
-            if stripped.startswith("allowed_recorders:"):
-                list_target = "allowed_recorders"
-                rest = stripped.split(":", 1)[1].strip()
-                if rest.startswith("[") and rest.endswith("]"):
-                    inner = rest[1:-1].strip()
-                    if inner:
-                        cfg[list_target].extend([x.strip().strip("\"'") for x in inner.split(",") if x.strip()])
-                    list_target = None
-            elif stripped.startswith("allowed_base_branches:"):
-                list_target = "allowed_base_branches"
-                rest = stripped.split(":", 1)[1].strip()
-                if rest.startswith("[") and rest.endswith("]"):
-                    inner = rest[1:-1].strip()
-                    if inner:
-                        cfg[list_target].extend([x.strip().strip("\"'") for x in inner.split(",") if x.strip()])
-                    list_target = None
-            elif stripped.startswith("- ") and list_target:
-                cfg[list_target].append(stripped[2:].strip().strip("\"'"))
-            elif indent <= 2 and ":" in stripped:
-                list_target = None
-    return cfg
 
 
 def validate_go_behavioral_evidence(receipt: dict):
@@ -528,46 +493,14 @@ try:
 except Exception:
     fail(1, f"관측 불가: cannot decode base policy {policy_file}")
 
-if policy_file.endswith(".toml"):
-    try:
-        import tomllib
-        parsed_toml = tomllib.loads(cfg_text)
-        rr = parsed_toml.get("recorded_review") or {}
-        bp = parsed_toml.get("branch_policy") or {}
-        policy = {
-            "repo": str(parsed_toml.get("repo") or ""),
-            "finish_review_policy": str(parsed_toml.get("finish_review_policy") or ""),
-            "branch_policy": {
-                "mode": str(bp.get("mode") or ""),
-                "development_base": str(bp.get("development_base") or ""),
-                "production_base": str(bp.get("production_base") or ""),
-            },
-            "allowed_recorders": [str(x) for x in (rr.get("allowed_recorders") or [])],
-            "allowed_base_branches": [str(x) for x in (rr.get("allowed_base_branches") or [])],
-        }
-    except Exception:
-        fail(1, "관측 불가: invalid TOML base policy")
-else:
-    policy = parse_policy_yaml(cfg_text)
+policy = parse_gate_policy(cfg_text)
 
-if policy["repo"] and policy["repo"].strip().lower() != repo.lower():
-    fail(1, f"관측 불가: base policy repo binding {policy['repo']} != {repo}")
-
-if policy["finish_review_policy"].strip().lower() != "required_or_recorded_independent":
-    fail(1, f"관측 불가: base finish_review_policy={policy['finish_review_policy'] or 'missing'} does not enable recorded independent reviews")
-
-bp = policy["branch_policy"]
-dev_base = bp["development_base"].strip()
-prod_base = bp["production_base"].strip()
-if not dev_base or not prod_base or dev_base == prod_base:
-    fail(1, "관측 불가: base policy requires distinct branch_policy.development_base and production_base")
-
-allowed_recorders = {x.strip().lower() for x in policy["allowed_recorders"] if x.strip()}
-allowed_bases = {x.strip() for x in policy["allowed_base_branches"] if x.strip()}
+allowed_recorders = {x.lower() for x in policy["allowed_recorders"]}
+allowed_bases = set(policy["allowed_base_branches"])
 if not allowed_recorders:
-    fail(1, "관측 불가: base policy has empty allowed_recorders")
-if not allowed_bases or prod_base in allowed_bases or any(b != dev_base for b in allowed_bases):
-    fail(1, f"관측 불가: allowed_base_branches must contain only development_base={dev_base} (never production_base={prod_base})")
+    fail(1, "관측 불가: base gate policy has empty allowed_recorders")
+if not allowed_bases:
+    fail(1, "관측 불가: base gate policy has empty allowed_base_branches")
 if live_base_ref not in allowed_bases:
     fail(1, f"관측 불가: PR base_ref={live_base_ref} is not in base-committed allowed_base_branches")
 
