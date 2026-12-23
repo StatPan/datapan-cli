@@ -100,13 +100,15 @@ make_gh_fixture() {
   dir="$1"; head_sha="$2"; base_ref="$3"; base_sha="$4"; policy_text="$5"; reviews_json="$6"
   yaml_mode="${7:-ok}" # ok | 404 | 500
   merge_log="${8:-${dir}/merge.log}"
+  pr_author="${9:-pr-author}"
   mkdir -p "$dir"
-  python3 - "$dir" "$head_sha" "$base_ref" "$base_sha" "$policy_text" "$reviews_json" <<'PY'
+  python3 - "$dir" "$head_sha" "$base_ref" "$base_sha" "$policy_text" "$reviews_json" "$pr_author" <<'PY'
 import base64, json, os, sys
-d, head_sha, base_ref, base_sha, policy_text, reviews_json = sys.argv[1:7]
+d, head_sha, base_ref, base_sha, policy_text, reviews_json, pr_author = sys.argv[1:8]
 open(os.path.join(d, "pr.json"), "w", encoding="utf-8").write(json.dumps({
     "head": {"sha": head_sha},
     "base": {"ref": base_ref, "sha": base_sha},
+    "user": {"login": pr_author},
 }))
 open(os.path.join(d, "cfg.json"), "w", encoding="utf-8").write(json.dumps({
     "type": "file",
@@ -343,11 +345,20 @@ set +e; env PATH="${TMP}/g17c:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli -
 [ "$r1" -eq 1 ] && [ "$r2" -eq 1 ] && [ "$r3" -eq 1 ] || fail "test 17 r1=$r1 r2=$r2 r3=$r3"
 pass "verify independently rejects same ID, same run_ref, and independent=false"
 
-B_BAD_URL="$(receipt_body GO "$HEAD_A" dev "$BASE_A" review-bot rev-1 https://example.test/rev-1 imp-1 https://example.test/imp-1 true '["https://bad host.example/pr/1"]' '[]' '[]')"
-make_gh_fixture "${TMP}/g18" "$HEAD_A" dev "$BASE_A" "$POLICY_YAML" "[$(review_json 112 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$B_BAD_URL")]"
-set +e; env PATH="${TMP}/g18:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null; rc=$?; set -e
-[ "$rc" -eq 1 ] || fail "test 18 exit=$rc want 1"
-pass "verify rejects HTTPS evidence URL containing whitespace (exit 1)"
+for bad_url in "https://bad host.example/pr/1" "https://bad..test/pr/1" "https://ok.test:abc/pr/1" "https://./pr/1"; do
+  B_BAD_URL="$(receipt_body GO "$HEAD_A" dev "$BASE_A" review-bot rev-1 https://example.test/rev-1 imp-1 https://example.test/imp-1 true "[\"${bad_url}\"]" '[]' '[]')"
+  rm -rf "${TMP}/g18"
+  make_gh_fixture "${TMP}/g18" "$HEAD_A" dev "$BASE_A" "$POLICY_YAML" "[$(review_json 112 COMMENTED "$HEAD_A" review-bot 2026-12-23T10:00:00Z "$B_BAD_URL")]"
+  set +e; env PATH="${TMP}/g18:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null; rc=$?; set -e
+  [ "$rc" -eq 1 ] || fail "test 18 (${bad_url}) exit=$rc want 1"
+done
+pass "verify rejects malformed HTTPS URLs (space, empty label, bad port, dot host)"
+
+# 18b. Recorder == PR author must be rejected (exit 1)
+make_gh_fixture "${TMP}/g18b" "$HEAD_A" dev "$BASE_A" "$POLICY_YAML" "$R_OK" "ok" "${TMP}/g18b/merge.log" "review-bot"
+set +e; env PATH="${TMP}/g18b:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null; rc=$?; set -e
+[ "$rc" -eq 1 ] || fail "test 18b exit=$rc want 1"
+pass "verify rejects recorder matching PR author (exit 1)"
 
 make_gh_fixture "${TMP}/g19" "$HEAD_A" dev "$BASE_A" "$POLICY_YAML" "$R_OK" "500"
 set +e; env PATH="${TMP}/g19:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null 2>&1; rc=$?; set -e
@@ -388,7 +399,8 @@ MLOG_OK="${TMP}/m24.log"
 make_gh_fixture "${TMP}/g24" "$HEAD_A" dev "$BASE_A" "$POLICY_YAML" "$R_OK" "ok" "$MLOG_OK"
 env PATH="${TMP}/g24:/usr/bin:/bin" "$MRG" --repo StatPan/datapan-cli --pr 256 >/dev/null || fail "test 24"
 grep -q "pr merge 256 --repo StatPan/datapan-cli --squash --delete-branch --match-head-commit ${HEAD_A}" "$MLOG_OK" || fail "test 24 missing match-head-commit"
-pass "merge wrapper re-verifies and pins gh pr merge to --match-head-commit"
+grep -q "Verified-by: scripts/verify-astra-review.sh (head=${HEAD_A})" "$MLOG_OK" || fail "test 24 missing Verified-by audit trail"
+pass "merge wrapper re-verifies, pins --match-head-commit, and records Verified-by"
 
 MLOG_BLK="${TMP}/m25.log"
 make_gh_fixture "${TMP}/g25" "$HEAD_A" dev "$BASE_A" "$POLICY_YAML" "$R_BLK" "ok" "$MLOG_BLK"

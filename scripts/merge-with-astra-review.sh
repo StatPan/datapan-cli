@@ -134,8 +134,15 @@ if [ "$ver_rc" -ne 0 ]; then
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
-  echo "DRY_RUN gh pr merge ${PR} --repo ${REPO} --${METHOD} --delete-branch --match-head-commit ${live_head}"
+  if [ "$METHOD" = "rebase" ]; then
+    echo "DRY_RUN gh pr merge ${PR} --repo ${REPO} --${METHOD} --delete-branch --match-head-commit ${live_head}"
+  else
+    echo "DRY_RUN gh pr merge ${PR} --repo ${REPO} --${METHOD} --delete-branch --match-head-commit ${live_head} --body \"Verified-by: scripts/verify-astra-review.sh (head=${live_head})\""
+  fi
   exit 0
 fi
 
-exec gh pr merge "$PR" --repo "$REPO" "--${METHOD}" --delete-branch --match-head-commit "$live_head"
+if [ "$METHOD" = "rebase" ]; then
+  exec gh pr merge "$PR" --repo "$REPO" "--${METHOD}" --delete-branch --match-head-commit "$live_head"
+fi
+exec gh pr merge "$PR" --repo "$REPO" "--${METHOD}" --delete-branch --match-head-commit "$live_head" --body "Verified-by: scripts/verify-astra-review.sh (head=${live_head})"

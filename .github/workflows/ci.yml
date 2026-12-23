@@ -107,6 +107,14 @@ jobs:
         if: runner.os != 'Windows' && (needs.changes.outputs.run_full == 'true' || needs.changes.outputs.run_scripts == 'true')
         run: python3 -m unittest discover -s scripts -p "test_*.py" -v
 
+      - name: Run Astra review gate conformance tests
+        if: runner.os != 'Windows' && (needs.changes.outputs.run_full == 'true' || needs.changes.outputs.run_scripts == 'true')
+        run: |
+          sh -n scripts/request-astra-review.sh
+          sh -n scripts/verify-astra-review.sh
+          sh -n scripts/merge-with-astra-review.sh
+          sh scripts/test_astra_review_gate.sh
+
       - name: Check Unix install script syntax
         if: runner.os != 'Windows' && (needs.changes.outputs.run_full == 'true' || needs.changes.outputs.run_scripts == 'true')
         run: sh -n scripts/install.sh
