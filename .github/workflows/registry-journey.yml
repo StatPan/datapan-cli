@@ -102,19 +102,40 @@ jobs:
       - latest-registry
     if: always()
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      checks: read
+      contents: read
     steps:
-      - name: Enforce required Registry Journey result
-        env:
-          CHANGES_RESULT: ${{ needs.changes.result }}
-          JOURNEY_RESULT: ${{ needs.latest-registry.result }}
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Enforce non-cancelled Registry Journey results
+        if: >-
+          needs.changes.result != 'cancelled' &&
+          needs.latest-registry.result != 'cancelled'
         run: |
-          echo "changes=${CHANGES_RESULT} latest-registry=${JOURNEY_RESULT}"
-          if [ "${CHANGES_RESULT}" != "success" ]; then
-            echo "changes job did not succeed: ${CHANGES_RESULT}" >&2
-            exit 1
-          fi
-          if [ "${JOURNEY_RESULT}" != "success" ] && [ "${JOURNEY_RESULT}" != "skipped" ]; then
-            echo "latest-registry job failed or was cancelled: ${JOURNEY_RESULT}" >&2
-            exit 1
-          fi
-          echo "Registry Journey Gate passed"
+          python3 scripts/ci-gate.py results \
+            --require-success changes \
+            --result "changes=${{ needs.changes.result }}" \
+            --result "latest-registry=${{ needs.latest-registry.result }}"
+
+      - name: Adjudicate cancelled Registry Journey results
+        if: >-
+          success() && (
+            needs.changes.result == 'cancelled' ||
+            needs.latest-registry.result == 'cancelled'
+          )
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/ci-gate.py cancelled \
+            --require-success changes \
+            --result "changes=${{ needs.changes.result }}" \
+            --result "latest-registry=${{ needs.latest-registry.result }}" \
+            --repository "${{ github.repository }}" \
+            --run-id "${{ github.run_id }}" \
+            --run-attempt "${{ github.run_attempt }}" \
+            --head-sha "${{ github.event.pull_request.head.sha || github.sha }}"
