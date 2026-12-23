@@ -185,25 +185,13 @@ fi
 base_sha="$(printf '%s\n' "$meta_out" | sed -n '1p')"
 base_ref="$(printf '%s\n' "$meta_out" | sed -n '2p')"
 
-# Read policy strictly from immutable base commit (never local checkout or PR head).
-POLICY_FILE="config/independent-review-gate.v1.json"
-set +e
-gh api "repos/${REPO}/contents/${POLICY_FILE}" --method GET -f "ref=${base_sha}" > "${TMP_DIR}/cfg.json" 2>"${TMP_DIR}/cfg.err"
-cfg_rc=$?
-set -e
-if [ "$cfg_rc" -ne 0 ]; then
-  echo "관측 불가: failed to read base policy ${POLICY_FILE} at ref=${base_sha} (gh_exit=${cfg_rc})" >&2
-  exit 1
-fi
-
-# Verify live target branch tip policy parity so stale-base PRs cannot bypass
-# newly added or tightened review gate policies.
+# Layer A: verify live target branch tip equals pr.base.sha BEFORE reading policy.
 set +e
 gh api "repos/${REPO}/git/ref/heads/${base_ref}" > "${TMP_DIR}/base_ref.json" 2>/dev/null
 ref_rc=$?
 set -e
 if [ "$ref_rc" -ne 0 ]; then
-  echo "관측 불가: failed to query live ${base_ref} tip (gh_exit=${ref_rc})" >&2
+  echo "관측 불가: reason=live_base_tip_unavailable (${base_ref})" >&2
   exit 1
 fi
 
@@ -220,38 +208,24 @@ PY
 tip_meta_rc=$?
 set -e
 if [ "$tip_meta_rc" -ne 0 ]; then
-  echo "관측 불가: live ${base_ref} tip metadata invalid" >&2
+  echo "관측 불가: reason=live_base_tip_unavailable (${base_ref})" >&2
   exit 1
 fi
 
 if [ "$live_base_tip" != "$base_sha" ]; then
-  set +e
-  gh api "repos/${REPO}/contents/${POLICY_FILE}" --method GET -f "ref=${live_base_tip}" > "${TMP_DIR}/cfg_tip.json" 2>/dev/null
-  tip_cfg_rc=$?
-  set -e
-  if [ "$tip_cfg_rc" -ne 0 ]; then
-    echo "관측 불가: failed to read live ${base_ref} tip policy ${POLICY_FILE} at ref=${live_base_tip} (gh_exit=${tip_cfg_rc})" >&2
-    exit 1
-  fi
-  set +e
-  python3 - "${TMP_DIR}/cfg.json" "${TMP_DIR}/cfg_tip.json" <<'PY'
-import base64, json, sys
-base_obj = json.load(open(sys.argv[1], encoding="utf-8"))
-tip_obj = json.load(open(sys.argv[2], encoding="utf-8"))
-b_sha = (base_obj.get("sha") or "").strip().lower()
-t_sha = (tip_obj.get("sha") or "").strip().lower()
-if b_sha and t_sha:
-    sys.exit(0 if b_sha == t_sha else 1)
-b_raw = base64.b64decode("".join((base_obj.get("content") or "").split()))
-t_raw = base64.b64decode("".join((tip_obj.get("content") or "").split()))
-sys.exit(0 if b_raw == t_raw else 1)
-PY
-  parity_rc=$?
-  set -e
-  if [ "$parity_rc" -ne 0 ]; then
-    echo "관측 불가: stale PR base ${base_sha} policy differs from live ${base_ref} tip ${live_base_tip}; update PR branch" >&2
-    exit 1
-  fi
+  echo "관측 불가: reason=base_sha_stale pr_base=${base_sha} live_tip=${live_base_tip} base_ref=${base_ref}" >&2
+  exit 1
+fi
+
+# Read policy strictly from immutable base commit (never local checkout or PR head).
+POLICY_FILE="config/independent-review-gate.v1.json"
+set +e
+gh api "repos/${REPO}/contents/${POLICY_FILE}" --method GET -f "ref=${base_sha}" > "${TMP_DIR}/cfg.json" 2>"${TMP_DIR}/cfg.err"
+cfg_rc=$?
+set -e
+if [ "$cfg_rc" -ne 0 ]; then
+  echo "관측 불가: failed to read base policy ${POLICY_FILE} at ref=${base_sha} (gh_exit=${cfg_rc})" >&2
+  exit 1
 fi
 
 set +e

@@ -178,6 +178,10 @@ if [ "\$1" = "api" ]; then
       exit 0
       ;;
     repos/*/git/ref/heads/*)
+      if [ "${live_tip_sha}" = "error" ]; then
+        echo "HTTP 500 Internal Server Error" >&2
+        exit 1
+      fi
       cat "${dir}/base_ref.json"
       exit 0
       ;;
@@ -511,10 +515,11 @@ run_ev_case "GO with substitute env missing scope_note exits 3" "$ACC_SUB_NO_SCO
 run_ev_case "GO with missing falsification exits 3" "$ACC_VALID" "__OMIT__" 3
 run_ev_case "GO with substitute env + scope_note + falsification exits 0" "$ACC_SUB_OK" "$FALS_OK" 0
 
-# --- stale-base policy parity tests (34-39) ---
+# --- shared stale-base guard tests (34-39) ---
 make_gh_fixture "${TMP}/g34" "$HEAD_A" main "$BASE_A" "$POLICY_JSON" "$R_OK" "ok" "${TMP}/g34/merge.log" "pr-author" "$BASE_B" "$POLICY_JSON"
-env PATH="${TMP}/g34:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null || fail "test 34 expected exit 0 when tip policy matches"
-pass "verify allows moved base tip when gate policy blob matches (exit 0)"
+set +e; env PATH="${TMP}/g34:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null 2>"${TMP}/e34"; rc=$?; set -e
+[ "$rc" -eq 1 ] && grep -q "reason=base_sha_stale" "${TMP}/e34" || fail "test 34 rc=$rc err=$(cat "${TMP}/e34")"
+pass "verify Layer A fails closed with base_sha_stale when live tip != pr.base.sha (exit 1)"
 
 POLICY_JSON_TIP_CHANGED="$(cat <<'EOF'
 {
@@ -530,10 +535,10 @@ POLICY_JSON_TIP_CHANGED="$(cat <<'EOF'
 }
 EOF
 )"
-make_gh_fixture "${TMP}/g35" "$HEAD_A" main "$BASE_A" "$POLICY_JSON" "$R_OK" "ok" "${TMP}/g35/merge.log" "pr-author" "$BASE_B" "$POLICY_JSON_TIP_CHANGED"
+make_gh_fixture "${TMP}/g35" "$HEAD_A" main "$BASE_A" "$POLICY_JSON" "$R_OK" "ok" "${TMP}/g35/merge.log" "pr-author" "error" "$POLICY_JSON"
 set +e; env PATH="${TMP}/g35:/usr/bin:/bin" "$VER" --repo StatPan/datapan-cli --pr 256 >/dev/null 2>"${TMP}/e35"; rc=$?; set -e
-[ "$rc" -eq 1 ] && grep -q "stale PR base" "${TMP}/e35" || fail "test 35 rc=$rc err=$(cat "${TMP}/e35")"
-pass "verify blocks stale PR base when live tip policy changed (exit 1)"
+[ "$rc" -eq 1 ] && grep -q "reason=live_base_tip_unavailable" "${TMP}/e35" || fail "test 35 rc=$rc err=$(cat "${TMP}/e35")"
+pass "verify Layer A fails closed with live_base_tip_unavailable on git/ref fetch error (exit 1)"
 
 STALE_CHK="${ROOT_DIR}/scripts/check-stale-base-policy.sh"
 GIT_FIX="${TMP}/git_stale"
@@ -564,22 +569,23 @@ mkdir -p "$GIT_FIX/.gira" "$GIT_FIX/config"
   git commit -qm "tighten policy"
   C_POLICY_V2="$(git rev-parse HEAD)"
 
-  sh "$STALE_CHK" --base-sha "$C_POLICY_V1" --base-ref main --base-tip "$C_UNRELATED" >/dev/null || exit 11
+  bash "$STALE_CHK" --base-sha "$C_POLICY_V1" --live-base-sha "$C_UNRELATED" --repo-dir "$GIT_FIX" >"${TMP}/s36" || exit 11
+  grep -q "BASE_POLICY_CURRENT" "${TMP}/s36" || exit 15
   set +e
-  sh "$STALE_CHK" --base-sha "$C_NO_POLICY" --base-ref main --base-tip "$C_POLICY_V1" >/dev/null 2>"${TMP}/s37"
+  bash "$STALE_CHK" --base-sha "$C_NO_POLICY" --live-base-sha "$C_POLICY_V1" --repo-dir "$GIT_FIX" >"${TMP}/s37" 2>&1
   rc37=$?
-  sh "$STALE_CHK" --base-sha "$C_POLICY_V1" --base-ref main --base-tip "$C_POLICY_V2" >/dev/null 2>"${TMP}/s38"
+  bash "$STALE_CHK" --base-sha "$C_POLICY_V1" --live-base-sha "$C_POLICY_V2" --repo-dir "$GIT_FIX" >"${TMP}/s38" 2>&1
   rc38=$?
-  sh "$STALE_CHK" --base-sha "$C_POLICY_V1" --base-ref main --base-tip "$C_NO_POLICY" >/dev/null 2>"${TMP}/s39"
+  bash "$STALE_CHK" --base-sha "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" --live-base-sha "$C_POLICY_V2" --repo-dir "$GIT_FIX" >"${TMP}/s39" 2>&1
   rc39=$?
   set -e
-  [ "$rc37" -eq 1 ] && grep -q "STALE_BASE_POLICY" "${TMP}/s37" || exit 12
-  [ "$rc38" -eq 1 ] && grep -q "STALE_BASE_POLICY" "${TMP}/s38" || exit 13
-  [ "$rc39" -eq 1 ] && grep -q "STALE_BASE_POLICY" "${TMP}/s39" || exit 14
+  [ "$rc37" -eq 1 ] && grep -q "STALE_BASE_POLICY_DRIFT" "${TMP}/s37" || exit 12
+  [ "$rc38" -eq 1 ] && grep -q "STALE_BASE_POLICY_DRIFT changed=config/independent-review-gate.v1.json" "${TMP}/s38" || exit 13
+  [ "$rc39" -eq 1 ] || exit 14
 ) || fail "stale-base-policy git fixture failed ($?)"
-pass "check-stale-base-policy passes when policy blobs match tip (exit 0)"
-pass "check-stale-base-policy blocks PR base predating gate file (exit 1)"
-pass "check-stale-base-policy blocks PR base with older policy content than tip (exit 1)"
-pass "check-stale-base-policy fails closed when live tip lacks gate file (exit 1)"
+pass "check-stale-base-policy Layer B allows unrelated commits ahead on main (exit 0)"
+pass "check-stale-base-policy Layer B blocks PR base predating gate file (exit 1)"
+pass "check-stale-base-policy Layer B blocks PR base with gate policy drift (exit 1)"
+pass "check-stale-base-policy Layer B fails closed on missing commit SHA (exit 1)"
 
 echo "ALL ${PASS} CONFORMANCE TESTS PASSED"

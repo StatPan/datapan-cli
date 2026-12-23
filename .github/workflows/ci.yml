@@ -40,14 +40,16 @@ jobs:
         with:
           fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
 
-      - name: Enforce current base gate policy
+      - name: Check stale base review policy drift
         if: github.event_name == 'pull_request'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           BASE_REF: ${{ github.base_ref }}
         run: |
+          set -euo pipefail
           git fetch --no-tags origin "${BASE_REF}"
-          sh scripts/check-stale-base-policy.sh --base-sha "${BASE_SHA}" --base-ref "${BASE_REF}"
+          LIVE_BASE_SHA="$(git rev-parse "origin/${BASE_REF}")"
+          bash scripts/check-stale-base-policy.sh --base-sha "$BASE_SHA" --live-base-sha "$LIVE_BASE_SHA"
 
       - name: Classify changed files
         id: scope
@@ -122,7 +124,7 @@ jobs:
           sh -n scripts/request-astra-review.sh
           sh -n scripts/verify-astra-review.sh
           sh -n scripts/merge-with-astra-review.sh
-          sh -n scripts/check-stale-base-policy.sh
+          bash -n scripts/check-stale-base-policy.sh
           sh scripts/test_astra_review_gate.sh
 
       - name: Check Unix install script syntax

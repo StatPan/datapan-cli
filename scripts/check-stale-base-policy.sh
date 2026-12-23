@@ -1,124 +1,110 @@
-#!/bin/sh
-set -eu
+#!/usr/bin/env bash
+set -euo pipefail
 
-# Fail-closed stale-base policy guard for pull requests.
-# Ensures the PR base commit carries the exact same gate policy files as the
-# live target branch tip (preventing old-base PRs from bypassing newly added
-# or tightened review gates).
+# Canonical portable CI guard: blocks pull requests whose base commit policy
+# blobs differ from the live base branch tip.
+# Shared contract for StatPan repositories using gira finish_review_policy.
+# Role: second line of defense alongside gira's engine-level base-tip check.
+#
+# Comparison method: direct Git blob OID comparison (handles non-linear history
+# and missing/deleted files unambiguously).
+#
+# Watched files:
+#   - .gira/config.yaml
+#   - config/independent-review-gate.v1.json
 #
 # Exit codes:
-#   0  base policy files exist and match target branch tip
-#   1  stale/missing/unreadable policy file (block merge)
-#   2  usage or validation error
-
-usage() {
-  cat >&2 <<'EOF'
-Usage:
-  scripts/check-stale-base-policy.sh --base-sha SHA40 [--base-ref REF] [--base-tip REF_OR_SHA]
-
-Defaults:
-  --base-ref  main
-  --base-tip  origin/<base-ref>
-
-Policy files verified:
-  config/independent-review-gate.v1.json
-  .gira/config.yaml
-
-Exit codes:
-  0  current (all policy files match target branch tip)
-  1  stale or missing policy file
-  2  usage or validation error
-EOF
-}
-
-require_flag_value() {
-  flag="$1"
-  count="$2"
-  val="${3-}"
-  if [ "$count" -lt 2 ] || [ -z "$val" ]; then
-    echo "missing value for ${flag}" >&2
-    usage
-    exit 2
-  fi
-  case "$val" in
-    -*)
-      echo "missing value for ${flag}: option token rejected" >&2
-      usage
-      exit 2
-      ;;
-  esac
-}
+#   0 = BASE_POLICY_CURRENT (both watched policy blob OIDs match exactly)
+#   1 = STALE_BASE_POLICY_DRIFT or fail-closed error (commit unavailable)
+#   2 = usage error
 
 BASE_SHA=""
-BASE_REF="main"
-BASE_TIP=""
+LIVE_BASE_SHA=""
+REPO_DIR="."
+
+usage() {
+  cat <<'EOF' >&2
+Usage:
+  scripts/check-stale-base-policy.sh --base-sha <40-hex> --live-base-sha <40-hex> [--repo-dir <path>]
+EOF
+  exit 2
+}
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    -h|--help)
-      usage
-      exit 2
-      ;;
     --base-sha)
-      require_flag_value "$1" "$#" "${2-}"
+      [ $# -ge 2 ] || usage
       BASE_SHA="$2"
       shift 2
       ;;
-    --base-ref)
-      require_flag_value "$1" "$#" "${2-}"
-      BASE_REF="$2"
+    --live-base-sha)
+      [ $# -ge 2 ] || usage
+      LIVE_BASE_SHA="$2"
       shift 2
       ;;
-    --base-tip)
-      require_flag_value "$1" "$#" "${2-}"
-      BASE_TIP="$2"
+    --repo-dir)
+      [ $# -ge 2 ] || usage
+      REPO_DIR="$2"
       shift 2
       ;;
-    -*)
-      echo "unknown option" >&2
+    -h|--help)
       usage
-      exit 2
       ;;
     *)
-      echo "unexpected positional argument" >&2
+      echo "error: unknown argument: $1" >&2
       usage
-      exit 2
       ;;
   esac
 done
 
-if [ -z "$BASE_SHA" ]; then
-  echo "missing required field: --base-sha" >&2
+is_hex40() {
+  [[ "$1" =~ ^[0-9a-fA-F]{40}$ ]]
+}
+
+if ! is_hex40 "$BASE_SHA" || ! is_hex40 "$LIVE_BASE_SHA"; then
+  echo "error: --base-sha and --live-base-sha must be 40-character hex commit SHAs" >&2
   usage
-  exit 2
 fi
 
-BASE_SHA="$(printf '%s' "$BASE_SHA" | tr 'A-F' 'a-f')"
-if ! printf '%s\n' "$BASE_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
-  echo "invalid --base-sha: must be full 40-char hex SHA" >&2
-  exit 2
+BASE_SHA="$(printf '%s' "$BASE_SHA" | tr '[:upper:]' '[:lower:]')"
+LIVE_BASE_SHA="$(printf '%s' "$LIVE_BASE_SHA" | tr '[:upper:]' '[:lower:]')"
+
+if ! git -C "$REPO_DIR" cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+  echo "error: base commit not found in git object db: ${BASE_SHA}" >&2
+  exit 1
+fi
+if ! git -C "$REPO_DIR" cat-file -e "${LIVE_BASE_SHA}^{commit}" 2>/dev/null; then
+  echo "error: live base commit not found in git object db: ${LIVE_BASE_SHA}" >&2
+  exit 1
 fi
 
-if [ -z "$BASE_TIP" ]; then
-  BASE_TIP="origin/${BASE_REF}"
+if [ "$BASE_SHA" = "$LIVE_BASE_SHA" ]; then
+  echo "BASE_POLICY_CURRENT"
+  exit 0
 fi
 
-POLICY_FILES="config/independent-review-gate.v1.json .gira/config.yaml"
+WATCHED_FILES=(
+  ".gira/config.yaml"
+  "config/independent-review-gate.v1.json"
+)
 
-for file in $POLICY_FILES; do
-  if ! tip_oid="$(git rev-parse --verify "${BASE_TIP}:${file}" 2>/dev/null)"; then
-    echo "STALE_BASE_POLICY: ${file} missing at target branch tip ${BASE_REF} (${BASE_TIP})" >&2
-    exit 1
-  fi
-  if ! base_oid="$(git rev-parse --verify "${BASE_SHA}:${file}" 2>/dev/null)"; then
-    echo "STALE_BASE_POLICY: ${file} missing at PR base ${BASE_SHA} (present at ${BASE_REF} ${BASE_TIP}); update PR branch before merge" >&2
-    exit 1
-  fi
-  if [ "$base_oid" != "$tip_oid" ]; then
-    echo "STALE_BASE_POLICY: ${file} differs between PR base ${BASE_SHA} and ${BASE_REF} ${BASE_TIP}; update PR branch before merge" >&2
-    exit 1
+CHANGED=""
+for f in "${WATCHED_FILES[@]}"; do
+  oid_base="$(git -C "$REPO_DIR" rev-parse --verify --quiet "${BASE_SHA}:${f}" 2>/dev/null || echo "__MISSING__")"
+  oid_live="$(git -C "$REPO_DIR" rev-parse --verify --quiet "${LIVE_BASE_SHA}:${f}" 2>/dev/null || echo "__MISSING__")"
+  if [ "$oid_base" != "$oid_live" ]; then
+    if [ -n "$CHANGED" ]; then
+      CHANGED="${CHANGED},${f}"
+    else
+      CHANGED="${f}"
+    fi
   fi
 done
 
-printf 'BASE_POLICY_CURRENT base_sha=%s base_ref=%s\n' "$BASE_SHA" "$BASE_REF"
+if [ -n "$CHANGED" ]; then
+  echo "STALE_BASE_POLICY_DRIFT changed=${CHANGED}"
+  exit 1
+fi
+
+echo "BASE_POLICY_CURRENT"
 exit 0
