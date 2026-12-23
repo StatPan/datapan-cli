@@ -42,8 +42,11 @@ jobs:
         if: runner.os != 'Windows'
         run: sh scripts/check-governance.sh
 
-      - name: Build commands
-        run: go build ./cmd/datapan ./cmd/dp
+      - name: Build datapan
+        run: go build ./cmd/datapan
+
+      - name: Build dp alias
+        run: go build ./cmd/dp
 
       - name: Verify first-run UX gate
         shell: pwsh
