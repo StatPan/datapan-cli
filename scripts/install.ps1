@@ -97,7 +97,15 @@ try {
 
     & (Join-Path $InstallDir "datapan.exe") version --json
     Write-Output "Installed Datapan CLI $tag to $InstallDir"
-    Write-Output "Add $InstallDir to PATH if datapan is not already available."
+    $pathEntries = ($env:PATH -split ";") | ForEach-Object { $_.TrimEnd("\") }
+    if ($pathEntries -notcontains $InstallDir.TrimEnd("\")) {
+        Write-Output "Add $InstallDir to your PATH:"
+        Write-Output "  `$env:PATH = `"$InstallDir;`$env:PATH`"  # current PowerShell session"
+        Write-Output "  [Environment]::SetEnvironmentVariable(`"Path`", `"`$env:Path;$InstallDir`", `"User`")  # persistent"
+        Write-Output "Then restart your terminal and run: datapan init"
+    } else {
+        Write-Output "Next: datapan init"
+    }
 } finally {
     Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
 }

@@ -88,4 +88,15 @@ fi
 
 "$install_dir/datapan" version --json
 echo "Installed Datapan CLI $version to $install_dir"
-echo "Add $install_dir to PATH if datapan is not already available."
+case ":$PATH:" in
+  *":$install_dir:"*)
+    echo "Next: datapan init"
+    ;;
+  *)
+    echo "Add $install_dir to your PATH:"
+    echo "  export PATH=\"$install_dir:\$PATH\"  # current shell"
+    echo "  echo 'export PATH=\"$install_dir:\$PATH\"' >> ~/.bashrc && source ~/.bashrc  # bash"
+    echo "  echo 'export PATH=\"$install_dir:\$PATH\"' >> ~/.zshrc && source ~/.zshrc    # zsh"
+    echo "Then run: datapan init"
+    ;;
+esac

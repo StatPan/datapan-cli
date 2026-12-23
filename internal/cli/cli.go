@@ -732,16 +732,28 @@ func (a app) try(args []string, jsonOut bool) int {
 			fmt.Fprintln(a.stdout, line)
 		}
 	}
-	fmt.Fprintln(a.stdout, "  commands:")
-	for _, key := range []string{"params", "dry_run", "get", "sync", "save_csv", "curl", "postman", "openapi", "codegen_go", "codegen_node", "codegen_python", "access"} {
+	exportKeys := []string{"sync", "save_csv", "curl", "postman", "openapi", "codegen_go", "codegen_node", "codegen_python"}
+	exportCommandSet := map[string]bool{}
+	exportLines := make([]string, 0, len(exportKeys))
+	for _, key := range exportKeys {
 		if value := strings.TrimSpace(commands[key]); value != "" {
-			fmt.Fprintf(a.stdout, "    %s: %s\n", key, value)
+			exportCommandSet[value] = true
+			exportLines = append(exportLines, fmt.Sprintf("    %s: %s", key, value))
 		}
 	}
 	if len(nextSteps) > 0 {
 		fmt.Fprintln(a.stdout, "  next:")
 		for _, step := range nextSteps {
+			if exportCommandSet[strings.TrimSpace(step.Command)] {
+				continue
+			}
 			fmt.Fprintf(a.stdout, "    %s: %s\n", step.Label, step.Command)
+		}
+	}
+	if len(exportLines) > 0 {
+		fmt.Fprintln(a.stdout, "  export commands:")
+		for _, line := range exportLines {
+			fmt.Fprintln(a.stdout, line)
 		}
 	}
 	if len(candidates) > 1 {
@@ -7231,16 +7243,28 @@ func (a app) useOrKit(args []string, jsonOut bool, defaultKitOutput bool) int {
 			fmt.Fprintln(a.stdout, line)
 		}
 	}
-	fmt.Fprintln(a.stdout, "  commands:")
-	for _, key := range []string{"params", "dry_run", "get", "sync", "save_csv", "curl", "postman", "openapi", "codegen_go", "codegen_node", "codegen_python", "access"} {
+	exportKeys := []string{"sync", "save_csv", "curl", "postman", "openapi", "codegen_go", "codegen_node", "codegen_python"}
+	exportCommandSet := map[string]bool{}
+	exportLines := make([]string, 0, len(exportKeys))
+	for _, key := range exportKeys {
 		if value := strings.TrimSpace(commands[key]); value != "" {
-			fmt.Fprintf(a.stdout, "    %s: %s\n", key, value)
+			exportCommandSet[value] = true
+			exportLines = append(exportLines, fmt.Sprintf("    %s: %s", key, value))
 		}
 	}
 	if len(nextSteps) > 0 {
 		fmt.Fprintln(a.stdout, "  next:")
 		for _, step := range nextSteps {
+			if exportCommandSet[strings.TrimSpace(step.Command)] {
+				continue
+			}
 			fmt.Fprintf(a.stdout, "    %s: %s\n", step.Label, step.Command)
+		}
+	}
+	if len(exportLines) > 0 {
+		fmt.Fprintln(a.stdout, "  export commands:")
+		for _, line := range exportLines {
+			fmt.Fprintln(a.stdout, line)
 		}
 	}
 	if kit != nil {
@@ -10882,7 +10906,7 @@ func (a app) call(args []string, jsonOut bool, exportMode bool) int {
 	if !dryRun && !trust.ExecutionAllowed {
 		return a.rejectBlockedRegistryExecution(jsonOut || exportMode, trust)
 	}
-	reqPlan, keyName, err := a.requestPlan(args[0], operation, params)
+	reqPlan, keyName, err := a.requestPlanForCall(args[0], operation, params, dryRun)
 	if err != nil {
 		return a.mapError(err, jsonOut || exportMode)
 	}
@@ -10902,6 +10926,14 @@ func (a app) call(args []string, jsonOut bool, exportMode bool) int {
 			"registry_trust": trust,
 			"verification":   verification,
 		}
+		if keyName == "" {
+			payload["api_key_configured"] = false
+			payload["accepted_env_vars"] = datago.KeyEnvNames
+			payload["next_steps"] = []string{
+				"datapan access " + reqPlan.Spec.ID,
+				"export DATAPAN_DATA_GO_KR_KEY=<YOUR_API_KEY>",
+			}
+		}
 		if warning := verificationEvidenceWarning(verification); warning != nil {
 			payload["evidence_warning"] = warning
 		}
@@ -10911,6 +10943,11 @@ func (a app) call(args []string, jsonOut bool, exportMode bool) int {
 		printRegistryTrustBrief(a.stderr, trust)
 		printVerificationBrief(a.stderr, verification)
 		fmt.Fprintf(a.stdout, "GET %s\n", reqPlan.RedactedURL)
+		if keyName == "" {
+			fmt.Fprintln(a.stdout, "Note: API key not set yet (preview only; no live request was sent).")
+			fmt.Fprintf(a.stdout, "  1. Request approval: datapan access %s\n", reqPlan.Spec.ID)
+			fmt.Fprintln(a.stdout, "  2. Set your key:     export DATAPAN_DATA_GO_KR_KEY=\"<YOUR_API_KEY>\"")
+		}
 		return exitOK
 	}
 
@@ -12939,6 +12976,10 @@ func goCommentText(value string) string {
 }
 
 func (a app) requestPlan(ref, operation string, params map[string]string) (requestPlan, string, error) {
+	return a.requestPlanForCall(ref, operation, params, false)
+}
+
+func (a app) requestPlanForCall(ref, operation string, params map[string]string, allowMissingKey bool) (requestPlan, string, error) {
 	result := a.reg.Resolve(ref, 10)
 	if result.Status != datago.ResolveFound {
 		if result.Status == datago.ResolveAmbiguous {
@@ -12954,14 +12995,18 @@ func (a app) requestPlan(ref, operation string, params map[string]string) (reque
 		}
 		return requestPlan{}, "", fmt.Errorf("unknown operation %q for %s", operation, spec.ID)
 	}
-	return a.requestPlanForOperation(spec, op, params)
+	return a.requestPlanWithOptions(spec, op, params, nil, allowMissingKey)
 }
 
 func (a app) requestPlanForOperation(spec datago.Spec, op datago.Operation, params map[string]string) (requestPlan, string, error) {
-	return a.requestPlanWithInputs(spec, op, params, nil)
+	return a.requestPlanWithOptions(spec, op, params, nil, false)
 }
 
 func (a app) requestPlanWithInputs(spec datago.Spec, op datago.Operation, params map[string]string, resolved *datago.VerificationCandidate) (requestPlan, string, error) {
+	return a.requestPlanWithOptions(spec, op, params, resolved, false)
+}
+
+func (a app) requestPlanWithOptions(spec datago.Spec, op datago.Operation, params map[string]string, resolved *datago.VerificationCandidate, allowMissingKey bool) (requestPlan, string, error) {
 	if err := unsupportedOperationError(spec, op); err != nil {
 		return requestPlan{}, "", err
 	}
@@ -12990,7 +13035,10 @@ func (a app) requestPlanWithInputs(spec datago.Spec, op datago.Operation, params
 		return requestPlan{}, "", err
 	}
 	if !ok {
-		return requestPlan{}, "", errAuth{}
+		if !allowMissingKey {
+			return requestPlan{}, "", errAuth{}
+		}
+		credential = providers.Credential{Name: "", Value: "YOUR_API_KEY"}
 	}
 	var adapter providers.Adapter
 	providerRegistry, err := providers.DefaultRegistry()
