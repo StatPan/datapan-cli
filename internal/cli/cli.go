@@ -39,6 +39,9 @@ const (
 	exitAuth      = 3
 	exitRequest   = 4
 	exitAmbiguous = 5
+	// exitIncompatible reports a baseline/candidate reuse decision that is not
+	// backward compatible. It is not an error envelope.
+	exitIncompatible = 6
 )
 
 var version = "0.1.0-dev"
@@ -178,6 +181,10 @@ func Run(args []string, stdout, stderr io.Writer, env Env, httpClient HTTPClient
 		a := app{stdout: stdout, stderr: stderr, env: env, http: httpClient}
 		return a.healthStaticObserve(args[1:])
 	}
+	if isStandaloneCatalogCheckReuse(rotationArgs) {
+		a := app{args: args, stdout: stdout, stderr: stderr, env: env, http: httpClient, reg: datago.DefaultRegistry()}
+		return a.run()
+	}
 	env = maybeLoadDotEnv(env)
 	installRecovered := false
 	planModeRequested := hasAnyArg(args, "--health-plan-index", "--health-source-id")
@@ -306,6 +313,22 @@ func shouldLoadDefaultRegistry(args []string) bool {
 	default:
 		return false
 	}
+}
+
+func isStandaloneCatalogCheckReuse(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	if args[0] == "help" {
+		return len(args) > 1 && helpKey(args[1:]) == "catalog check-reuse"
+	}
+	if args[0] != "catalog" {
+		return false
+	}
+	if hasHelpArg(args[1:], "-h", "--help") {
+		return helpKey(args) == "catalog check-reuse"
+	}
+	return len(args) >= 2 && args[1] == "check-reuse"
 }
 
 func isHelpInvocation(args []string) bool {
@@ -1045,7 +1068,7 @@ func (a app) catalog(args []string, jsonOut bool) int {
 	localJSON, args := consumeBool(args, "--json")
 	jsonOut = jsonOut || localJSON
 	if len(args) == 0 {
-		return a.fail(exitUsage, "usage: datapan catalog import data-go-kr ... | datapan catalog update data-go-kr ... | datapan catalog enrich link-details ... | datapan catalog install datapan-registry ... | datapan catalog overview [--registry PATH] [--output PATH|-] [--json] | datapan catalog coverage [--registry PATH] [--verification REPORT] [--route-disposition REPORT] [--output PATH|-] [--json] | datapan catalog studio [--registry PATH] [--output-dir DIR] [--limit N] [--query TEXT] [--org NAME] [--json] | datapan catalog diff --old OLD --new NEW [--limit N] [--output PATH|-] [--json] | datapan catalog audit [--registry PATH] [--output PATH|-] [--json] | datapan catalog errors [--registry PATH] [--output PATH|-] [--json] | datapan catalog providers [--registry PATH] [--status STATUS] [--kind KIND] [--output PATH] [--json] | datapan catalog dependencies [--registry PATH] [--kind KIND] [--status STATUS] [--output PATH|-] [--json] | datapan catalog adapter-targets [--registry PATH] [--provider NAME] [--host HOST] [--kind KIND] [--output PATH|-] [--json] | datapan catalog route-disposition [--registry PATH] [--probe REPORT] [--output PATH|-] [--json] | datapan catalog verify [--registry PATH|--input REPORT|summary] [--timeout DURATION] [--json] | datapan catalog release draft --registry PATH [--previous-registry PATH] [--json] | datapan catalog release verify --manifest PATH [--output PATH|-] [--json] | datapan catalog release readiness --manifest PATH [--output PATH|-] [--json]")
+		return a.fail(exitUsage, "usage: datapan catalog import data-go-kr ... | datapan catalog update data-go-kr ... | datapan catalog enrich link-details ... | datapan catalog install datapan-registry ... | datapan catalog overview [--registry PATH] [--output PATH|-] [--json] | datapan catalog coverage [--registry PATH] [--verification REPORT] [--route-disposition REPORT] [--output PATH|-] [--json] | datapan catalog studio [--registry PATH] [--output-dir DIR] [--limit N] [--query TEXT] [--org NAME] [--json] | datapan catalog diff --old OLD --new NEW [--limit N] [--output PATH|-] [--json] | datapan catalog check-reuse --baseline FILE --candidate FILE [--json] | datapan catalog audit [--registry PATH] [--output PATH|-] [--json] | datapan catalog errors [--registry PATH] [--output PATH|-] [--json] | datapan catalog providers [--registry PATH] [--status STATUS] [--kind KIND] [--output PATH] [--json] | datapan catalog dependencies [--registry PATH] [--kind KIND] [--status STATUS] [--output PATH|-] [--json] | datapan catalog adapter-targets [--registry PATH] [--provider NAME] [--host HOST] [--kind KIND] [--output PATH|-] [--json] | datapan catalog route-disposition [--registry PATH] [--probe REPORT] [--output PATH|-] [--json] | datapan catalog verify [--registry PATH|--input REPORT|summary] [--timeout DURATION] [--json] | datapan catalog release draft --registry PATH [--previous-registry PATH] [--json] | datapan catalog release verify --manifest PATH [--output PATH|-] [--json] | datapan catalog release readiness --manifest PATH [--output PATH|-] [--json]")
 	}
 	switch args[0] {
 	case "import":
@@ -1064,6 +1087,8 @@ func (a app) catalog(args []string, jsonOut bool) int {
 		return a.catalogStudio(args[1:], jsonOut)
 	case "diff":
 		return a.catalogDiff(args[1:], jsonOut)
+	case "check-reuse":
+		return a.catalogCheckReuse(args[1:], jsonOut)
 	case "audit":
 		return a.catalogAudit(args[1:], jsonOut)
 	case "errors":
@@ -13487,6 +13512,7 @@ Usage:
   datapan catalog coverage [--registry PATH] [--verification REPORT] [--route-disposition REPORT] [--limit N] [--output PATH|-] [--json]
   datapan catalog studio [--registry PATH] [--output-dir DIR] [--limit N] [--query TEXT] [--org NAME] [--category NAME] [--provider NAME] [--priority P0] [--json]
   datapan catalog diff --old OLD --new NEW [--limit N] [--output PATH|-] [--json]
+  datapan catalog check-reuse --baseline FILE --candidate FILE [--json]
   datapan catalog audit [--registry PATH] [--sample N] [--output PATH|-] [--json]
   datapan catalog errors [--registry PATH] [--limit N] [--output PATH|-] [--json]
   datapan catalog providers [--registry PATH] [--limit N] [--sample N] [--status STATUS] [--kind KIND] [--provider NAME] [--output PATH|-] [--json]
@@ -13627,6 +13653,7 @@ release evidence, and suggested next commands.`, true
   datapan catalog install datapan-registry [--registry PATH] [--url URL] [--release-url URL] [--json]
   datapan catalog overview [--registry PATH] [--limit N] [--output PATH|-] [--json]
   datapan catalog coverage [--registry PATH] [--verification REPORT] [--route-disposition REPORT] [--limit N] [--output PATH|-] [--json]
+  datapan catalog check-reuse --baseline FILE --candidate FILE [--json]
   datapan catalog verify ... [--json]
   datapan catalog release ... [--json]
 
@@ -13672,6 +13699,14 @@ Write coverage evidence for callable APIs, external dependencies, adapters, and 
   datapan catalog diff --old OLD --new NEW [--limit N] [--output PATH|-] [--json]
 
 Compare two normalized registry snapshots.`, true
+	case "catalog check-reuse":
+		return `Usage:
+  datapan catalog check-reuse --baseline FILE --candidate FILE [--json]
+
+Compare two dataset reuse input files. The required declarations are checked
+before rows; an incompatible baseline query returns exit code 6 with
+missing_required or type_changed and no partial projection. Invalid input and
+dataset mismatches return exit code 4.`, true
 	case "catalog audit":
 		return `Usage:
   datapan catalog audit [--registry PATH] [--sample N] [--output PATH|-] [--json]
