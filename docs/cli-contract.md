@@ -400,6 +400,39 @@ report containing `generated_at`, `provider`, `old`, `new`, `limit`,
 may wrap that report in a command envelope for agent use and must not be
 combined with `--output -`.
 
+`datapan catalog check-reuse --baseline FILE --candidate FILE --json` tests
+whether a consumer can still query the baseline's required fields. Supply two
+local Registry reuse files, not normalized catalogs or an index. Each contains
+`dataset`, `version`, `required` and `optional` field-to-type maps, and `rows`
+(a nonempty array of objects). Each UTF-8 JSON file is limited to 16 MiB.
+Use integer literals without fractions or exponents. Verify both digests,
+dataset and versions against a trusted index before running the comparison.
+Keep the baseline and CLI binary fixed:
+
+```sh
+datapan catalog check-reuse --baseline 1.0.0.json --candidate 1.1.0.json --json
+datapan catalog check-reuse --baseline 1.0.0.json --candidate 2.0.0.json --json
+```
+
+For the synthetic area counts example, adding optional `unit` returns
+`status: "compatible"` (exit 0) and `projection: [{"area":"A","count":17}]`.
+The projection uses actual candidate values in row order, not a copy of the
+baseline rows. Removing `count` returns `status: "incompatible"` (exit 6)
+and `missing_required: ["count"]` even if a sample row still contains it.
+Demotion to optional also counts as removal. If no required declarations
+are missing, a changed required type returns `type_changed` (exit 6).
+An incompatible result never returns a partial projection. With compatible
+declarations, a missing required value, null, undeclared field or wrong type
+in any row is an input error (exit 4). Values must be strings or integers
+as declared; optional fields may be absent. No type coercion is performed.
+
+Both decisions include `dataset`, `consumer_version`, `baseline_version`,
+`candidate_version`, `baseline_sha256` and `candidate_sha256`. The digests
+cover raw file bytes. Compare them with the pinned Registry index separately;
+the CLI does not authenticate files, contact a provider or establish that an
+external integration succeeded. Invalid input or a dataset mismatch (exit 4)
+is not an incompatibility decision.
+
 `datapan catalog audit --registry PATH --json` reports catalog quality and
 coverage gaps. The response includes counts for specs, operations, callable
 operations, specs without operations, specs without callable operations,
@@ -1190,6 +1223,7 @@ the raw and URL-encoded active credential before it is written or printed.
 | 3 | missing local API key |
 | 4 | request or export failure |
 | 5 | ambiguous dataset ref |
+| 6 | incompatible baseline query (`catalog check-reuse` only) |
 
 ## Stdin And Files
 

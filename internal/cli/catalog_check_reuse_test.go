@@ -1,0 +1,546 @@
+package cli
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+const reuseBaseline100 = `{
+  "dataset": "synthetic-area-counts",
+  "version": "1.0.0",
+  "required": {"area": "string", "count": "integer"},
+  "optional": {},
+  "rows": [{"area": "A", "count": 17}]
+}`
+
+const reuseCandidate110 = `{
+  "dataset": "synthetic-area-counts",
+  "version": "1.1.0",
+  "required": {"area": "string", "count": "integer"},
+  "optional": {"unit": "string"},
+  "rows": [{"area": "A", "count": 23, "unit": "shops"}]
+}`
+
+const reuseCandidate200 = `{
+  "dataset": "synthetic-area-counts",
+  "version": "2.0.0",
+  "required": {"area": "string"},
+  "optional": {},
+  "rows": [{"area": "A"}]
+}`
+
+type reuseDecisionForTest struct {
+	OK               bool             `json:"ok"`
+	Status           string           `json:"status"`
+	Dataset          string           `json:"dataset"`
+	ConsumerVersion  string           `json:"consumer_version"`
+	BaselineVersion  string           `json:"baseline_version"`
+	CandidateVersion string           `json:"candidate_version"`
+	BaselineSHA256   string           `json:"baseline_sha256"`
+	CandidateSHA256  string           `json:"candidate_sha256"`
+	MissingRequired  []string         `json:"missing_required"`
+	TypeChanged      []string         `json:"type_changed"`
+	Projection       []map[string]any `json:"projection"`
+}
+
+func writeReuseTestFile(t *testing.T, dir, name, body string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func runReuseCheck(t *testing.T, baseline, candidate string, extra ...string) (int, string, string) {
+	t.Helper()
+	args := []string{"catalog", "check-reuse", "--baseline", baseline, "--candidate", candidate, "--json"}
+	args = append(args, extra...)
+	return runTest(args, fakeEnv{}, nil)
+}
+
+func decodeReuseTestJSON(t *testing.T, stdout string) reuseDecisionForTest {
+	t.Helper()
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(stdout), &raw); err != nil {
+		t.Fatalf("decode decision JSON: %v\n%s", err, stdout)
+	}
+	var decision reuseDecisionForTest
+	decoder := json.NewDecoder(bytes.NewReader([]byte(stdout)))
+	decoder.UseNumber()
+	if err := decoder.Decode(&decision); err != nil {
+		t.Fatalf("decode decision: %v\n%s", err, stdout)
+	}
+	return decision
+}
+
+func reuseDecisionMapForTest(t *testing.T, stdout string) map[string]any {
+	t.Helper()
+	decoder := json.NewDecoder(bytes.NewReader([]byte(stdout)))
+	decoder.UseNumber()
+	var value map[string]any
+	if err := decoder.Decode(&value); err != nil {
+		t.Fatalf("decode JSON map: %v\n%s", err, stdout)
+	}
+	return value
+}
+
+func reuseSHA256ForTest(body string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
+}
+
+func TestCatalogCheckReuseCompatible(t *testing.T) {
+	t.Run("unchanged", func(t *testing.T) {
+		dir := t.TempDir()
+		baseline := writeReuseTestFile(t, dir, "baseline.json", reuseBaseline100)
+		candidate := writeReuseTestFile(t, dir, "candidate.json", reuseBaseline100)
+		code, stdout, stderr := runReuseCheck(t, baseline, candidate)
+		if code != exitOK || stderr != "" {
+			t.Fatalf("code=%d stderr=%s stdout=%s", code, stderr, stdout)
+		}
+		decision := decodeReuseTestJSON(t, stdout)
+		if !decision.OK || decision.Status != "compatible" {
+			t.Fatalf("unexpected decision: %+v", decision)
+		}
+		if decision.Dataset != "synthetic-area-counts" || decision.ConsumerVersion != version ||
+			decision.BaselineVersion != "1.0.0" || decision.CandidateVersion != "1.0.0" {
+			t.Fatalf("unexpected identity fields: %+v", decision)
+		}
+		if decision.BaselineSHA256 != reuseSHA256ForTest(reuseBaseline100) || decision.CandidateSHA256 != reuseSHA256ForTest(reuseBaseline100) {
+			t.Fatalf("unexpected digests: %+v", decision)
+		}
+		if len(decision.MissingRequired) != 0 || len(decision.TypeChanged) != 0 {
+			t.Fatalf("unexpected declaration failures: %+v", decision)
+		}
+		want := []map[string]any{{"area": "A", "count": json.Number("17")}}
+		if !reflect.DeepEqual(decision.Projection, want) {
+			t.Fatalf("projection=%#v want %#v", decision.Projection, want)
+		}
+	})
+
+	t.Run("A optional addition projects actual candidate values", func(t *testing.T) {
+		dir := t.TempDir()
+		baseline := writeReuseTestFile(t, dir, "baseline.json", reuseBaseline100)
+		candidateBody := reuseCandidate110 + "\n"
+		candidate := writeReuseTestFile(t, dir, "candidate.json", candidateBody)
+		code, stdout, stderr := runReuseCheck(t, baseline, candidate)
+		if code != exitOK || stderr != "" {
+			t.Fatalf("code=%d stderr=%s stdout=%s", code, stderr, stdout)
+		}
+		if strings.Contains(stdout, `"unit"`) || strings.Contains(stdout, "shops") {
+			t.Fatalf("projection leaked optional candidate field: %s", stdout)
+		}
+		decision := decodeReuseTestJSON(t, stdout)
+		if !decision.OK || decision.Status != "compatible" || decision.CandidateVersion != "1.1.0" {
+			t.Fatalf("unexpected decision: %+v", decision)
+		}
+		if decision.BaselineSHA256 != reuseSHA256ForTest(reuseBaseline100) || decision.CandidateSHA256 != reuseSHA256ForTest(candidateBody) {
+			t.Fatalf("digests do not cover raw file bytes: %+v", decision)
+		}
+		want := []map[string]any{{"area": "A", "count": json.Number("23")}}
+		if !reflect.DeepEqual(decision.Projection, want) {
+			t.Fatalf("projection=%#v want %#v", decision.Projection, want)
+		}
+	})
+
+	t.Run("multirow order and large integer precision", func(t *testing.T) {
+		dir := t.TempDir()
+		baselineBody := `{"dataset":"synthetic-area-counts","version":"1.0.0","required":{"area":"string","count":"integer"},"optional":{},"rows":[{"area":"Z","count":1}]}`
+		candidateBody := `{"dataset":"synthetic-area-counts","version":"1.2.0","required":{"area":"string","count":"integer","note":"string"},"optional":{"unit":"string"},"rows":[{"area":"A","count":9007199254740993,"note":"first","unit":"shops"},{"area":"B","count":-2,"note":"second"},{"area":"C","count":0,"note":"third","unit":"items"}]}`
+		baseline := writeReuseTestFile(t, dir, "baseline.json", baselineBody)
+		candidate := writeReuseTestFile(t, dir, "candidate.json", candidateBody)
+		code, stdout, stderr := runReuseCheck(t, baseline, candidate)
+		if code != exitOK || stderr != "" {
+			t.Fatalf("code=%d stderr=%s stdout=%s", code, stderr, stdout)
+		}
+		if !strings.Contains(stdout, `"count": 9007199254740993`) {
+			t.Fatalf("projection lost integer precision or candidate row order: %s", stdout)
+		}
+		decision := decodeReuseTestJSON(t, stdout)
+		want := []map[string]any{
+			{"area": "A", "count": json.Number("9007199254740993")},
+			{"area": "B", "count": json.Number("-2")},
+			{"area": "C", "count": json.Number("0")},
+		}
+		if !reflect.DeepEqual(decision.Projection, want) {
+			t.Fatalf("projection=%#v want %#v", decision.Projection, want)
+		}
+	})
+
+	t.Run("raw byte digests differ with formatting", func(t *testing.T) {
+		dir := t.TempDir()
+		baselineBody := "{\n  \"dataset\": \"synthetic-area-counts\",\n  \"version\": \"1.0.0\",\n  \"required\": {\"area\": \"string\", \"count\": \"integer\"},\n  \"optional\": {},\n  \"rows\": [{\"area\": \"A\", \"count\": 17}]\n}\n"
+		candidateBody := `{"dataset":"synthetic-area-counts","version":"1.0.0","required":{"area":"string","count":"integer"},"optional":{},"rows":[{"area":"A","count":17}]}`
+		if baselineBody == candidateBody {
+			t.Fatal("fixture formatting must differ")
+		}
+		baseline := writeReuseTestFile(t, dir, "baseline.json", baselineBody)
+		candidate := writeReuseTestFile(t, dir, "candidate.json", candidateBody)
+		code, stdout, stderr := runReuseCheck(t, baseline, candidate)
+		if code != exitOK || stderr != "" {
+			t.Fatalf("code=%d stderr=%s stdout=%s", code, stderr, stdout)
+		}
+		decision := decodeReuseTestJSON(t, stdout)
+		if decision.BaselineSHA256 != reuseSHA256ForTest(baselineBody) || decision.CandidateSHA256 != reuseSHA256ForTest(candidateBody) {
+			t.Fatalf("digests must hash exact raw bytes: %+v", decision)
+		}
+		if decision.BaselineSHA256 == decision.CandidateSHA256 {
+			t.Fatalf("expected different raw byte digests: %+v", decision)
+		}
+	})
+}
+
+func TestCatalogCheckReuseIncompatible(t *testing.T) {
+	cases := []struct {
+		name            string
+		baseline        string
+		candidate       string
+		missingRequired []string
+		typeChanged     []string
+	}{
+		{
+			name:            "B removed required declaration",
+			baseline:        reuseBaseline100,
+			candidate:       reuseCandidate200,
+			missingRequired: []string{"count"},
+			typeChanged:     []string{},
+		},
+		{
+			name:     "schema alone demo with intact row",
+			baseline: reuseBaseline100,
+			candidate: `{
+  "dataset": "synthetic-area-counts",
+  "version": "1.1.0",
+  "required": {"area": "string"},
+  "optional": {"count": "integer"},
+  "rows": [{"area": "A", "count": 17}]
+}`,
+			missingRequired: []string{"count"},
+			typeChanged:     []string{},
+		},
+		{
+			name:            "multiple missing sorted unique",
+			baseline:        `{"dataset":"synthetic-area-counts","version":"1.0.0","required":{"zeta":"string","alpha":"string","mid":"integer","beta":"string"},"optional":{},"rows":[{"zeta":"z","alpha":"a","mid":1,"beta":"b"}]}`,
+			candidate:       `{"dataset":"synthetic-area-counts","version":"1.1.0","required":{"alpha":"string","mid":"integer"},"optional":{"zeta":"string"},"rows":[{"alpha":"a","mid":1,"zeta":"z","beta":"b"}]}`,
+			missingRequired: []string{"beta", "zeta"},
+			typeChanged:     []string{},
+		},
+		{
+			name:            "type changed declaration",
+			baseline:        `{"dataset":"synthetic-area-counts","version":"1.0.0","required":{"area":"string","count":"integer"},"optional":{},"rows":[{"area":"A","count":17}]}`,
+			candidate:       `{"dataset":"synthetic-area-counts","version":"2.0.0","required":{"area":"string","count":"string"},"optional":{},"rows":[{"area":"A","count":"17"}]}`,
+			missingRequired: []string{},
+			typeChanged:     []string{"count"},
+		},
+		{
+			name:            "multiple type changed sorted",
+			baseline:        `{"dataset":"synthetic-area-counts","version":"1.0.0","required":{"c":"integer","a":"integer","b":"string"},"optional":{},"rows":[{"a":1,"b":"x","c":2}]}`,
+			candidate:       `{"dataset":"synthetic-area-counts","version":"2.0.0","required":{"c":"integer","a":"string","b":"integer"},"optional":{},"rows":[{"a":"1","b":2,"c":3}]}`,
+			missingRequired: []string{},
+			typeChanged:     []string{"a", "b"},
+		},
+		{
+			name:            "missing takes precedence over type changed",
+			baseline:        `{"dataset":"synthetic-area-counts","version":"1.0.0","required":{"area":"string","count":"integer"},"optional":{},"rows":[{"area":"A","count":17}]}`,
+			candidate:       `{"dataset":"synthetic-area-counts","version":"2.0.0","required":{"area":"integer"},"optional":{},"rows":[{"area":1}]}`,
+			missingRequired: []string{"count"},
+			typeChanged:     []string{},
+		},
+		{
+			name:            "declaration failure precedes invalid candidate rows",
+			baseline:        `{"dataset":"synthetic-area-counts","version":"1.0.0","required":{"area":"string","count":"integer"},"optional":{},"rows":[{"area":"A","count":17}]}`,
+			candidate:       `{"dataset":"synthetic-area-counts","version":"2.0.0","required":{"area":"string"},"optional":{},"rows":[{"area":null,"count":"not-an-integer"}]}`,
+			missingRequired: []string{"count"},
+			typeChanged:     []string{},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			baseline := writeReuseTestFile(t, dir, "baseline.json", tc.baseline)
+			candidate := writeReuseTestFile(t, dir, "candidate.json", tc.candidate)
+			code, stdout, stderr := runReuseCheck(t, baseline, candidate)
+			if code != exitIncompatible || stderr != "" {
+				t.Fatalf("code=%d stderr=%s stdout=%s", code, stderr, stdout)
+			}
+			rawMap := reuseDecisionMapForTest(t, stdout)
+			if _, ok := rawMap["projection"]; ok {
+				t.Fatalf("incompatible result returned projection: %s", stdout)
+			}
+			if _, ok := rawMap["missing_required"]; !ok {
+				t.Fatalf("missing_required field absent: %s", stdout)
+			}
+			if _, ok := rawMap["type_changed"]; !ok {
+				t.Fatalf("type_changed field absent: %s", stdout)
+			}
+			decision := decodeReuseTestJSON(t, stdout)
+			if decision.OK || decision.Status != "incompatible" {
+				t.Fatalf("unexpected status: %+v", decision)
+			}
+			if decision.Dataset != "synthetic-area-counts" || decision.ConsumerVersion != version {
+				t.Fatalf("unexpected identity: %+v", decision)
+			}
+			if decision.BaselineSHA256 != reuseSHA256ForTest(tc.baseline) || decision.CandidateSHA256 != reuseSHA256ForTest(tc.candidate) {
+				t.Fatalf("unexpected digests: %+v", decision)
+			}
+			if !reflect.DeepEqual(decision.MissingRequired, tc.missingRequired) {
+				t.Fatalf("missing_required=%#v want %#v", decision.MissingRequired, tc.missingRequired)
+			}
+			if !reflect.DeepEqual(decision.TypeChanged, tc.typeChanged) {
+				t.Fatalf("type_changed=%#v want %#v", decision.TypeChanged, tc.typeChanged)
+			}
+			if decision.Projection != nil {
+				t.Fatalf("projection must be absent: %+v", decision.Projection)
+			}
+		})
+	}
+}
+
+func TestCatalogCheckReuseRowValidationIsInputError(t *testing.T) {
+	cases := []struct {
+		name      string
+		baseline  string
+		candidate string
+	}{
+		{
+			name:      "row alone missing required",
+			baseline:  reuseBaseline100,
+			candidate: `{"dataset":"synthetic-area-counts","version":"1.1.0","required":{"area":"string","count":"integer"},"optional":{},"rows":[{"area":"A"}]}`,
+		},
+		{
+			name:      "row null required",
+			baseline:  reuseBaseline100,
+			candidate: `{"dataset":"synthetic-area-counts","version":"1.1.0","required":{"area":"string","count":"integer"},"optional":{},"rows":[{"area":"A","count":null}]}`,
+		},
+		{
+			name:      "row wrong required type string for integer",
+			baseline:  reuseBaseline100,
+			candidate: `{"dataset":"synthetic-area-counts","version":"1.1.0","required":{"area":"string","count":"integer"},"optional":{},"rows":[{"area":"A","count":"17"}]}`,
+		},
+		{
+			name:      "row wrong required type integer for string",
+			baseline:  reuseBaseline100,
+			candidate: `{"dataset":"synthetic-area-counts","version":"1.1.0","required":{"area":"string","count":"integer"},"optional":{},"rows":[{"area":7,"count":17}]}`,
+		},
+		{
+			name:      "row float lexical integer rejected without coercion",
+			baseline:  reuseBaseline100,
+			candidate: `{"dataset":"synthetic-area-counts","version":"1.1.0","required":{"area":"string","count":"integer"},"optional":{},"rows":[{"area":"A","count":17.0}]}`,
+		},
+		{
+			name:      "row exponent lexical integer rejected without coercion",
+			baseline:  reuseBaseline100,
+			candidate: `{"dataset":"synthetic-area-counts","version":"1.1.0","required":{"area":"string","count":"integer"},"optional":{},"rows":[{"area":"A","count":1e3}]}`,
+		},
+		{
+			name:      "row boolean wrong type",
+			baseline:  reuseBaseline100,
+			candidate: `{"dataset":"synthetic-area-counts","version":"1.1.0","required":{"area":"string","count":"integer"},"optional":{},"rows":[{"area":"A","count":true}]}`,
+		},
+		{
+			name:      "row undeclared field",
+			baseline:  reuseBaseline100,
+			candidate: `{"dataset":"synthetic-area-counts","version":"1.1.0","required":{"area":"string","count":"integer"},"optional":{"unit":"string"},"rows":[{"area":"A","count":17,"unit":"shops","extra":"x"}]}`,
+		},
+		{
+			name:      "row optional null",
+			baseline:  reuseBaseline100,
+			candidate: `{"dataset":"synthetic-area-counts","version":"1.1.0","required":{"area":"string","count":"integer"},"optional":{"unit":"string"},"rows":[{"area":"A","count":17,"unit":null}]}`,
+		},
+		{
+			name:      "row optional wrong type",
+			baseline:  reuseBaseline100,
+			candidate: `{"dataset":"synthetic-area-counts","version":"1.1.0","required":{"area":"string","count":"integer"},"optional":{"unit":"string"},"rows":[{"area":"A","count":17,"unit":3}]}`,
+		},
+		{
+			name:      "candidate extra required field missing in row",
+			baseline:  reuseBaseline100,
+			candidate: `{"dataset":"synthetic-area-counts","version":"1.1.0","required":{"area":"string","count":"integer","note":"string"},"optional":{},"rows":[{"area":"A","count":17}]}`,
+		},
+		{
+			name:      "empty row object",
+			baseline:  reuseBaseline100,
+			candidate: `{"dataset":"synthetic-area-counts","version":"1.1.0","required":{"area":"string","count":"integer"},"optional":{},"rows":[{}]}`,
+		},
+		{
+			name:      "baseline row missing required",
+			baseline:  `{"dataset":"synthetic-area-counts","version":"1.0.0","required":{"area":"string","count":"integer"},"optional":{},"rows":[{"area":"A"}]}`,
+			candidate: reuseBaseline100,
+		},
+		{
+			name:      "baseline row null required",
+			baseline:  `{"dataset":"synthetic-area-counts","version":"1.0.0","required":{"area":"string","count":"integer"},"optional":{},"rows":[{"area":"A","count":null}]}`,
+			candidate: reuseBaseline100,
+		},
+		{
+			name:      "baseline row wrong type",
+			baseline:  `{"dataset":"synthetic-area-counts","version":"1.0.0","required":{"area":"string","count":"integer"},"optional":{},"rows":[{"area":"A","count":"17"}]}`,
+			candidate: reuseBaseline100,
+		},
+		{
+			name:      "baseline row undeclared field",
+			baseline:  `{"dataset":"synthetic-area-counts","version":"1.0.0","required":{"area":"string","count":"integer"},"optional":{},"rows":[{"area":"A","count":17,"extra":"x"}]}`,
+			candidate: reuseBaseline100,
+		},
+		{
+			name:      "baseline optional null",
+			baseline:  `{"dataset":"synthetic-area-counts","version":"1.0.0","required":{"area":"string"},"optional":{"count":"integer"},"rows":[{"area":"A","count":null}]}`,
+			candidate: `{"dataset":"synthetic-area-counts","version":"1.1.0","required":{"area":"string"},"optional":{"count":"integer"},"rows":[{"area":"A","count":17}]}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			baseline := writeReuseTestFile(t, dir, "baseline.json", tc.baseline)
+			candidate := writeReuseTestFile(t, dir, "candidate.json", tc.candidate)
+			code, stdout, stderr := runReuseCheck(t, baseline, candidate)
+			if code != exitRequest || stderr != "" {
+				t.Fatalf("code=%d stderr=%s stdout=%s", code, stderr, stdout)
+			}
+			raw := reuseDecisionMapForTest(t, stdout)
+			if raw["ok"] != false || raw["error"] != "invalid_input" {
+				t.Fatalf("unexpected input error envelope: %s", stdout)
+			}
+			if _, ok := raw["status"]; ok {
+				t.Fatalf("row validation must not return an incompatibility decision: %s", stdout)
+			}
+			if _, ok := raw["projection"]; ok {
+				t.Fatalf("input error must not return projection: %s", stdout)
+			}
+		})
+	}
+}
+
+func TestCatalogCheckReuseMalformedInputs(t *testing.T) {
+	cases := []struct {
+		name      string
+		baseline  string
+		candidate string
+	}{
+		{"malformed baseline JSON", `{`, reuseBaseline100},
+		{"malformed candidate JSON", reuseBaseline100, `{"dataset":`},
+		{"empty baseline", ``, reuseBaseline100},
+		{"empty candidate", reuseBaseline100, ``},
+		{"non-object top-level", `[]`, reuseBaseline100},
+		{"trailing JSON", reuseBaseline100 + ` {}`, reuseBaseline100},
+		{"duplicate top-level key", strings.Replace(reuseBaseline100, `"version": "1.0.0",`, `"version": "1.0.0", "version": "1.0.1",`, 1), reuseBaseline100},
+		{"duplicate required key", strings.Replace(reuseBaseline100, `"area": "string"`, `"area": "string", "area": "integer"`, 1), reuseBaseline100},
+		{"duplicate row key", reuseBaseline100, strings.Replace(reuseBaseline100, `"area": "A"`, `"area": "A", "area": "B"`, 1)},
+		{"extra top-level field", reuseBaseline100, strings.Replace(reuseBaseline100, `"rows":`, `"extra": true, "rows":`, 1)},
+		{"missing rows field", reuseBaseline100, `{"dataset":"synthetic-area-counts","version":"1.1.0","required":{"area":"string"},"optional":{}}`},
+		{"missing required field in file", `{"dataset":"synthetic-area-counts","version":"1.0.0","optional":{},"rows":[{"area":"A"}]}`, reuseBaseline100},
+		{"empty rows baseline", strings.Replace(reuseBaseline100, `[{"area": "A", "count": 17}]`, `[]`, 1), reuseBaseline100},
+		{"empty rows candidate", reuseBaseline100, strings.Replace(reuseBaseline100, `[{"area": "A", "count": 17}]`, `[]`, 1)},
+		{"row not object", reuseBaseline100, `{"dataset":"synthetic-area-counts","version":"1.1.0","required":{"area":"string"},"optional":{},"rows":["A"]}`},
+		{"empty required map baseline", `{"dataset":"synthetic-area-counts","version":"1.0.0","required":{},"optional":{},"rows":[{"area":"A"}]}`, reuseBaseline100},
+		{"empty required map candidate", reuseBaseline100, `{"dataset":"synthetic-area-counts","version":"1.1.0","required":{},"optional":{},"rows":[{"area":"A","count":17}]}`},
+		{"required not object", `{"dataset":"synthetic-area-counts","version":"1.0.0","required":["area"],"optional":{},"rows":[{"area":"A"}]}`, reuseBaseline100},
+		{"unsupported declared type number", `{"dataset":"synthetic-area-counts","version":"1.0.0","required":{"count":"number"},"optional":{},"rows":[{"count":17}]}`, reuseBaseline100},
+		{"unsupported declared type boolean", reuseBaseline100, `{"dataset":"synthetic-area-counts","version":"1.1.0","required":{"area":"string","count":"integer"},"optional":{"unit":"boolean"},"rows":[{"area":"A","count":17}]}`},
+		{"empty field name in required", `{"dataset":"synthetic-area-counts","version":"1.0.0","required":{"":"string"},"optional":{},"rows":[{"": "A"}]}`, reuseBaseline100},
+		{"empty field name in optional", `{"dataset":"synthetic-area-counts","version":"1.0.0","required":{"area":"string"},"optional":{"":"string"},"rows":[{"area":"A"}]}`, reuseBaseline100},
+		{"overlapping required optional", `{"dataset":"synthetic-area-counts","version":"1.0.0","required":{"area":"string"},"optional":{"area":"string"},"rows":[{"area":"A"}]}`, reuseBaseline100},
+		{"dataset mismatch", reuseBaseline100, `{"dataset":"other-dataset","version":"1.1.0","required":{"area":"string","count":"integer"},"optional":{},"rows":[{"area":"A","count":17}]}`},
+		{"invalid dataset pattern", `{"dataset":"Synthetic_Area","version":"1.0.0","required":{"area":"string"},"optional":{},"rows":[{"area":"A"}]}`, reuseBaseline100},
+		{"invalid version pattern", `{"dataset":"synthetic-area-counts","version":"1.0","required":{"area":"string"},"optional":{},"rows":[{"area":"A"}]}`, reuseBaseline100},
+		{"invalid UTF-8", "{\"dataset\":\"synthetic-area-counts\",\"version\":\"1.0.0\",\"required\":{\"area\":\"string\"},\"optional\":{},\"rows\":[{\"area\":\"\xff\"}]}", reuseBaseline100},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			baseline := writeReuseTestFile(t, dir, "baseline.json", tc.baseline)
+			candidate := writeReuseTestFile(t, dir, "candidate.json", tc.candidate)
+			code, stdout, stderr := runReuseCheck(t, baseline, candidate)
+			if code != exitRequest || stderr != "" {
+				t.Fatalf("code=%d stderr=%s stdout=%s", code, stderr, stdout)
+			}
+			raw := reuseDecisionMapForTest(t, stdout)
+			if raw["ok"] != false || raw["error"] != "invalid_input" {
+				t.Fatalf("unexpected invalid input envelope: %s", stdout)
+			}
+			if _, ok := raw["status"]; ok {
+				t.Fatalf("malformed input must not return a decision: %s", stdout)
+			}
+		})
+	}
+
+	t.Run("missing file", func(t *testing.T) {
+		dir := t.TempDir()
+		baseline := writeReuseTestFile(t, dir, "baseline.json", reuseBaseline100)
+		code, stdout, stderr := runReuseCheck(t, baseline, filepath.Join(dir, "absent.json"))
+		if code != exitRequest || stderr != "" {
+			t.Fatalf("code=%d stderr=%s stdout=%s", code, stderr, stdout)
+		}
+		raw := reuseDecisionMapForTest(t, stdout)
+		if raw["ok"] != false || raw["error"] != "invalid_input" {
+			t.Fatalf("unexpected missing file envelope: %s", stdout)
+		}
+	})
+
+	t.Run("directory input", func(t *testing.T) {
+		dir := t.TempDir()
+		code, stdout, stderr := runReuseCheck(t, dir, dir)
+		if code != exitRequest || stderr != "" {
+			t.Fatalf("code=%d stderr=%s stdout=%s", code, stderr, stdout)
+		}
+	})
+
+	t.Run("duplicate json object key inside baseline rows is rejected even with identical values", func(t *testing.T) {
+		dir := t.TempDir()
+		baseline := writeReuseTestFile(t, dir, "baseline.json", `{"dataset":"synthetic-area-counts","version":"1.0.0","required":{"area":"string"},"optional":{},"rows":[{"area":"A","area":"A"}]}`)
+		candidate := writeReuseTestFile(t, dir, "candidate.json", `{"dataset":"synthetic-area-counts","version":"1.0.0","required":{"area":"string"},"optional":{},"rows":[{"area":"A"}]}`)
+		code, stdout, stderr := runReuseCheck(t, baseline, candidate)
+		if code != exitRequest || stderr != "" || !strings.Contains(stdout, "duplicate") {
+			t.Fatalf("code=%d stderr=%s stdout=%s", code, stderr, stdout)
+		}
+	})
+}
+
+func TestCatalogCheckReuseUsageAndHelp(t *testing.T) {
+	t.Run("usage errors exit 1", func(t *testing.T) {
+		dir := t.TempDir()
+		baseline := writeReuseTestFile(t, dir, "baseline.json", reuseBaseline100)
+		candidate := writeReuseTestFile(t, dir, "candidate.json", reuseCandidate110)
+		cases := [][]string{
+			{"catalog", "check-reuse"},
+			{"catalog", "check-reuse", "--baseline", baseline},
+			{"catalog", "check-reuse", "--candidate", candidate},
+			{"catalog", "check-reuse", "--baseline", baseline, "--candidate", candidate, "extra"},
+			{"catalog", "check-reuse", "--baseline", baseline, "--baseline", baseline, "--candidate", candidate},
+			{"catalog", "check-reuse", "--baseline", "--candidate", candidate},
+			{"catalog", "check-reuse", "--baseline", baseline, "--candidate"},
+			{"catalog", "check-reuse", "--baseline", baseline, "--candidate", candidate, "--unknown"},
+		}
+		for _, args := range cases {
+			code, stdout, stderr := runTest(args, fakeEnv{}, nil)
+			if code != exitUsage || stdout != "" || !strings.Contains(stderr, "check-reuse") {
+				t.Fatalf("args=%v code=%d stdout=%q stderr=%q", args, code, stdout, stderr)
+			}
+		}
+	})
+
+	t.Run("help catalog check-reuse and help all", func(t *testing.T) {
+		for _, args := range [][]string{{"help", "catalog", "check-reuse"}, {"catalog", "check-reuse", "--help"}} {
+			code, stdout, stderr := runTest(args, fakeEnv{}, nil)
+			if code != exitOK || stderr != "" {
+				t.Fatalf("args=%v code=%d stderr=%s", args, code, stderr)
+			}
+			for _, want := range []string{"datapan catalog check-reuse --baseline FILE --candidate FILE [--json]", "missing_required", "type_changed"} {
+				if !strings.Contains(stdout, want) {
+					t.Fatalf("args=%v missing %q in help:\n%s", args, want, stdout)
+				}
+			}
+		}
+		code, stdout, stderr := runTest([]string{"help", "all"}, fakeEnv{}, nil)
+		if code != exitOK || stderr != "" || !strings.Contains(stdout, "datapan catalog check-reuse --baseline FILE --candidate FILE [--json]") {
+			t.Fatalf("code=%d stderr=%s missing check-reuse in help all", code, stderr)
+		}
+	})
+}
