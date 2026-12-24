@@ -779,3 +779,190 @@ func TestCatalogCheckReuseHumanEscapesUnsafeFieldNames(t *testing.T) {
 		t.Fatalf("expected escaped field names in human output: %q", stdout)
 	}
 }
+
+func TestCatalogCheckReuseIgnoresRegistryEnvironment(t *testing.T) {
+	dir := t.TempDir()
+	baseline := writeReuseTestFile(t, dir, "baseline.json", reuseBaseline100)
+	candidate := writeReuseTestFile(t, dir, "candidate.json", reuseCandidate110)
+	missingRegistry := filepath.Join(dir, "missing-registry.json")
+	env := fakeEnv{"DATAPAN_REGISTRY_PATH": missingRegistry}
+
+	cases := []struct {
+		name string
+		args []string
+		json bool
+	}{
+		{"json at end", []string{"catalog", "check-reuse", "--baseline", baseline, "--candidate", candidate, "--json"}, true},
+		{"json before command", []string{"--json", "catalog", "check-reuse", "--baseline", baseline, "--candidate", candidate}, true},
+		{"json after catalog", []string{"catalog", "--json", "check-reuse", "--baseline", baseline, "--candidate", candidate}, true},
+		{"human output", []string{"catalog", "check-reuse", "--baseline", baseline, "--candidate", candidate}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, stdout, stderr := runTest(tc.args, env, nil)
+			if code != exitOK || stderr != "" {
+				t.Fatalf("code=%d stderr=%q stdout=%q", code, stderr, stdout)
+			}
+			if tc.json {
+				decision := decodeReuseTestJSON(t, stdout)
+				if !decision.OK || decision.Status != "compatible" {
+					t.Fatalf("unexpected decision: %+v", decision)
+				}
+				return
+			}
+			if !strings.Contains(stdout, "Reuse check: compatible") {
+				t.Fatalf("unexpected human output: %q", stdout)
+			}
+		})
+	}
+	if _, err := os.Stat(missingRegistry); !os.IsNotExist(err) {
+		t.Fatalf("check-reuse touched DATAPAN_REGISTRY_PATH: %v", err)
+	}
+
+	t.Run("other commands still load registry", func(t *testing.T) {
+		code, stdout, stderr := runTest([]string{"search", "A", "--json"}, env, nil)
+		if code != exitUsage || stdout != "" || !strings.Contains(stderr, "failed to load registry") {
+			t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+	})
+}
+
+func TestCatalogCheckReuseHelpIgnoresRegistryEnvironment(t *testing.T) {
+	missingRegistry := filepath.Join(t.TempDir(), "missing-registry.json")
+	env := fakeEnv{"DATAPAN_REGISTRY_PATH": missingRegistry}
+	for _, args := range [][]string{
+		{"help", "catalog", "check-reuse"},
+		{"catalog", "check-reuse", "--help"},
+		{"catalog", "--help", "check-reuse"},
+	} {
+		code, stdout, stderr := runTest(args, env, nil)
+		if code != exitOK || stderr != "" {
+			t.Fatalf("args=%v code=%d stderr=%q stdout=%q", args, code, stderr, stdout)
+		}
+		for _, want := range []string{"datapan catalog check-reuse --baseline FILE --candidate FILE [--json]", "missing_required", "type_changed"} {
+			if !strings.Contains(stdout, want) {
+				t.Fatalf("args=%v missing %q in help:\n%s", args, want, stdout)
+			}
+		}
+	}
+}
+
+func TestCatalogCheckReuseIgnoresDotEnv(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("DATAPAN_REGISTRY_PATH", "")
+	if err := os.Unsetenv("DATAPAN_REGISTRY_PATH"); err != nil {
+		t.Fatal(err)
+	}
+	missingRegistry := filepath.Join(dir, "missing-registry.json")
+	if err := os.WriteFile(".env", []byte("DATAPAN_REGISTRY_PATH="+missingRegistry+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	baseline := writeReuseTestFile(t, dir, "baseline.json", reuseBaseline100)
+	candidate := writeReuseTestFile(t, dir, "candidate.json", reuseCandidate110)
+
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"catalog", "check-reuse", "--baseline", baseline, "--candidate", candidate, "--json"}, &stdout, &stderr, RealEnv{}, nil)
+	if code != exitOK || stderr.Len() != 0 {
+		t.Fatalf("code=%d stderr=%q stdout=%q", code, stderr.String(), stdout.String())
+	}
+	decision := decodeReuseTestJSON(t, stdout.String())
+	if !decision.OK || decision.Status != "compatible" {
+		t.Fatalf("unexpected decision: %+v", decision)
+	}
+	if _, err := os.Stat(missingRegistry); !os.IsNotExist(err) {
+		t.Fatalf("check-reuse touched dotenv registry path: %v", err)
+	}
+}
+
+func TestCatalogCheckReuseDoesNotRecoverRegistryInstallTransaction(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.MkdirAll(".datapan", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	transaction := []byte(`{"schema_version":"datapan.registry-install-transaction.v1"`)
+	transactionPath := filepath.Join(dir, ".datapan", "registry-install.transaction.json")
+	if err := os.WriteFile(transactionPath, transaction, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	baseline := writeReuseTestFile(t, dir, "baseline.json", reuseBaseline100)
+	candidate := writeReuseTestFile(t, dir, "candidate.json", reuseCandidate110)
+	missingRegistry := filepath.Join(dir, "missing-registry.json")
+	env := fakeEnv{"DATAPAN_REGISTRY_PATH": missingRegistry}
+
+	code, stdout, stderr := runTest([]string{"catalog", "check-reuse", "--baseline", baseline, "--candidate", candidate, "--json"}, env, nil)
+	if code != exitOK || stderr != "" {
+		t.Fatalf("code=%d stderr=%q stdout=%q", code, stderr, stdout)
+	}
+	decision := decodeReuseTestJSON(t, stdout)
+	if !decision.OK || decision.Status != "compatible" {
+		t.Fatalf("unexpected decision: %+v", decision)
+	}
+	after, err := os.ReadFile(transactionPath)
+	if err != nil || !bytes.Equal(after, transaction) {
+		t.Fatalf("install transaction was modified: err=%v body=%q", err, after)
+	}
+}
+
+func reuseCandidateWithNestedContainers(t *testing.T, containers int, scalarTail bool) string {
+	t.Helper()
+	nestedArrays := containers - 3 // root object, rows array, row object
+	if nestedArrays < 1 {
+		t.Fatalf("container count %d must exceed the three structural containers", containers)
+	}
+	var value strings.Builder
+	for i := 0; i < nestedArrays; i++ {
+		value.WriteByte('[')
+	}
+	if scalarTail {
+		value.WriteString(`"A"`)
+	}
+	for i := 0; i < nestedArrays; i++ {
+		value.WriteByte(']')
+	}
+	return fmt.Sprintf(`{"dataset":"synthetic-area-counts","version":"2.0.0","required":{"area":"string"},"optional":{},"rows":[{"area":%s}]}`, value.String())
+}
+
+func TestCatalogCheckReuseContainerDepthLimit(t *testing.T) {
+	cases := []struct {
+		name       string
+		containers int
+		scalarTail bool
+		wantCode   int
+	}{
+		{"16 containers ending empty array", 16, false, exitIncompatible},
+		{"16 containers scalar at depth 16", 16, true, exitIncompatible},
+		{"17 containers ending empty array rejected", 17, false, exitRequest},
+		{"17 containers ending nonempty array rejected", 17, true, exitRequest},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			baseline := writeReuseTestFile(t, dir, "baseline.json", reuseBaseline100)
+			candidate := writeReuseTestFile(t, dir, "candidate.json", reuseCandidateWithNestedContainers(t, tc.containers, tc.scalarTail))
+			code, stdout, stderr := runReuseCheck(t, baseline, candidate)
+			if code != tc.wantCode || stderr != "" {
+				t.Fatalf("code=%d want=%d stderr=%q stdout=%s", code, tc.wantCode, stderr, stdout)
+			}
+			raw := reuseDecisionMapForTest(t, stdout)
+			if tc.wantCode == exitRequest {
+				if raw["ok"] != false || raw["error"] != "invalid_input" {
+					t.Fatalf("unexpected invalid input envelope: %s", stdout)
+				}
+				if _, ok := raw["status"]; ok {
+					t.Fatalf("over-depth input must not return a decision: %s", stdout)
+				}
+				message, _ := raw["message"].(string)
+				if !strings.Contains(message, "nesting exceeds limit") {
+					t.Fatalf("expected nesting limit diagnostic, got %q", message)
+				}
+				return
+			}
+			decision := decodeReuseTestJSON(t, stdout)
+			if decision.OK || decision.Status != "incompatible" || !reflect.DeepEqual(decision.MissingRequired, []string{"count"}) {
+				t.Fatalf("unexpected decision: %+v", decision)
+			}
+		})
+	}
+}

@@ -181,6 +181,10 @@ func Run(args []string, stdout, stderr io.Writer, env Env, httpClient HTTPClient
 		a := app{stdout: stdout, stderr: stderr, env: env, http: httpClient}
 		return a.healthStaticObserve(args[1:])
 	}
+	if isStandaloneCatalogCheckReuse(rotationArgs) {
+		a := app{args: args, stdout: stdout, stderr: stderr, env: env, http: httpClient, reg: datago.DefaultRegistry()}
+		return a.run()
+	}
 	env = maybeLoadDotEnv(env)
 	installRecovered := false
 	planModeRequested := hasAnyArg(args, "--health-plan-index", "--health-source-id")
@@ -309,6 +313,22 @@ func shouldLoadDefaultRegistry(args []string) bool {
 	default:
 		return false
 	}
+}
+
+func isStandaloneCatalogCheckReuse(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	if args[0] == "help" {
+		return len(args) > 1 && helpKey(args[1:]) == "catalog check-reuse"
+	}
+	if args[0] != "catalog" {
+		return false
+	}
+	if hasHelpArg(args[1:], "-h", "--help") {
+		return helpKey(args) == "catalog check-reuse"
+	}
+	return len(args) >= 2 && args[1] == "check-reuse"
 }
 
 func isHelpInvocation(args []string) bool {

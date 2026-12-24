@@ -487,9 +487,6 @@ func reuseHex4(data []byte) (int, bool) {
 }
 
 func decodeReuseJSONValue(decoder *json.Decoder, depth int, budget *reuseJSONBudget) (any, error) {
-	if depth > reuseJSONMaxDepth {
-		return nil, errReuseJSONDepth
-	}
 	if err := budget.spend(); err != nil {
 		return nil, err
 	}
@@ -500,6 +497,12 @@ func decodeReuseJSONValue(decoder *json.Decoder, depth int, budget *reuseJSONBud
 	delim, ok := token.(json.Delim)
 	if !ok {
 		return token, nil
+	}
+	// depth counts containers enclosing this value: the root container is
+	// depth 0, a scalar may appear at depth reuseJSONMaxDepth, and a container
+	// at that depth would exceed the limit whether empty or not.
+	if depth >= reuseJSONMaxDepth {
+		return nil, errReuseJSONDepth
 	}
 	switch delim {
 	case '{':

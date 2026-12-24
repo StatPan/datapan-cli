@@ -402,10 +402,12 @@ combined with `--output -`.
 
 `datapan catalog check-reuse --baseline FILE --candidate FILE --json` tests
 whether a consumer can still query the baseline's required fields. Supply two
-local Registry reuse files, not normalized catalogs or an index. Each contains
-`dataset`, `version`, `required` and `optional` field-to-type maps, and `rows`
-(a nonempty array of objects). Each UTF-8 JSON file is limited to 16 MiB,
-16 levels of nesting and 65,536 nodes (keys, values and containers).
+local Registry reuse files, not normalized catalogs or an index. This command
+neither loads nor recovers an installed Registry. It ignores `DATAPAN_REGISTRY_PATH`.
+Each file contains `dataset`, `version`, `required` and `optional` field-to-type
+maps, and `rows` (a nonempty array of objects). Each UTF-8 JSON file is limited
+to 16 MiB, 16 nested containers (including the root and empty containers) and
+65,536 nodes (keys, values and containers).
 Exceeding a limit or failing to write the result returns exit 4.
 Use exactly these five keys. Duplicate keys, unpaired surrogate escapes and
 trailing data are invalid. Dataset IDs match `^[a-z][a-z0-9-]*$`; versions
