@@ -78,18 +78,18 @@ func (b *reuseJSONBudget) spend() error {
 
 func (a app) catalogCheckReuse(args []string, jsonOut bool) int {
 	if reuseFlagCount(args, "--baseline") != 1 || reuseFlagCount(args, "--candidate") != 1 {
-		return a.fail(exitUsage, "%s", reuseCheckUsage)
+		return a.reuseUsageFailure(jsonOut, "%s", reuseCheckUsage)
 	}
 	baselinePath, args, err := consumeString(args, "--baseline", "")
 	if err != nil {
-		return a.fail(exitUsage, "%v\n%s", err, reuseCheckUsage)
+		return a.reuseUsageFailure(jsonOut, "%v\n%s", err, reuseCheckUsage)
 	}
 	candidatePath, args, err := consumeString(args, "--candidate", "")
 	if err != nil {
-		return a.fail(exitUsage, "%v\n%s", err, reuseCheckUsage)
+		return a.reuseUsageFailure(jsonOut, "%v\n%s", err, reuseCheckUsage)
 	}
 	if baselinePath == "" || candidatePath == "" || len(args) != 0 {
-		return a.fail(exitUsage, "%s", reuseCheckUsage)
+		return a.reuseUsageFailure(jsonOut, "%s", reuseCheckUsage)
 	}
 
 	baselineData, err := readBoundedFile(baselinePath, reuseInputMaxBytes)
@@ -174,6 +174,20 @@ func reuseFlagCount(args []string, name string) int {
 		}
 	}
 	return count
+}
+
+func (a app) reuseUsageFailure(jsonOut bool, format string, args ...any) int {
+	if jsonOut {
+		if code := a.writeJSON(map[string]any{
+			"ok":      false,
+			"error":   "usage_error",
+			"message": reuseCheckUsage,
+		}); code != exitOK {
+			return code
+		}
+		return exitUsage
+	}
+	return a.fail(exitUsage, format, args...)
 }
 
 func (a app) reuseInvalidInput(jsonOut bool, message string) int {

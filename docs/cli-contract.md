@@ -407,9 +407,8 @@ neither loads nor recovers an installed Registry. It ignores `DATAPAN_REGISTRY_P
 Each file contains `dataset`, `version`, `required` and `optional` field-to-type
 maps, and `rows` (a nonempty array of objects). Each UTF-8 JSON file is limited
 to 16 MiB, 16 nested containers (including the root and empty containers) and
-65,536 nodes (keys, values and containers).
-Exceeding a limit or failing to write the result returns exit 4.
-Use exactly these five keys. Duplicate keys, unpaired surrogate escapes and
+65,536 nodes (keys, values and containers). Exceeding a limit returns exit 4.
+Use exactly the five input keys listed above. Duplicate keys, unpaired surrogate escapes and
 trailing data are invalid. Dataset IDs match `^[a-z][a-z0-9-]*$`; versions
 have three dot-separated decimal components. Field names are nonempty and
 case-sensitive. The required map must be nonempty and disjoint from optional.
@@ -440,6 +439,12 @@ cover raw file bytes. Compare them with the pinned Registry index separately;
 the CLI does not authenticate files, contact a provider or establish that an
 external integration succeeded. Invalid input or a dataset mismatch (exit 4)
 is not an incompatibility decision.
+
+With `--json`, usage errors return exit 1 and one JSON object on stdout with
+`ok: false`, `error: "usage_error"` and `message`. If the output writer reports
+an error, the command returns exit 4. On Unix, a closed stdout pipe can instead
+terminate the process with `SIGPIPE` (Bash status 141 on Linux) before the
+command can return an exit code.
 
 `datapan catalog audit --registry PATH --json` reports catalog quality and
 coverage gaps. The response includes counts for specs, operations, callable

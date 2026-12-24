@@ -545,6 +545,102 @@ func TestCatalogCheckReuseUsageAndHelp(t *testing.T) {
 	})
 }
 
+func TestCatalogCheckReuseJSONUsageErrors(t *testing.T) {
+	dir := t.TempDir()
+	baseline := writeReuseTestFile(t, dir, "baseline.json", reuseBaseline100)
+	candidate := writeReuseTestFile(t, dir, "candidate.json", reuseCandidate110)
+	const marker = "SYNTHETIC_USAGE_ARGUMENT_MARKER"
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"missing both fields", []string{"catalog", "check-reuse", "--json"}},
+		{"missing baseline", []string{"catalog", "check-reuse", "--candidate", candidate, "--json"}},
+		{"missing candidate", []string{"catalog", "check-reuse", "--baseline", baseline, "--json"}},
+		{"duplicate baseline", []string{"catalog", "check-reuse", "--baseline", baseline, "--baseline", baseline, "--candidate", candidate, "--json"}},
+		{"duplicate candidate", []string{"catalog", "check-reuse", "--baseline", baseline, "--candidate", candidate, "--candidate", candidate, "--json"}},
+		{"duplicate value does not echo marker", []string{"catalog", "check-reuse", "--baseline", marker, "--baseline", baseline, "--candidate", candidate, "--json"}},
+		{"extra argument", []string{"catalog", "check-reuse", "--baseline", baseline, "--candidate", candidate, marker, "--json"}},
+		{"unknown option", []string{"catalog", "check-reuse", "--baseline", baseline, "--candidate", candidate, "--unknown", marker, "--json"}},
+		{"empty baseline value", []string{"catalog", "check-reuse", "--baseline", "", "--candidate", candidate, "--json"}},
+		{"empty candidate inline", []string{"catalog", "check-reuse", "--baseline", baseline, "--candidate=", "--json"}},
+		{"baseline no value before json", []string{"catalog", "check-reuse", "--candidate", candidate, "--baseline", "--json"}},
+		{"candidate no value before json", []string{"catalog", "check-reuse", "--baseline", baseline, "--candidate", "--json"}},
+		{"baseline consumes candidate flag", []string{"catalog", "check-reuse", "--baseline", "--candidate", candidate, "--json"}},
+		{"json before command", []string{"--json", "catalog", "check-reuse"}},
+		{"json after catalog", []string{"catalog", "--json", "check-reuse"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, stdout, stderr := runTest(tc.args, fakeEnv{}, nil)
+			if code != exitUsage || stderr != "" {
+				t.Fatalf("args=%v code=%d stdout=%q stderr=%q", tc.args, code, stdout, stderr)
+			}
+			if strings.Contains(stdout, marker) || strings.Contains(stderr, marker) {
+				t.Fatalf("usage error echoed caller argument: stdout=%q stderr=%q", stdout, stderr)
+			}
+			var raw map[string]any
+			if err := json.Unmarshal([]byte(stdout), &raw); err != nil {
+				t.Fatalf("stdout is not exactly one JSON object: %v\n%s", err, stdout)
+			}
+			if len(raw) != 3 || raw["ok"] != false || raw["error"] != "usage_error" || raw["message"] != reuseCheckUsage {
+				t.Fatalf("unexpected usage error JSON: %#v", raw)
+			}
+		})
+	}
+}
+
+func TestCatalogCheckReuseJSONUsageWriteFailureReturns4(t *testing.T) {
+	full, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
+	if err != nil {
+		t.Skipf("/dev/full unavailable: %v", err)
+	}
+	defer full.Close()
+	dir := t.TempDir()
+	baseline := writeReuseTestFile(t, dir, "baseline.json", reuseBaseline100)
+	candidate := writeReuseTestFile(t, dir, "candidate.json", reuseCandidate110)
+	for _, args := range [][]string{
+		{"catalog", "check-reuse", "--json"},
+		{"catalog", "check-reuse", "--baseline", baseline, "--candidate", candidate, "extra", "--json"},
+		{"catalog", "check-reuse", "--baseline", baseline, "--baseline", baseline, "--candidate", candidate, "--json"},
+	} {
+		var stderr bytes.Buffer
+		code := Run(args, full, &stderr, fakeEnv{}, nil)
+		if code != exitRequest {
+			t.Fatalf("args=%v code=%d want=%d stderr=%s", args, code, exitRequest, stderr.String())
+		}
+	}
+}
+
+func TestCatalogCheckReuseHumanUsagePreserved(t *testing.T) {
+	dir := t.TempDir()
+	baseline := writeReuseTestFile(t, dir, "baseline.json", reuseBaseline100)
+	candidate := writeReuseTestFile(t, dir, "candidate.json", reuseCandidate110)
+	const marker = "SYNTHETIC_HUMAN_USAGE_MARKER"
+	cases := []struct {
+		name   string
+		args   []string
+		stderr string
+	}{
+		{"missing value keeps diagnostic", []string{"catalog", "check-reuse", "--baseline", baseline, "--candidate"}, "--candidate requires a value\n" + reuseCheckUsage + "\n"},
+		{"missing both fields", []string{"catalog", "check-reuse"}, reuseCheckUsage + "\n"},
+		{"duplicate flag", []string{"catalog", "check-reuse", "--baseline", baseline, "--baseline", baseline, "--candidate", candidate}, reuseCheckUsage + "\n"},
+		{"extra argument", []string{"catalog", "check-reuse", "--baseline", baseline, "--candidate", candidate, marker}, reuseCheckUsage + "\n"},
+		{"empty value", []string{"catalog", "check-reuse", "--baseline", "", "--candidate", candidate}, reuseCheckUsage + "\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, stdout, stderr := runTest(tc.args, fakeEnv{}, nil)
+			if code != exitUsage || stdout != "" || stderr != tc.stderr {
+				t.Fatalf("args=%v code=%d stdout=%q stderr=%q want stderr=%q", tc.args, code, stdout, stderr, tc.stderr)
+			}
+			if strings.Contains(stdout, marker) || strings.Contains(stderr, marker) {
+				t.Fatalf("usage error echoed caller argument: stdout=%q stderr=%q", stdout, stderr)
+			}
+		})
+	}
+}
+
 func TestCatalogCheckReuseRejectsUnpairedSurrogateEscapes(t *testing.T) {
 	reject := []struct {
 		name      string
