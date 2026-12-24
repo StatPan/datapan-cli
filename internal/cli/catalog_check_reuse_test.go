@@ -544,3 +544,238 @@ func TestCatalogCheckReuseUsageAndHelp(t *testing.T) {
 		}
 	})
 }
+
+func TestCatalogCheckReuseRejectsUnpairedSurrogateEscapes(t *testing.T) {
+	reject := []struct {
+		name      string
+		baseline  string
+		candidate string
+	}{
+		{
+			name:      "unpaired high surrogate in candidate value",
+			baseline:  reuseBaseline100,
+			candidate: `{"dataset":"synthetic-area-counts","version":"1.1.0","required":{"area":"string","count":"integer"},"optional":{},"rows":[{"area":"\uD800","count":17}]}`,
+		},
+		{
+			name:      "unpaired low surrogate in candidate value",
+			baseline:  reuseBaseline100,
+			candidate: `{"dataset":"synthetic-area-counts","version":"1.1.0","required":{"area":"string","count":"integer"},"optional":{},"rows":[{"area":"A\uDC00","count":17}]}`,
+		},
+		{
+			name:      "high surrogate followed by non-low escape",
+			baseline:  reuseBaseline100,
+			candidate: `{"dataset":"synthetic-area-counts","version":"1.1.0","required":{"area":"string","count":"integer"},"optional":{},"rows":[{"area":"\uD83D\u0041","count":17}]}`,
+		},
+		{
+			name:      "high surrogate at end of string",
+			baseline:  reuseBaseline100,
+			candidate: `{"dataset":"synthetic-area-counts","version":"1.1.0","required":{"area":"string","count":"integer"},"optional":{},"rows":[{"area":"\uD83D","count":17}]}`,
+		},
+		{
+			name:      "unpaired high surrogate in required key",
+			baseline:  reuseBaseline100,
+			candidate: `{"dataset":"synthetic-area-counts","version":"1.1.0","required":{"area\uD800":"string","count":"integer"},"optional":{},"rows":[{"area":"A","count":17}]}`,
+		},
+		{
+			name:      "unpaired low surrogate in baseline value",
+			baseline:  `{"dataset":"synthetic-area-counts","version":"1.0.0","required":{"area":"string","count":"integer"},"optional":{},"rows":[{"area":"A\uDC00","count":17}]}`,
+			candidate: reuseBaseline100,
+		},
+	}
+	for _, tc := range reject {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			baseline := writeReuseTestFile(t, dir, "baseline.json", tc.baseline)
+			candidate := writeReuseTestFile(t, dir, "candidate.json", tc.candidate)
+			code, stdout, stderr := runReuseCheck(t, baseline, candidate)
+			if code != exitRequest || stderr != "" {
+				t.Fatalf("code=%d stderr=%s stdout=%s", code, stderr, stdout)
+			}
+			raw := reuseDecisionMapForTest(t, stdout)
+			if raw["ok"] != false || raw["error"] != "invalid_input" {
+				t.Fatalf("unexpected surrogate rejection envelope: %s", stdout)
+			}
+			message, _ := raw["message"].(string)
+			if !strings.Contains(message, "surrogate") {
+				t.Fatalf("expected deterministic surrogate diagnostic, got %q", message)
+			}
+		})
+	}
+
+	t.Run("valid surrogate pair and escaped literal backslash are preserved", func(t *testing.T) {
+		dir := t.TempDir()
+		baselineBody := `{"dataset":"synthetic-area-counts","version":"1.0.0","required":{"emoji\uD83D\uDE00":"string"},"optional":{},"rows":[{"emoji\uD83D\uDE00":"A"}]}`
+		candidateBody := `{"dataset":"synthetic-area-counts","version":"1.1.0","required":{"emoji\uD83D\uDE00":"string"},"optional":{},"rows":[{"emoji\uD83D\uDE00":"\uD83D\uDE00"}]}`
+		baseline := writeReuseTestFile(t, dir, "baseline.json", baselineBody)
+		candidate := writeReuseTestFile(t, dir, "candidate.json", candidateBody)
+		code, stdout, stderr := runReuseCheck(t, baseline, candidate)
+		if code != exitOK || stderr != "" {
+			t.Fatalf("code=%d stderr=%s stdout=%s", code, stderr, stdout)
+		}
+		decision := decodeReuseTestJSON(t, stdout)
+		projection := decision.Projection[0]
+		if projection["emoji😀"] != "😀" {
+			t.Fatalf("valid surrogate pair was not preserved: %#v", projection)
+		}
+
+		literalBaselineBody := `{"dataset":"synthetic-area-counts","version":"1.0.0","required":{"area":"string","count":"integer"},"optional":{},"rows":[{"area":"A","count":1}]}`
+		literalCandidateBody := `{"dataset":"synthetic-area-counts","version":"1.1.0","required":{"area":"string","count":"integer"},"optional":{},"rows":[{"area":"\\uD800","count":17}]}`
+		literalBaseline := writeReuseTestFile(t, dir, "literal-baseline.json", literalBaselineBody)
+		literalCandidate := writeReuseTestFile(t, dir, "literal-candidate.json", literalCandidateBody)
+		code, stdout, stderr = runReuseCheck(t, literalBaseline, literalCandidate)
+		if code != exitOK || stderr != "" {
+			t.Fatalf("escaped literal backslash rejected: code=%d stderr=%s stdout=%s", code, stderr, stdout)
+		}
+		decision = decodeReuseTestJSON(t, stdout)
+		if decision.Projection[0]["area"] != `\uD800` {
+			t.Fatalf("escaped literal backslash changed: %#v", decision.Projection[0])
+		}
+	})
+}
+
+func TestCatalogCheckReuseFailedHumanWriteReturns4(t *testing.T) {
+	full, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
+	if err != nil {
+		t.Skipf("/dev/full unavailable: %v", err)
+	}
+	defer full.Close()
+	dir := t.TempDir()
+	baseline := writeReuseTestFile(t, dir, "baseline.json", reuseBaseline100)
+	candidates := map[string]string{
+		"compatible":   writeReuseTestFile(t, dir, "compatible.json", reuseCandidate110),
+		"incompatible": writeReuseTestFile(t, dir, "incompatible.json", reuseCandidate200),
+	}
+	for name, candidate := range candidates {
+		t.Run(name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			code := Run([]string{"catalog", "check-reuse", "--baseline", baseline, "--candidate", candidate}, full, &stderr, fakeEnv{}, nil)
+			if code != exitRequest {
+				t.Fatalf("code=%d stderr=%s", code, stderr.String())
+			}
+		})
+	}
+}
+
+func TestCatalogCheckReuseSanitizesDiagnostics(t *testing.T) {
+	const marker = "SYNTHETIC_TRAILING_MARKER"
+	cases := []struct {
+		name      string
+		baseline  string
+		candidate string
+		trailing  bool
+	}{
+		{
+			name:      "quoted trailing token",
+			baseline:  reuseBaseline100,
+			candidate: reuseCandidate110 + ` "` + marker + `"`,
+			trailing:  true,
+		},
+		{
+			name:      "unquoted trailing token",
+			baseline:  reuseBaseline100,
+			candidate: reuseCandidate110 + ` ` + marker,
+			trailing:  true,
+		},
+		{
+			name:      "trailing token in baseline",
+			baseline:  reuseBaseline100 + ` "` + marker + `"`,
+			candidate: reuseCandidate110,
+			trailing:  true,
+		},
+		{
+			name:      "malformed candidate containing marker",
+			baseline:  reuseBaseline100,
+			candidate: `{"dataset": ` + marker + `}`,
+		},
+		{
+			name:      "unexpected top-level field marker",
+			baseline:  reuseBaseline100,
+			candidate: `{"dataset":"synthetic-area-counts","version":"1.1.0","required":{"area":"string","count":"integer"},"optional":{},"rows":[{"area":"A","count":17}],"` + marker + `":true}`,
+		},
+		{
+			name:      "undeclared row field marker",
+			baseline:  reuseBaseline100,
+			candidate: `{"dataset":"synthetic-area-counts","version":"1.1.0","required":{"area":"string","count":"integer"},"optional":{"unit":"string"},"rows":[{"area":"A","count":17,"unit":"shops","` + marker + `":"x"}]}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			baseline := writeReuseTestFile(t, dir, "baseline.json", tc.baseline)
+			candidate := writeReuseTestFile(t, dir, "candidate.json", tc.candidate)
+			var first string
+			for attempt := 0; attempt < 2; attempt++ {
+				code, stdout, stderr := runReuseCheck(t, baseline, candidate)
+				if code != exitRequest || stderr != "" {
+					t.Fatalf("code=%d stderr=%s stdout=%s", code, stderr, stdout)
+				}
+				if strings.Contains(stdout, marker) || strings.Contains(stderr, marker) {
+					t.Fatalf("diagnostic echoed input marker: %s", stdout)
+				}
+				raw := reuseDecisionMapForTest(t, stdout)
+				if raw["ok"] != false || raw["error"] != "invalid_input" {
+					t.Fatalf("unexpected diagnostic envelope: %s", stdout)
+				}
+				message, _ := raw["message"].(string)
+				for _, forbidden := range []string{marker, "invalid character", "looking for", "unexpected EOF", "unexpected end of JSON"} {
+					if strings.Contains(message, forbidden) {
+						t.Fatalf("diagnostic echoed raw input or decoder detail %q: %q", forbidden, message)
+					}
+				}
+				if tc.trailing && !strings.Contains(message, "trailing JSON") {
+					t.Fatalf("expected deterministic trailing diagnostic, got %q", message)
+				}
+				if attempt == 0 {
+					first = stdout
+				} else if stdout != first {
+					t.Fatalf("diagnostic was not deterministic:\nfirst=%s\nsecond=%s", first, stdout)
+				}
+			}
+		})
+	}
+}
+
+func TestCatalogCheckReuseNodeBudget(t *testing.T) {
+	var body strings.Builder
+	body.WriteString(`{"dataset":"synthetic-area-counts","version":"1.0.0","required":{"area":"string","count":"integer"},"optional":{},"rows":[`)
+	for i := 0; i < 20000; i++ {
+		if i > 0 {
+			body.WriteByte(',')
+		}
+		body.WriteString(`{"area":"A","count":1}`)
+	}
+	body.WriteString(`]}`)
+	dir := t.TempDir()
+	baseline := writeReuseTestFile(t, dir, "baseline.json", body.String())
+	candidate := writeReuseTestFile(t, dir, "candidate.json", reuseCandidate110)
+	code, stdout, stderr := runReuseCheck(t, baseline, candidate)
+	if code != exitRequest || stderr != "" {
+		t.Fatalf("code=%d stderr=%s stdout=%s", code, stderr, stdout)
+	}
+	raw := reuseDecisionMapForTest(t, stdout)
+	if raw["ok"] != false || raw["error"] != "invalid_input" {
+		t.Fatalf("unexpected node budget envelope: %s", stdout)
+	}
+	message, _ := raw["message"].(string)
+	if !strings.Contains(message, "node budget") {
+		t.Fatalf("expected explicit node budget diagnostic, got %q", message)
+	}
+}
+
+func TestCatalogCheckReuseHumanEscapesUnsafeFieldNames(t *testing.T) {
+	dir := t.TempDir()
+	baselineBody := `{"dataset":"synthetic-area-counts","version":"1.0.0","required":{"safe":"string","bad\nname":"string","ansi\u001b[31mred":"string"},"optional":{},"rows":[{"safe":"A","bad\nname":"x","ansi\u001b[31mred":"y"}]}`
+	candidateBody := `{"dataset":"synthetic-area-counts","version":"2.0.0","required":{"safe":"string"},"optional":{},"rows":[{"safe":"A"}]}`
+	baseline := writeReuseTestFile(t, dir, "baseline.json", baselineBody)
+	candidate := writeReuseTestFile(t, dir, "candidate.json", candidateBody)
+	code, stdout, stderr := runTest([]string{"catalog", "check-reuse", "--baseline", baseline, "--candidate", candidate}, fakeEnv{}, nil)
+	if code != exitIncompatible || stderr != "" {
+		t.Fatalf("code=%d stderr=%s stdout=%s", code, stderr, stdout)
+	}
+	if strings.Contains(stdout, "\x1b") || strings.Contains(stdout, "bad\nname") {
+		t.Fatalf("human output contains unescaped control character or newline field name: %q", stdout)
+	}
+	if !strings.Contains(stdout, `bad\nname`) || !strings.Contains(stdout, "ansi") || !strings.Contains(stdout, "31mred") {
+		t.Fatalf("expected escaped field names in human output: %q", stdout)
+	}
+}

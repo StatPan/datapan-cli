@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -17,12 +20,25 @@ const reuseInputMaxBytes int64 = 16 << 20
 
 const reuseJSONMaxDepth = 16
 
+// reuseJSONMaxNodes bounds decoded JSON tokens to prevent amplification from
+// compact inputs containing many tiny keys, values, or containers.
+const reuseJSONMaxNodes = 65536
+
 const reuseCheckUsage = "usage: datapan catalog check-reuse --baseline FILE --candidate FILE [--json]"
 
 var (
 	reuseDatasetNamePattern = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
 	reuseVersionPattern     = regexp.MustCompile(`^[0-9]+[.][0-9]+[.][0-9]+$`)
 	reuseIntegerPattern     = regexp.MustCompile(`^-?(0|[1-9][0-9]*)$`)
+
+	errReuseEmptyJSON         = errors.New("JSON input is empty")
+	errReuseInvalidUTF8       = errors.New("JSON input is not valid UTF-8")
+	errReuseMalformedJSON     = errors.New("malformed JSON input")
+	errReuseTrailingJSON      = errors.New("trailing JSON data after top-level value")
+	errReuseUnpairedSurrogate = errors.New("unpaired Unicode surrogate escape in JSON string")
+	errReuseDuplicateKey      = errors.New("duplicate JSON object key")
+	errReuseNodeBudget        = errors.New("JSON node budget exceeded")
+	errReuseJSONDepth         = errors.New("JSON nesting exceeds limit")
 )
 
 type reuseInput struct {
@@ -46,6 +62,18 @@ type reuseDecision struct {
 	MissingRequired  []string         `json:"missing_required"`
 	TypeChanged      []string         `json:"type_changed"`
 	Projection       []map[string]any `json:"projection,omitempty"`
+}
+
+type reuseJSONBudget struct {
+	remaining int
+}
+
+func (b *reuseJSONBudget) spend() error {
+	if b.remaining <= 0 {
+		return errReuseNodeBudget
+	}
+	b.remaining--
+	return nil
 }
 
 func (a app) catalogCheckReuse(args []string, jsonOut bool) int {
@@ -83,7 +111,7 @@ func (a app) catalogCheckReuse(args []string, jsonOut bool) int {
 	}
 	candidate.sha256 = fmt.Sprintf("%x", sha256.Sum256(candidateData))
 	if baseline.dataset != candidate.dataset {
-		return a.reuseInvalidInput(jsonOut, fmt.Sprintf("dataset mismatch: baseline %q != candidate %q", baseline.dataset, candidate.dataset))
+		return a.reuseInvalidInput(jsonOut, "dataset mismatch: baseline and candidate datasets differ")
 	}
 	if err := validateReuseRows(baseline, "baseline"); err != nil {
 		return a.reuseInvalidInput(jsonOut, err.Error())
@@ -113,15 +141,12 @@ func (a app) catalogCheckReuse(args []string, jsonOut bool) int {
 		MissingRequired:  missingRequired,
 		TypeChanged:      make([]string, 0),
 	}
-	// A missing declaration takes precedence over type drift and row data.
-	if len(missingRequired) == 0 {
-		decision.TypeChanged = typeChanged
+	if len(missingRequired) > 0 {
+		return a.emitReuseDecision(decision, exitIncompatible, jsonOut)
 	}
-	if len(missingRequired) > 0 || len(typeChanged) > 0 {
-		if !jsonOut {
-			return a.printReuseDecision(decision, exitIncompatible)
-		}
-		return a.writeReuseDecision(decision, exitIncompatible)
+	if len(typeChanged) > 0 {
+		decision.TypeChanged = typeChanged
+		return a.emitReuseDecision(decision, exitIncompatible, jsonOut)
 	}
 
 	if err := validateReuseRows(candidate, "candidate"); err != nil {
@@ -138,10 +163,7 @@ func (a app) catalogCheckReuse(args []string, jsonOut bool) int {
 	decision.OK = true
 	decision.Status = "compatible"
 	decision.Projection = projection
-	if !jsonOut {
-		return a.printReuseDecision(decision, exitOK)
-	}
-	return a.writeReuseDecision(decision, exitOK)
+	return a.emitReuseDecision(decision, exitOK, jsonOut)
 }
 
 func reuseFlagCount(args []string, name string) int {
@@ -168,46 +190,70 @@ func (a app) reuseInvalidInput(jsonOut bool, message string) int {
 	return a.fail(exitRequest, "%s", message)
 }
 
-func (a app) writeReuseDecision(decision reuseDecision, exitCode int) int {
-	if code := a.writeJSON(decision); code != exitOK {
-		return code
+func (a app) emitReuseDecision(decision reuseDecision, exitCode int, jsonOut bool) int {
+	if jsonOut {
+		if code := a.writeJSON(decision); code != exitOK {
+			return code
+		}
+		return exitCode
+	}
+	var out strings.Builder
+	fmt.Fprintf(&out, "Reuse check: %s\n", decision.Status)
+	fmt.Fprintf(&out, "  dataset: %s\n", decision.Dataset)
+	fmt.Fprintf(&out, "  baseline: %s  candidate: %s\n", decision.BaselineVersion, decision.CandidateVersion)
+	if len(decision.MissingRequired) > 0 {
+		fmt.Fprintf(&out, "  missing_required: %s\n", reuseHumanFieldList(decision.MissingRequired))
+	}
+	if len(decision.TypeChanged) > 0 {
+		fmt.Fprintf(&out, "  type_changed: %s\n", reuseHumanFieldList(decision.TypeChanged))
+	}
+	if decision.Projection != nil {
+		data, err := json.Marshal(decision.Projection)
+		if err != nil {
+			return exitRequest
+		}
+		fmt.Fprintf(&out, "  projection: %s\n", data)
+	}
+	if _, err := io.WriteString(a.stdout, out.String()); err != nil {
+		return exitRequest
 	}
 	return exitCode
 }
 
-func (a app) printReuseDecision(decision reuseDecision, exitCode int) int {
-	fmt.Fprintf(a.stdout, "Reuse check: %s\n", decision.Status)
-	fmt.Fprintf(a.stdout, "  dataset: %s\n", decision.Dataset)
-	fmt.Fprintf(a.stdout, "  baseline: %s  candidate: %s\n", decision.BaselineVersion, decision.CandidateVersion)
-	if len(decision.MissingRequired) > 0 {
-		fmt.Fprintf(a.stdout, "  missing_required: %s\n", strings.Join(decision.MissingRequired, ", "))
+func reuseHumanFieldList(fields []string) string {
+	names := make([]string, len(fields))
+	for i, field := range fields {
+		names[i] = reuseHumanFieldName(field)
 	}
-	if len(decision.TypeChanged) > 0 {
-		fmt.Fprintf(a.stdout, "  type_changed: %s\n", strings.Join(decision.TypeChanged, ", "))
+	return strings.Join(names, ", ")
+}
+
+func reuseHumanFieldName(name string) string {
+	if name == "" {
+		return strconv.Quote(name)
 	}
-	if decision.Projection != nil {
-		data, err := json.Marshal(decision.Projection)
-		if err == nil {
-			fmt.Fprintf(a.stdout, "  projection: %s\n", data)
+	for _, r := range name {
+		if r == ',' || r == '"' || r == '\\' || unicode.IsSpace(r) || !strconv.IsPrint(r) {
+			return strconv.Quote(name)
 		}
 	}
-	return exitCode
+	return name
 }
 
 func parseReuseInput(data []byte, side string) (reuseInput, error) {
 	value, err := decodeReuseStrictJSON(data)
 	if err != nil {
-		return reuseInput{}, fmt.Errorf("%s: %w", side, err)
+		return reuseInput{}, fmt.Errorf("%s: %s", side, err.Error())
 	}
 	root, ok := value.(map[string]any)
 	if !ok {
 		return reuseInput{}, fmt.Errorf("%s: top-level JSON must be an object", side)
 	}
-	for key := range root {
+	for _, key := range sortedReuseMapKeys(root) {
 		switch key {
 		case "dataset", "version", "required", "optional", "rows":
 		default:
-			return reuseInput{}, fmt.Errorf("%s: unexpected top-level field %q", side, key)
+			return reuseInput{}, fmt.Errorf("%s: unexpected top-level field", side)
 		}
 	}
 	for _, key := range []string{"dataset", "version", "required", "optional", "rows"} {
@@ -217,11 +263,11 @@ func parseReuseInput(data []byte, side string) (reuseInput, error) {
 	}
 	dataset, ok := root["dataset"].(string)
 	if !ok || !reuseDatasetNamePattern.MatchString(dataset) {
-		return reuseInput{}, fmt.Errorf("%s: dataset must match %s", side, reuseDatasetNamePattern.String())
+		return reuseInput{}, fmt.Errorf("%s: dataset does not match the required format", side)
 	}
 	versionText, ok := root["version"].(string)
 	if !ok || !reuseVersionPattern.MatchString(versionText) {
-		return reuseInput{}, fmt.Errorf("%s: version must match %s", side, reuseVersionPattern.String())
+		return reuseInput{}, fmt.Errorf("%s: version does not match the required format", side)
 	}
 	required, err := parseReuseFieldMap(root["required"], "required", side, true)
 	if err != nil {
@@ -231,9 +277,9 @@ func parseReuseInput(data []byte, side string) (reuseInput, error) {
 	if err != nil {
 		return reuseInput{}, err
 	}
-	for key := range required {
+	for _, key := range sortedReuseFieldKeys(required) {
 		if _, ok := optional[key]; ok {
-			return reuseInput{}, fmt.Errorf("%s: field %q is declared in both required and optional", side, key)
+			return reuseInput{}, fmt.Errorf("%s: a field is declared in both required and optional", side)
 		}
 	}
 	rowsValue, ok := root["rows"].([]any)
@@ -269,13 +315,13 @@ func parseReuseFieldMap(value any, name, side string, nonEmpty bool) (map[string
 		return nil, fmt.Errorf("%s: %s must declare at least one field", side, name)
 	}
 	fields := make(map[string]string, len(object))
-	for key, raw := range object {
+	for _, key := range sortedReuseMapKeys(object) {
 		if key == "" {
 			return nil, fmt.Errorf("%s: %s field names must be nonempty", side, name)
 		}
-		fieldType, ok := raw.(string)
+		fieldType, ok := object[key].(string)
 		if !ok || (fieldType != "string" && fieldType != "integer") {
-			return nil, fmt.Errorf("%s: %s field %q must use type string or integer", side, name, key)
+			return nil, fmt.Errorf("%s: %s field declaration must use type string or integer", side, name)
 		}
 		fields[key] = fieldType
 	}
@@ -283,28 +329,22 @@ func parseReuseFieldMap(value any, name, side string, nonEmpty bool) (map[string
 }
 
 func validateReuseRows(input reuseInput, side string) error {
-	requiredKeys := sortedReuseFieldKeys(input.required)
 	for i, row := range input.rows {
-		keys := make([]string, 0, len(row))
-		for key := range row {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-		for _, key := range keys {
+		for _, key := range sortedReuseMapKeys(row) {
 			want, ok := input.required[key]
 			if !ok {
 				want, ok = input.optional[key]
 			}
 			if !ok {
-				return fmt.Errorf("%s: row %d has undeclared field %q", side, i+1, key)
+				return fmt.Errorf("%s: row %d has an undeclared field", side, i+1)
 			}
 			if !reuseValueMatchesType(row[key], want) {
-				return fmt.Errorf("%s: row %d field %q must be %s", side, i+1, key, want)
+				return fmt.Errorf("%s: row %d field must have type %s", side, i+1, want)
 			}
 		}
-		for _, key := range requiredKeys {
+		for _, key := range sortedReuseFieldKeys(input.required) {
 			if _, ok := row[key]; !ok {
-				return fmt.Errorf("%s: row %d is missing required field %q", side, i+1, key)
+				return fmt.Errorf("%s: row %d is missing a required field", side, i+1)
 			}
 		}
 	}
@@ -333,35 +373,129 @@ func sortedReuseFieldKeys(fields map[string]string) []string {
 	return keys
 }
 
+func sortedReuseMapKeys(values map[string]any) []string {
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 func decodeReuseStrictJSON(data []byte) (any, error) {
 	if len(data) == 0 {
-		return nil, fmt.Errorf("JSON input is empty")
+		return nil, errReuseEmptyJSON
 	}
 	if !utf8.Valid(data) {
-		return nil, fmt.Errorf("JSON input is not valid UTF-8")
+		return nil, errReuseInvalidUTF8
+	}
+	if err := validateReuseSurrogateEscapes(data); err != nil {
+		return nil, err
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
-	value, err := decodeReuseJSONValue(decoder, 0)
+	budget := &reuseJSONBudget{remaining: reuseJSONMaxNodes}
+	value, err := decodeReuseJSONValue(decoder, 0, budget)
 	if err != nil {
 		return nil, err
 	}
-	if token, err := decoder.Token(); err != io.EOF {
-		if err == nil {
-			return nil, fmt.Errorf("unexpected trailing JSON token %v", token)
-		}
-		return nil, fmt.Errorf("trailing JSON data: %w", err)
+	if _, err := decoder.Token(); err == io.EOF {
+		return value, nil
 	}
-	return value, nil
+	return nil, errReuseTrailingJSON
 }
 
-func decodeReuseJSONValue(decoder *json.Decoder, depth int) (any, error) {
+func validateReuseSurrogateEscapes(data []byte) error {
+	for i := 0; i < len(data); i++ {
+		if data[i] != '"' {
+			continue
+		}
+		i++
+		for i < len(data) {
+			ch := data[i]
+			if ch == '"' {
+				break
+			}
+			if ch != '\\' {
+				i++
+				continue
+			}
+			i++
+			if i >= len(data) {
+				return errReuseMalformedJSON
+			}
+			esc := data[i]
+			if esc == 'u' {
+				if i+4 >= len(data) {
+					return errReuseMalformedJSON
+				}
+				code, ok := reuseHex4(data[i+1 : i+5])
+				if !ok {
+					return errReuseMalformedJSON
+				}
+				i += 5
+				if code >= 0xD800 && code <= 0xDBFF {
+					if i >= len(data) || data[i] != '\\' || i+1 >= len(data) || data[i+1] != 'u' {
+						return errReuseUnpairedSurrogate
+					}
+					if i+5 >= len(data) {
+						return errReuseMalformedJSON
+					}
+					low, ok := reuseHex4(data[i+2 : i+6])
+					if !ok {
+						return errReuseMalformedJSON
+					}
+					if low < 0xDC00 || low > 0xDFFF {
+						return errReuseUnpairedSurrogate
+					}
+					i += 6
+				} else if code >= 0xDC00 && code <= 0xDFFF {
+					return errReuseUnpairedSurrogate
+				}
+				continue
+			}
+			switch esc {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				i++
+			default:
+				return errReuseMalformedJSON
+			}
+		}
+	}
+	return nil
+}
+
+func reuseHex4(data []byte) (int, bool) {
+	if len(data) != 4 {
+		return 0, false
+	}
+	value := 0
+	for _, ch := range data {
+		value <<= 4
+		switch {
+		case ch >= '0' && ch <= '9':
+			value |= int(ch - '0')
+		case ch >= 'a' && ch <= 'f':
+			value |= int(ch-'a') + 10
+		case ch >= 'A' && ch <= 'F':
+			value |= int(ch-'A') + 10
+		default:
+			return 0, false
+		}
+	}
+	return value, true
+}
+
+func decodeReuseJSONValue(decoder *json.Decoder, depth int, budget *reuseJSONBudget) (any, error) {
 	if depth > reuseJSONMaxDepth {
-		return nil, fmt.Errorf("JSON nesting exceeds %d levels", reuseJSONMaxDepth)
+		return nil, errReuseJSONDepth
+	}
+	if err := budget.spend(); err != nil {
+		return nil, err
 	}
 	token, err := decoder.Token()
 	if err != nil {
-		return nil, err
+		return nil, errReuseMalformedJSON
 	}
 	delim, ok := token.(json.Delim)
 	if !ok {
@@ -371,49 +505,46 @@ func decodeReuseJSONValue(decoder *json.Decoder, depth int) (any, error) {
 	case '{':
 		object := make(map[string]any)
 		for decoder.More() {
+			if err := budget.spend(); err != nil {
+				return nil, err
+			}
 			keyToken, err := decoder.Token()
 			if err != nil {
-				return nil, err
+				return nil, errReuseMalformedJSON
 			}
 			key, ok := keyToken.(string)
 			if !ok {
-				return nil, fmt.Errorf("JSON object field name is invalid")
+				return nil, errReuseMalformedJSON
 			}
 			if _, exists := object[key]; exists {
-				return nil, fmt.Errorf("duplicate JSON object field %q", key)
+				return nil, errReuseDuplicateKey
 			}
-			value, err := decodeReuseJSONValue(decoder, depth+1)
+			value, err := decodeReuseJSONValue(decoder, depth+1, budget)
 			if err != nil {
 				return nil, err
 			}
 			object[key] = value
 		}
 		closing, err := decoder.Token()
-		if err != nil {
-			return nil, err
-		}
-		if closing != json.Delim('}') {
-			return nil, fmt.Errorf("JSON object is incomplete")
+		if err != nil || closing != json.Delim('}') {
+			return nil, errReuseMalformedJSON
 		}
 		return object, nil
 	case '[':
 		array := make([]any, 0)
 		for decoder.More() {
-			value, err := decodeReuseJSONValue(decoder, depth+1)
+			value, err := decodeReuseJSONValue(decoder, depth+1, budget)
 			if err != nil {
 				return nil, err
 			}
 			array = append(array, value)
 		}
 		closing, err := decoder.Token()
-		if err != nil {
-			return nil, err
-		}
-		if closing != json.Delim(']') {
-			return nil, fmt.Errorf("JSON array is incomplete")
+		if err != nil || closing != json.Delim(']') {
+			return nil, errReuseMalformedJSON
 		}
 		return array, nil
 	default:
-		return nil, fmt.Errorf("unexpected JSON delimiter %q", delim)
+		return nil, errReuseMalformedJSON
 	}
 }

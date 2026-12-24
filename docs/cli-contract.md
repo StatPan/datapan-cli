@@ -404,7 +404,13 @@ combined with `--output -`.
 whether a consumer can still query the baseline's required fields. Supply two
 local Registry reuse files, not normalized catalogs or an index. Each contains
 `dataset`, `version`, `required` and `optional` field-to-type maps, and `rows`
-(a nonempty array of objects). Each UTF-8 JSON file is limited to 16 MiB.
+(a nonempty array of objects). Each UTF-8 JSON file is limited to 16 MiB,
+16 levels of nesting and 65,536 nodes (keys, values and containers).
+Exceeding a limit or failing to write the result returns exit 4.
+Use exactly these five keys. Duplicate keys, unpaired surrogate escapes and
+trailing data are invalid. Dataset IDs match `^[a-z][a-z0-9-]*$`; versions
+have three dot-separated decimal components. Field names are nonempty and
+case-sensitive. The required map must be nonempty and disjoint from optional.
 Use integer literals without fractions or exponents. Verify both digests,
 dataset and versions against a trusted index before running the comparison.
 Keep the baseline and CLI binary fixed:
