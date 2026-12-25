@@ -400,7 +400,9 @@ report containing `generated_at`, `provider`, `old`, `new`, `limit`,
 may wrap that report in a command envelope for agent use and must not be
 combined with `--output -`.
 
-`datapan catalog check-reuse --baseline FILE --candidate FILE --json` tests
+<a id="catalog-check-reuse"></a>
+
+`datapan catalog check-reuse --baseline FILE --candidate FILE [--json]` tests
 whether a consumer can still query the baseline's required fields. Supply two
 local Registry reuse files, not normalized catalogs or an index. This command
 neither loads nor recovers an installed Registry. It ignores `DATAPAN_REGISTRY_PATH`.
@@ -433,12 +435,14 @@ declarations, a missing required value, null, undeclared field or wrong type
 in any row is an input error (exit 4). Values must be strings or integers
 as declared; optional fields may be absent. No type coercion is performed.
 
-Both decisions include `dataset`, `consumer_version`, `baseline_version`,
-`candidate_version`, `baseline_sha256` and `candidate_sha256`. The digests
+With `--json`, use `status` to distinguish `compatible` (`ok: true`) from
+`incompatible` (`ok: false`). Both decisions include `dataset`,
+`consumer_version`, `baseline_version`, `candidate_version`,
+`baseline_sha256` and `candidate_sha256`. The digests
 cover raw file bytes. Compare them with the pinned Registry index separately;
 the CLI does not authenticate files, contact a provider or establish that an
 external integration succeeded. Invalid input or a dataset mismatch (exit 4)
-is not an incompatibility decision.
+returns `error: "invalid_input"` under `--json`, not an incompatibility decision.
 
 With `--json`, usage errors return exit 1 and one JSON object on stdout with
 `ok: false`, `error: "usage_error"` and `message`. If the output writer reports
@@ -1234,7 +1238,7 @@ the raw and URL-encoded active credential before it is written or printed.
 | 1 | usage error |
 | 2 | unknown spec/list ID |
 | 3 | missing local API key |
-| 4 | request or export failure |
+| 4 | request or export failure; for `catalog check-reuse`, invalid input or a reported write error |
 | 5 | ambiguous dataset ref |
 | 6 | incompatible baseline query (`catalog check-reuse` only) |
 
