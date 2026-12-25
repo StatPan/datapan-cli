@@ -1,6 +1,6 @@
 # Command reference
 
-Run `datapan --help` for the complete current surface. Every command below supports the documented `--json` form where shown; JSON is intended for scripts and agents, while non-JSON output is human-oriented.
+Run `datapan --help` for a quick start or `datapan help all` for the full command list. Every command below supports the documented `--json` form where shown; JSON is intended for scripts and agents, while non-JSON output is human-oriented.
 
 ## Install and inspect
 
@@ -32,6 +32,24 @@ datapan catalog release readiness --manifest MANIFEST.json --json
 ```
 
 These commands inspect or produce local registry and release evidence. They do not publish a registry release.
+
+## Check an existing query offline
+
+Use two local reuse files for the same dataset, not the normalized catalogs
+used by `catalog diff`. Omit `--json` for human-readable output.
+
+```sh
+datapan catalog check-reuse --baseline 1.0.0.json --candidate 1.1.0.json --json
+datapan catalog check-reuse --baseline 1.0.0.json --candidate 2.0.0.json --json
+```
+
+| Synthetic area counts example | JSON result | Exit |
+| --- | --- | ---: |
+| Add optional `unit` | `compatible`, `"projection":[{"area":"A","count":17}]` | 0 |
+| Remove required `count` or make it optional | `incompatible`, `"missing_required":["count"]`, no projection | 6 |
+| Change the type of `count` with all required declarations present | `incompatible`, `"type_changed":["count"]`, no projection | 6 |
+| Keep the declarations but omit `count` in a row | `invalid_input` | 4 |
+| Omit `--candidate` | `usage_error` | 1 |
 
 ## Call planning, calls, and exports
 

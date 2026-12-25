@@ -176,6 +176,7 @@ datapan catalog coverage --verification .datapan/latest-verification.json --rout
 datapan catalog studio --output-dir .datapan/studio --limit 200 --json
 datapan catalog import data-go-kr --output .datapan/data-go-kr.registry.json --all --json
 datapan catalog diff --old .datapan/previous.registry.json --new .datapan/data-go-kr.registry.json --output .datapan/catalog-diff.json --json
+datapan catalog check-reuse --baseline 1.0.0.json --candidate 1.1.0.json --json
 datapan catalog audit --registry .datapan/data-go-kr.registry.json --json
 datapan catalog errors --registry .datapan/data-go-kr.registry.json --output .datapan/error-catalog.json --json
 datapan catalog dependencies --registry .datapan/data-go-kr.registry.json --kind external_endpoint --status missing --output .datapan/dependencies.json --json
@@ -539,6 +540,18 @@ changed specs by stable data.go.kr list ID and includes changed field names
 under `--json`. With `--output`, it writes a `datapan.catalog-diff.v1`
 report for update review, CI, or release-note generation.
 
+To check whether an existing query still works, use `datapan catalog check-reuse`
+instead of `catalog diff`. Supply two local [reuse files](docs/cli-contract.md#catalog-check-reuse)
+for the same dataset, each containing field declarations and rows. No provider
+call or installed registry is needed. Keep the CLI and baseline fixed.
+
+In the synthetic area counts example, adding optional `unit` returns `compatible`
+(exit 0). The `projection` contains only the original required fields, with
+values from the new rows: `[{"area":"A","count":17}]`. Removing `count` from
+`required` returns `incompatible` (exit 6) with `"missing_required":["count"]`
+and no projection. If `count` is still required but a row lacks its value,
+the input is invalid (`invalid_input`, exit 4).
+
 Use `datapan catalog audit` to make registry gaps visible: total specs,
 operations, callable operations, specs without operations, specs without
 callable endpoints, dependency classes, and missing source metadata. Dependency
@@ -840,8 +853,9 @@ Exit codes are intentionally small and stable:
 | 1 | usage error |
 | 2 | unknown spec/list ID |
 | 3 | missing local API key |
-| 4 | request or export failure |
+| 4 | request or export failure; for `catalog check-reuse`, invalid input or a reported write error |
 | 5 | ambiguous dataset ref |
+| 6 | incompatible baseline query (`catalog check-reuse` only) |
 
 ## Scope
 
