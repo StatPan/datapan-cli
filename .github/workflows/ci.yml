@@ -66,6 +66,80 @@ jobs:
             --head "${HEAD_SHA}" \
             --github-output "${GITHUB_OUTPUT}"
 
+  review-gate-base:
+    name: Review gate base
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check live base equality and head ancestry
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          bash scripts/check-review-base-binding.sh \
+            --base-sha "$BASE_SHA" \
+            --head-sha "$HEAD_SHA" \
+            --base-ref "$BASE_REF"
+
+      - name: Check stale base review policy drift
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          LIVE_BASE_SHA="$(git rev-parse --verify "refs/remotes/origin/${BASE_REF}^{commit}")"
+          bash scripts/check-stale-base-policy.sh --base-sha "$BASE_SHA" --live-base-sha "$LIVE_BASE_SHA"
+
+  review-gate-verify:
+    name: Review gate verify
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Extract trusted verifier from the PR base commit
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "invalid PR base SHA" >&2
+            exit 1
+          fi
+          git cat-file -e "${BASE_SHA}^{commit}"
+          git show "${BASE_SHA}:scripts/verify-astra-review.sh" \
+            > "$RUNNER_TEMP/trusted_verify_astra_review.sh"
+          test -s "$RUNNER_TEMP/trusted_verify_astra_review.sh"
+          sh -n "$RUNNER_TEMP/trusted_verify_astra_review.sh"
+
+      - name: Require an independent review receipt for this head
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sh "$RUNNER_TEMP/trusted_verify_astra_review.sh" \
+            --repo "${{ github.repository }}" \
+            --pr "${{ github.event.pull_request.number }}" \
+            --head "${{ github.event.pull_request.head.sha }}"
+
   governance:
     name: Governance check
     needs: changes
@@ -171,6 +245,8 @@ jobs:
     name: CI Gate
     needs:
       - changes
+      - review-gate-base
+      - review-gate-verify
       - governance
       - test
     if: always()
@@ -190,12 +266,25 @@ jobs:
           needs.changes.result != 'cancelled' &&
           needs.governance.result != 'cancelled' &&
           needs.test.result != 'cancelled'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REVIEW_GATE_BASE_RESULT: ${{ needs.review-gate-base.result }}
+          REVIEW_GATE_VERIFY_RESULT: ${{ needs.review-gate-verify.result }}
         run: |
-          python3 scripts/ci-gate.py results \
-            --require-success changes \
-            --result "changes=${{ needs.changes.result }}" \
-            --result "governance=${{ needs.governance.result }}" \
+          set -euo pipefail
+          args=(
+            results
+            --require-success changes
+            --result "changes=${{ needs.changes.result }}"
+            --result "governance=${{ needs.governance.result }}"
             --result "test=${{ needs.test.result }}"
+            --result "review-gate-base=$REVIEW_GATE_BASE_RESULT"
+            --result "review-gate-verify=$REVIEW_GATE_VERIFY_RESULT"
+          )
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            args+=(--require-success review-gate-base --require-success review-gate-verify)
+          fi
+          python3 scripts/ci-gate.py "${args[@]}"
 
       - name: Adjudicate cancelled CI results
         if: >-
@@ -206,13 +295,25 @@ jobs:
           )
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REVIEW_GATE_BASE_RESULT: ${{ needs.review-gate-base.result }}
+          REVIEW_GATE_VERIFY_RESULT: ${{ needs.review-gate-verify.result }}
         run: |
-          python3 scripts/ci-gate.py cancelled \
-            --require-success changes \
-            --result "changes=${{ needs.changes.result }}" \
-            --result "governance=${{ needs.governance.result }}" \
-            --result "test=${{ needs.test.result }}" \
-            --repository "${{ github.repository }}" \
-            --run-id "${{ github.run_id }}" \
-            --run-attempt "${{ github.run_attempt }}" \
+          set -euo pipefail
+          args=(
+            cancelled
+            --require-success changes
+            --result "changes=${{ needs.changes.result }}"
+            --result "governance=${{ needs.governance.result }}"
+            --result "test=${{ needs.test.result }}"
+            --result "review-gate-base=$REVIEW_GATE_BASE_RESULT"
+            --result "review-gate-verify=$REVIEW_GATE_VERIFY_RESULT"
+            --repository "${{ github.repository }}"
+            --run-id "${{ github.run_id }}"
+            --run-attempt "${{ github.run_attempt }}"
             --head-sha "${{ github.event.pull_request.head.sha || github.sha }}"
+          )
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            args+=(--require-success review-gate-base --require-success review-gate-verify)
+          fi
+          python3 scripts/ci-gate.py "${args[@]}"
