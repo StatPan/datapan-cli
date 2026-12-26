@@ -231,12 +231,18 @@ parameters should remain `VALUE`.
 Discovery JSON must also include a top-level `registry_trust` object. Each
 result's default operation includes the latest locally preserved verification
 record when available. When a manifest-bound Registry release includes
-`policy/sustainable-coverage.json`, the CLI applies its `fresh_days`,
-`expire_days`, missing-timestamp classification, and
-`evaluation_time_source:"manifest.generated_at"` exactly. Per-operation
-freshness is `fresh`, `stale`, `expired`, `unknown_timestamp`, or
-`invalid_timestamp`; a missing operation record is `no_evidence`. Older
-releases without that contract remain
+`policy/sustainable-coverage.json`, the CLI accepts the Registry v1
+`evaluation_time_source:"latest_verification.generated_at"` contract and
+applies its `fresh_days`, `expire_days`, and missing-timestamp classification
+exactly. Freshness evaluation uses the `generated_at` timestamp of the
+manifest-bound `reports/latest-verification.json` report as its as-of time,
+not `manifest.json`'s `generated_at`; if that report is missing, not bound by
+the manifest, mismatches the manifest's byte count or SHA-256, cannot be
+decoded, or has a missing or non-RFC3339 `generated_at`, the freshness policy
+is invalid rather than falling back. Unsupported `evaluation_time_source`
+values are also invalid. Per-operation freshness is `fresh`, `stale`,
+`expired`, `unknown_timestamp`, or `invalid_timestamp`; a missing operation
+record is `no_evidence`. Older releases without that contract remain
 `freshness:"not_evaluated_by_cli"`. Human discovery output shows the same
 classification and warning boundary.
 
