@@ -8331,7 +8331,7 @@ func installedVerificationFreshnessPolicy() verificationFreshnessPolicy {
 	if contract.SchemaVersion != "datapan.sustainable-coverage-policy.v1" ||
 		contract.Freshness.FreshDays < 1 || contract.Freshness.ExpireDays <= contract.Freshness.FreshDays ||
 		contract.Freshness.MissingTimestampClassification != "unknown_timestamp" ||
-		contract.Freshness.EvaluationTimeSource != "manifest.generated_at" {
+		contract.Freshness.EvaluationTimeSource != "latest_verification.generated_at" {
 		policy.Error = "unsupported sustainable coverage freshness contract"
 		return policy
 	}
@@ -8358,19 +8358,28 @@ func installedVerificationFreshnessPolicy() verificationFreshnessPolicy {
 		policy.Error = err.Error()
 		return policy
 	}
-	var manifest releaseManifest
-	if err := json.Unmarshal(manifestData, &manifest); err != nil {
-		policy.Error = "decode release manifest: " + err.Error()
+	verificationData, err := readManifestBoundReleaseArtifact(defaultReleaseVerificationPath, "reports/latest-verification.json")
+	if err != nil {
+		policy.Error = "latest verification report: " + err.Error()
 		return policy
 	}
-	asOf, err := time.Parse(time.RFC3339, manifest.GeneratedAt)
+	var report datago.VerificationReport
+	if err := json.Unmarshal(verificationData, &report); err != nil {
+		policy.Error = "decode latest verification report: " + err.Error()
+		return policy
+	}
+	if strings.TrimSpace(report.GeneratedAt) == "" {
+		policy.Error = "latest verification report does not contain generated_at"
+		return policy
+	}
+	asOf, err := time.Parse(time.RFC3339, report.GeneratedAt)
 	if err != nil {
-		policy.Error = "parse manifest.generated_at: " + err.Error()
+		policy.Error = "parse latest verification generated_at: " + err.Error()
 		return policy
 	}
 	policy.Valid = true
 	policy.AsOf = asOf
-	policy.AsOfText = manifest.GeneratedAt
+	policy.AsOfText = report.GeneratedAt
 	policy.FreshDays = contract.Freshness.FreshDays
 	policy.ExpireDays = contract.Freshness.ExpireDays
 	return policy

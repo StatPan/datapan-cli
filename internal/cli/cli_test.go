@@ -157,31 +157,19 @@ func writeTrustedRegistryEvidenceForTest(t *testing.T, registryPath, registry, d
 	}
 }
 
-func writeFreshnessPolicyForTest(t *testing.T, asOf string, freshDays, expireDays int) {
+func freshnessManifestArtifactForTest(path, kind string, data []byte) releaseManifestArtifact {
+	sum := sha256.Sum256(data)
+	return releaseManifestArtifact{Path: path, Kind: kind, Bytes: int64(len(data)), SHA256: fmt.Sprintf("%x", sum)}
+}
+
+func writeFreshnessBoundManifestForTest(t *testing.T, manifest releaseManifest) {
 	t.Helper()
-	policyData, err := jsonIndentedBytes(map[string]any{
-		"schema_version": "datapan.sustainable-coverage-policy.v1",
-		"freshness": map[string]any{
-			"fresh_days": freshDays, "expire_days": expireDays,
-			"missing_timestamp_classification": "unknown_timestamp",
-			"evaluation_time_source":           "manifest.generated_at",
-		},
-	})
+	manifest.ArtifactCount = len(manifest.Artifacts)
+	manifestData, err := jsonIndentedBytes(manifest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	policySum := sha256.Sum256(policyData)
-	manifestData, err := jsonIndentedBytes(releaseManifest{
-		SchemaVersion: "datapan.release-manifest.v1", GeneratedAt: asOf, ArtifactCount: 1,
-		Artifacts: []releaseManifestArtifact{{Path: "policy/sustainable-coverage.json", Kind: "policy", Bytes: int64(len(policyData)), SHA256: fmt.Sprintf("%x", policySum)}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Dir(defaultReleaseSustainableCoveragePolicyPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(defaultReleaseSustainableCoveragePolicyPath, policyData, 0o600); err != nil {
+	if err := os.MkdirAll(filepath.Dir(defaultReleaseManifestPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(defaultReleaseManifestPath, manifestData, 0o600); err != nil {
@@ -199,7 +187,7 @@ func writeFreshnessPolicyForTest(t *testing.T, asOf string, freshDays, expireDay
 		registrySum := sha256.Sum256([]byte(registry))
 		verified := true
 		provenance = registryInstallProvenance{
-			SchemaVersion: "datapan.registry-install.v1", InstalledAt: asOf, Provider: "datapan-registry",
+			SchemaVersion: "datapan.registry-install.v1", InstalledAt: manifest.GeneratedAt, Provider: "datapan-registry",
 			RegistryPath: defaultRegistryPath, RegistrySHA256: fmt.Sprintf("%x", registrySum),
 			AssetURL: "https://example.test/registry.zip", PinMode: "direct_url", SourceMode: "default_installed",
 			ManifestRegistryVerified: &verified,
@@ -211,6 +199,125 @@ func writeFreshnessPolicyForTest(t *testing.T, asOf string, freshDays, expireDay
 	if err := writeJSONFile(defaultRegistryInstallProvenancePath, provenance); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func writeFreshnessPolicyForTest(t *testing.T, asOf string, freshDays, expireDays int) {
+	t.Helper()
+	writeFreshnessPolicySourceForTest(t, "latest_verification.generated_at", asOf, freshDays, expireDays)
+}
+
+func writeFreshnessPolicySourceForTest(t *testing.T, evaluationTimeSource, asOf string, freshDays, expireDays int) {
+	t.Helper()
+	policyData, err := jsonIndentedBytes(map[string]any{
+		"schema_version": "datapan.sustainable-coverage-policy.v1",
+		"freshness": map[string]any{
+			"fresh_days": freshDays, "expire_days": expireDays,
+			"missing_timestamp_classification": "unknown_timestamp",
+			"evaluation_time_source":           evaluationTimeSource,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(defaultReleaseSustainableCoveragePolicyPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(defaultReleaseSustainableCoveragePolicyPath, policyData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !fileExists(defaultReleaseVerificationPath) {
+		if err := writeJSONFile(defaultReleaseVerificationPath, map[string]any{
+			"generated_at": asOf,
+			"summary":      map[string]any{"total": 0, "verified": 0, "failed": 0, "skipped": 0, "unknown": 0},
+			"results":      []map[string]any{},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	verificationData, err := os.ReadFile(defaultReleaseVerificationPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFreshnessBoundManifestForTest(t, releaseManifest{
+		SchemaVersion: "datapan.release-manifest.v1", GeneratedAt: asOf,
+		Artifacts: []releaseManifestArtifact{
+			freshnessManifestArtifactForTest("policy/sustainable-coverage.json", "policy", policyData),
+			freshnessManifestArtifactForTest("reports/latest-verification.json", "verification", verificationData),
+		},
+	})
+}
+
+func rebindFreshnessManifestForTest(t *testing.T) {
+	t.Helper()
+	manifestData, err := os.ReadFile(defaultReleaseManifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest releaseManifest
+	if err := json.Unmarshal(manifestData, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	policyData, err := os.ReadFile(defaultReleaseSustainableCoveragePolicyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verificationData, err := os.ReadFile(defaultReleaseVerificationPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFreshnessBoundManifestForTest(t, releaseManifest{
+		SchemaVersion: "datapan.release-manifest.v1", GeneratedAt: manifest.GeneratedAt,
+		Artifacts: []releaseManifestArtifact{
+			freshnessManifestArtifactForTest("policy/sustainable-coverage.json", "policy", policyData),
+			freshnessManifestArtifactForTest("reports/latest-verification.json", "verification", verificationData),
+		},
+	})
+}
+
+func setInstalledVerificationTimestampsForFreshnessTest(t *testing.T, generatedAt, verifiedAt string) {
+	t.Helper()
+	data, err := os.ReadFile(defaultReleaseVerificationPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report map[string]any
+	if err := json.Unmarshal(data, &report); err != nil {
+		t.Fatal(err)
+	}
+	report["generated_at"] = generatedAt
+	results, _ := report["results"].([]any)
+	for _, raw := range results {
+		if result, ok := raw.(map[string]any); ok && result["verified_at"] != nil {
+			result["verified_at"] = verifiedAt
+		}
+	}
+	updated, err := jsonIndentedBytes(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(defaultReleaseVerificationPath, updated, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeFreshnessVerificationReportForTest(t *testing.T, data []byte) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(defaultReleaseVerificationPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(defaultReleaseVerificationPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func freshnessDoctorClientForTest(tag string) HTTPClient {
+	return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(fmt.Sprintf(`{"tag_name":%q,"assets":[]}`, tag))),
+			Header:     make(http.Header),
+		}, nil
+	})
 }
 
 func writeConsumerDecisionForTest(t *testing.T, decision string, manualRequired, manualAccepted bool, cliAction string) {
@@ -320,7 +427,6 @@ func registryRuntimeRemediationFixture() string {
 
 func TestInstalledVerificationFreshnessUsesRegistryPolicyBoundaries(t *testing.T) {
 	t.Chdir(t.TempDir())
-	writeFreshnessPolicyForTest(t, "2026-07-11T00:00:00Z", 30, 90)
 	if err := writeJSONFile(defaultReleaseVerificationPath, map[string]any{
 		"generated_at": "2026-07-11T00:00:00Z",
 		"summary":      map[string]any{"total": 6, "verified": 6, "failed": 0, "skipped": 0, "unknown": 0},
@@ -335,6 +441,7 @@ func TestInstalledVerificationFreshnessUsesRegistryPolicyBoundaries(t *testing.T
 	}); err != nil {
 		t.Fatal(err)
 	}
+	writeFreshnessPolicyForTest(t, "2026-07-12T00:00:00Z", 30, 90)
 	index := installedOperationVerificationIndex()
 	if !index.FreshnessPolicy.Valid || index.FreshnessPolicy.AsOfText != "2026-07-11T00:00:00Z" {
 		t.Fatalf("unexpected policy: %#v", index.FreshnessPolicy)
@@ -386,19 +493,281 @@ func TestInstalledFreshnessPolicyRejectsLocalManifestOrPolicyDrift(t *testing.T)
 	})
 }
 
+func TestInstalledFreshnessPolicyRequiresLatestVerificationEvaluationTimeSource(t *testing.T) {
+	tests := []struct {
+		name        string
+		source      string
+		wantValid   bool
+		wantErrPart string
+	}{
+		{name: "registry_contract", source: "latest_verification.generated_at", wantValid: true},
+		{name: "legacy_manifest_timestamp", source: "manifest.generated_at", wantErrPart: "unsupported sustainable coverage freshness contract"},
+		{name: "unknown_timestamp_source", source: "verification.generated_at", wantErrPart: "unsupported sustainable coverage freshness contract"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			writeRegistryInstallStateForTest(t, defaultRegistryPath, `[]`, "v1")
+			if err := writeJSONFile(defaultReleaseVerificationPath, map[string]any{"generated_at": "2026-07-11T00:00:00Z"}); err != nil {
+				t.Fatal(err)
+			}
+			writeFreshnessPolicySourceForTest(t, tt.source, "2026-07-12T00:00:00Z", 30, 90)
+			policy := installedVerificationFreshnessPolicy()
+			if !policy.Present {
+				t.Fatalf("policy was not detected: %#v", policy)
+			}
+			if policy.Valid != tt.wantValid {
+				t.Fatalf("valid=%t want=%t policy=%#v", policy.Valid, tt.wantValid, policy)
+			}
+			if tt.wantValid {
+				if policy.Error != "" || policy.AsOfText != "2026-07-11T00:00:00Z" || policy.FreshDays != 30 || policy.ExpireDays != 90 {
+					t.Fatalf("unexpected policy: %#v", policy)
+				}
+				return
+			}
+			if policy.AsOfText != "" || !policy.AsOf.IsZero() || !strings.Contains(policy.Error, tt.wantErrPart) {
+				t.Fatalf("expected invalid policy containing %q, got %#v", tt.wantErrPart, policy)
+			}
+		})
+	}
+}
+
+func TestInstalledFreshnessPolicyAcceptsFractionalLatestVerificationTimestamp(t *testing.T) {
+	t.Chdir(t.TempDir())
+	writeRegistryInstallStateForTest(t, defaultRegistryPath, `[]`, "v1")
+	if err := writeJSONFile(defaultReleaseVerificationPath, map[string]any{"generated_at": "2026-12-25T01:21:55.047901Z"}); err != nil {
+		t.Fatal(err)
+	}
+	writeFreshnessPolicyForTest(t, "2026-10-07T00:00:00Z", 30, 90)
+	policy := installedVerificationFreshnessPolicy()
+	if !policy.Valid || policy.Error != "" || policy.AsOfText != "2026-12-25T01:21:55.047901Z" || policy.AsOf.IsZero() {
+		t.Fatalf("unexpected fractional timestamp policy: %#v", policy)
+	}
+}
+
+func TestInstalledFreshnessPolicyRejectsMissingOrInvalidLatestVerificationReport(t *testing.T) {
+	tests := []struct {
+		name          string
+		mutate        func(t *testing.T)
+		wantErrPart   string
+		reportPresent bool
+	}{
+		{
+			name: "missing_report",
+			mutate: func(t *testing.T) {
+				if err := os.Remove(defaultReleaseVerificationPath); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErrPart: "latest verification report",
+		},
+		{
+			name: "not_bound_in_manifest",
+			mutate: func(t *testing.T) {
+				manifestData, err := os.ReadFile(defaultReleaseManifestPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var manifest releaseManifest
+				if err := json.Unmarshal(manifestData, &manifest); err != nil {
+					t.Fatal(err)
+				}
+				kept := make([]releaseManifestArtifact, 0, len(manifest.Artifacts))
+				for _, artifact := range manifest.Artifacts {
+					if artifact.Path != "reports/latest-verification.json" {
+						kept = append(kept, artifact)
+					}
+				}
+				manifest.Artifacts = kept
+				writeFreshnessBoundManifestForTest(t, manifest)
+			},
+			wantErrPart:   "does not bind reports/latest-verification.json",
+			reportPresent: true,
+		},
+		{
+			name: "byte_count_mismatch",
+			mutate: func(t *testing.T) {
+				data, err := os.ReadFile(defaultReleaseVerificationPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeFreshnessVerificationReportForTest(t, append(data, '\n'))
+			},
+			wantErrPart:   "byte count mismatch for reports/latest-verification.json",
+			reportPresent: true,
+		},
+		{
+			name: "checksum_mismatch",
+			mutate: func(t *testing.T) {
+				data, err := os.ReadFile(defaultReleaseVerificationPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				updated := bytes.Replace(data, []byte("2026-07-11T00:00:00Z"), []byte("2026-07-12T00:00:00Z"), 1)
+				if bytes.Equal(data, updated) {
+					t.Fatal("verification report timestamp was not replaced")
+				}
+				writeFreshnessVerificationReportForTest(t, updated)
+			},
+			wantErrPart:   "checksum mismatch for reports/latest-verification.json",
+			reportPresent: true,
+		},
+		{
+			name: "invalid_json",
+			mutate: func(t *testing.T) {
+				writeFreshnessVerificationReportForTest(t, []byte(`{"generated_at":`))
+				rebindFreshnessManifestForTest(t)
+			},
+			wantErrPart:   "decode latest verification report",
+			reportPresent: true,
+		},
+		{
+			name: "missing_generated_at",
+			mutate: func(t *testing.T) {
+				writeFreshnessVerificationReportForTest(t, []byte(`{"summary":{"total":0},"results":[]}`))
+				rebindFreshnessManifestForTest(t)
+			},
+			wantErrPart:   "does not contain generated_at",
+			reportPresent: true,
+		},
+		{
+			name: "non_rfc3339_generated_at",
+			mutate: func(t *testing.T) {
+				writeFreshnessVerificationReportForTest(t, []byte(`{"generated_at":"2026-07-11 00:00:00Z","summary":{"total":0},"results":[]}`))
+				rebindFreshnessManifestForTest(t)
+			},
+			wantErrPart:   "parse latest verification generated_at",
+			reportPresent: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			writeRegistryInstallStateForTest(t, defaultRegistryPath, `[]`, "v1")
+			if err := writeJSONFile(defaultReleaseVerificationPath, map[string]any{
+				"generated_at": "2026-07-11T00:00:00Z",
+				"summary":      map[string]any{"total": 1, "verified": 1, "failed": 0, "skipped": 0, "unknown": 0},
+				"results":      []map[string]any{{"dataset_id": "100", "operation": "목록", "status": "verified", "verified_at": "2026-07-11T00:00:00Z"}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			writeFreshnessPolicyForTest(t, "2026-07-12T00:00:00Z", 30, 90)
+			tt.mutate(t)
+
+			policy := installedVerificationFreshnessPolicy()
+			if !policy.Present || policy.Valid {
+				t.Fatalf("expected invalid policy, got %#v", policy)
+			}
+			if policy.AsOfText != "" || !policy.AsOf.IsZero() {
+				t.Fatalf("invalid policy fell back to an evaluation timestamp: %#v", policy)
+			}
+			if !strings.Contains(policy.Error, tt.wantErrPart) {
+				t.Fatalf("policy error=%q want containing %q", policy.Error, tt.wantErrPart)
+			}
+
+			code, stdout, stderr := runTest([]string{"doctor", "--json"}, nil, freshnessDoctorClientForTest("v1"))
+			if code != exitOK || stderr != "" {
+				t.Fatalf("code=%d stdout=%s stderr=%s", code, stdout, stderr)
+			}
+			var payload struct {
+				ReleaseEvidence releaseEvidenceStatus `json:"release_evidence"`
+				RegistryTrust   registryTrustContext  `json:"registry_trust"`
+			}
+			if err := json.Unmarshal([]byte(stdout), &payload); err != nil {
+				t.Fatalf("invalid doctor JSON: %v\n%s", err, stdout)
+			}
+			if !payload.ReleaseEvidence.FreshnessPolicyPresent || payload.ReleaseEvidence.FreshnessPolicyValid {
+				t.Fatalf("doctor freshness policy flags are wrong: %#v", payload.ReleaseEvidence)
+			}
+			if payload.ReleaseEvidence.FreshnessEvaluationAt != "" || payload.RegistryTrust.FreshnessEvaluationAt != "" {
+				t.Fatalf("doctor fell back to a freshness evaluation time: evidence=%#v trust=%#v", payload.ReleaseEvidence, payload.RegistryTrust)
+			}
+			if !strings.Contains(strings.Join(payload.ReleaseEvidence.Errors, "\n"), "freshness_policy: ") {
+				t.Fatalf("doctor did not report a freshness policy error: %#v", payload.ReleaseEvidence.Errors)
+			}
+			if tt.reportPresent {
+				if payload.RegistryTrust.VerificationFreshness != "policy_invalid" {
+					t.Fatalf("doctor trust freshness=%q want policy_invalid", payload.RegistryTrust.VerificationFreshness)
+				}
+				if !strings.Contains(strings.Join(payload.RegistryTrust.ReasonCodes, ","), "verification_freshness_policy_invalid") {
+					t.Fatalf("doctor trust reason codes did not include policy invalid: %#v", payload.RegistryTrust.ReasonCodes)
+				}
+			}
+		})
+	}
+}
+
+func TestFreshnessEvaluationUsesLatestVerificationTimestampAcrossDiscoveryAndDoctor(t *testing.T) {
+	t.Chdir(t.TempDir())
+	registry := `[{"id":"100","title":"테스트 API","provider":"data.go.kr","priority":"P1","operations":[{"name":"목록","endpoint":"https://apis.data.go.kr/test/list"}]}]`
+	writeTrustedRegistryEvidenceForTest(t, defaultRegistryPath, registry, "100", "목록")
+	setInstalledVerificationTimestampsForFreshnessTest(t, "2026-07-11T00:00:00Z", "2026-06-11T00:00:00Z")
+	writeFreshnessPolicyForTest(t, "2026-07-12T00:00:00Z", 30, 90)
+
+	policy := installedVerificationFreshnessPolicy()
+	if !policy.Valid || policy.AsOfText != "2026-07-11T00:00:00Z" || policy.FreshDays != 30 || policy.ExpireDays != 90 {
+		t.Fatalf("unexpected policy: %#v", policy)
+	}
+	index := installedOperationVerificationIndex()
+	context := index.Results[verificationContextKey("100", "목록")]
+	if context.Freshness != "fresh" || context.FreshnessAsOf != "2026-07-11T00:00:00Z" {
+		t.Fatalf("operation freshness did not use latest verification generated_at: %#v", context)
+	}
+
+	code, stdout, stderr := runTest([]string{"show", "100", "--json"}, nil, nil)
+	if code != exitOK || stderr != "" {
+		t.Fatalf("code=%d stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	for _, want := range []string{
+		`"freshness": "fresh"`,
+		`"freshness_as_of": "2026-07-11T00:00:00Z"`,
+		`"fresh_days": 30`,
+		`"expire_days": 90`,
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("expected %q in show output: %s", want, stdout)
+		}
+	}
+	if strings.Contains(stdout, `"freshness_as_of": "2026-07-12T00:00:00Z"`) {
+		t.Fatalf("show output used manifest.generated_at as evaluation time: %s", stdout)
+	}
+
+	code, stdout, stderr = runTest([]string{"doctor", "--json"}, nil, freshnessDoctorClientForTest("v1"))
+	if code != exitOK || stderr != "" {
+		t.Fatalf("code=%d stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	var payload struct {
+		ReleaseEvidence releaseEvidenceStatus `json:"release_evidence"`
+		RegistryTrust   registryTrustContext  `json:"registry_trust"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &payload); err != nil {
+		t.Fatalf("invalid doctor JSON: %v\n%s", err, stdout)
+	}
+	if !payload.ReleaseEvidence.FreshnessPolicyValid ||
+		payload.ReleaseEvidence.FreshnessEvaluationAt != "2026-07-11T00:00:00Z" ||
+		payload.ReleaseEvidence.FreshnessFreshDays != 30 ||
+		payload.ReleaseEvidence.FreshnessExpireDays != 90 {
+		t.Fatalf("doctor release evidence freshness did not use latest verification generated_at: %#v", payload.ReleaseEvidence)
+	}
+	if payload.RegistryTrust.VerificationFreshness != "policy_evaluated" ||
+		payload.RegistryTrust.FreshnessEvaluationAt != "2026-07-11T00:00:00Z" ||
+		payload.RegistryTrust.FreshnessFreshDays != 30 ||
+		payload.RegistryTrust.FreshnessExpireDays != 90 {
+		t.Fatalf("doctor registry trust freshness did not use latest verification generated_at: %#v", payload.RegistryTrust)
+	}
+
+	code, stdout, stderr = runTest([]string{"doctor"}, nil, freshnessDoctorClientForTest("v1"))
+	if code != exitOK || stderr != "" || !strings.Contains(stdout, "as of 2026-07-11T00:00:00Z; 30/90 day policy") {
+		t.Fatalf("code=%d stdout=%s stderr=%s", code, stdout, stderr)
+	}
+}
+
 func TestStaleVerificationProducesEvidenceWarningWithoutBlockingDryRun(t *testing.T) {
 	t.Chdir(t.TempDir())
 	registry := `[{"id":"100","title":"테스트 API","provider":"data.go.kr","priority":"P1","operations":[{"name":"목록","endpoint":"https://apis.data.go.kr/test/list"}]}]`
 	writeTrustedRegistryEvidenceForTest(t, defaultRegistryPath, registry, "100", "목록")
+	setInstalledVerificationTimestampsForFreshnessTest(t, "2026-07-11T00:00:00Z", "2026-05-11T00:00:00Z")
 	writeFreshnessPolicyForTest(t, "2026-07-11T00:00:00Z", 30, 90)
-	data, err := os.ReadFile(defaultReleaseVerificationPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	data = bytes.ReplaceAll(data, []byte("2026-07-11T00:00:00Z"), []byte("2026-05-11T00:00:00Z"))
-	if err := os.WriteFile(defaultReleaseVerificationPath, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
 	code, stdout, stderr := runTest(
 		[]string{"get", "100", "--operation", "목록", "--dry-run", "--json"},
 		fakeEnv{"DATAPAN_DATA_GO_KR_KEY": "secret-value"}, nil,
@@ -425,15 +794,8 @@ func TestHumanDryRunShowsStaleVerificationBoundaryWithoutChangingRequestOutput(t
 	t.Chdir(t.TempDir())
 	registry := `[{"id":"100","title":"테스트 API","provider":"data.go.kr","priority":"P1","operations":[{"name":"목록","endpoint":"https://apis.data.go.kr/test/list"}]}]`
 	writeTrustedRegistryEvidenceForTest(t, defaultRegistryPath, registry, "100", "목록")
+	setInstalledVerificationTimestampsForFreshnessTest(t, "2026-07-11T00:00:00Z", "2026-05-11T00:00:00Z")
 	writeFreshnessPolicyForTest(t, "2026-07-11T00:00:00Z", 30, 90)
-	data, err := os.ReadFile(defaultReleaseVerificationPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	data = bytes.ReplaceAll(data, []byte("2026-07-11T00:00:00Z"), []byte("2026-05-11T00:00:00Z"))
-	if err := os.WriteFile(defaultReleaseVerificationPath, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
 
 	code, stdout, stderr := runTest(
 		[]string{"get", "100", "--operation", "목록", "--dry-run"},
@@ -975,7 +1337,7 @@ func TestLiveVerifyRedactsCredentialFromTransportFailureEvidence(t *testing.T) {
 
 func TestRegistrySnapshotPreservesManifestBoundFreshnessContract(t *testing.T) {
 	registry := `[{"id":"100","title":"테스트 API","provider":"data.go.kr","priority":"P1","operations":[]}]`
-	policy := `{"schema_version":"datapan.sustainable-coverage-policy.v1","freshness":{"fresh_days":30,"expire_days":90,"missing_timestamp_classification":"unknown_timestamp","evaluation_time_source":"manifest.generated_at"}}`
+	policy := `{"schema_version":"datapan.sustainable-coverage-policy.v1","freshness":{"fresh_days":30,"expire_days":90,"missing_timestamp_classification":"unknown_timestamp","evaluation_time_source":"latest_verification.generated_at"}}`
 	report := `{"schema_version":"datapan.sustainable-coverage.v1","freshness":{"as_of":"2026-07-11T00:00:00Z","fresh_days":30,"expire_days":90,"fresh":1,"stale":0,"expired":0,"unknown_timestamp":0,"fresh_verified":1}}`
 	schema := `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object"}`
 	decision := `{"schema_version":"datapan.release-consumer-decision.v1","generated_at":"2026-07-11T00:00:00Z","provider":"datapan-registry","summary":{"release_decision":"safe_to_consume","canonical_registry_consumption":"compatible","manual_review_required":false,"manual_review_accepted":false},"consumer_actions":[{"consumer":"datapan-cli","action":"consume_canonical_registry","reason":"compatible"}]}`
@@ -1700,15 +2062,8 @@ func TestGeneratedCommandJSONUsesCommonStaleEvidenceWarning(t *testing.T) {
 	t.Chdir(t.TempDir())
 	registry := `[{"id":"100","title":"테스트 API","provider":"data.go.kr","priority":"P1","operations":[{"name":"목록","endpoint":"https://apis.data.go.kr/test/list"}]}]`
 	writeTrustedRegistryEvidenceForTest(t, defaultRegistryPath, registry, "100", "목록")
+	setInstalledVerificationTimestampsForFreshnessTest(t, "2026-07-11T00:00:00Z", "2026-05-11T00:00:00Z")
 	writeFreshnessPolicyForTest(t, "2026-07-11T00:00:00Z", 30, 90)
-	data, err := os.ReadFile(defaultReleaseVerificationPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	data = bytes.ReplaceAll(data, []byte("2026-07-11T00:00:00Z"), []byte("2026-05-11T00:00:00Z"))
-	if err := os.WriteFile(defaultReleaseVerificationPath, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
 	tests := [][]string{
 		{"curl", "100", "--operation", "목록", "--json"},
 		{"export", "--format", "postman", "100", "--operation", "목록", "--output", "collection.json", "--json"},
@@ -1775,15 +2130,8 @@ func TestCallBasedExportPreservesStaleWarningAndHumanFailure(t *testing.T) {
 	t.Chdir(t.TempDir())
 	registry := `[{"id":"100","title":"내보내기 테스트 API","provider":"data.go.kr","priority":"P1","operations":[{"name":"목록","endpoint":"https://apis.data.go.kr/test/list"}]}]`
 	writeTrustedRegistryEvidenceForTest(t, defaultRegistryPath, registry, "100", "목록")
+	setInstalledVerificationTimestampsForFreshnessTest(t, "2026-07-11T00:00:00Z", "2026-05-11T00:00:00Z")
 	writeFreshnessPolicyForTest(t, "2026-07-11T00:00:00Z", 30, 90)
-	verificationData, err := os.ReadFile(defaultReleaseVerificationPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	verificationData = bytes.ReplaceAll(verificationData, []byte("2026-07-11T00:00:00Z"), []byte("2026-05-11T00:00:00Z"))
-	if err := os.WriteFile(defaultReleaseVerificationPath, verificationData, 0o600); err != nil {
-		t.Fatal(err)
-	}
 	successClient := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"data":[{"value":1}]}`))}, nil
 	})
@@ -9013,15 +9361,8 @@ func TestSyncManifestPreservesStaleOperationEvidenceWarning(t *testing.T) {
 	t.Chdir(t.TempDir())
 	registry := `[{"id":"100","title":"테스트 API","provider":"data.go.kr","priority":"P1","operations":[{"name":"목록","endpoint":"https://apis.data.go.kr/test/list"}]}]`
 	writeTrustedRegistryEvidenceForTest(t, defaultRegistryPath, registry, "100", "목록")
+	setInstalledVerificationTimestampsForFreshnessTest(t, "2026-07-11T00:00:00Z", "2026-05-11T00:00:00Z")
 	writeFreshnessPolicyForTest(t, "2026-07-11T00:00:00Z", 30, 90)
-	verificationData, err := os.ReadFile(defaultReleaseVerificationPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	verificationData = bytes.ReplaceAll(verificationData, []byte("2026-07-11T00:00:00Z"), []byte("2026-05-11T00:00:00Z"))
-	if err := os.WriteFile(defaultReleaseVerificationPath, verificationData, 0o600); err != nil {
-		t.Fatal(err)
-	}
 	client := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"data":[{"value":1}]}`))}, nil
 	})

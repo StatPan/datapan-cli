@@ -418,11 +418,15 @@ compatibility and runtime manual-review boundaries. A failed online freshness
 check does not make an intact installed registry unusable.
 New Registry releases may include the manifest-bound sustainable coverage
 policy and report. The CLI preserves them and classifies each verification
-record against the policy's 30/90-day-style thresholds using
-`manifest.generated_at`, not the current machine clock. Stale or expired
-evidence is surfaced as a `stale_verification` warning with next actions; it is
-not silently treated as current and does not block a new provider request
-unless a future Registry consumer contract explicitly requires that behavior.
+record against the policy's 30/90-day-style thresholds using the `generated_at`
+of the manifest-bound `reports/latest-verification.json` report, not
+`manifest.json`'s `generated_at` or the current machine clock. If that report is
+missing, not bound by the manifest, mismatches the manifest, cannot be decoded,
+or has a missing or non-RFC3339 `generated_at`, the policy is invalid rather
+than falling back. Stale or expired evidence is surfaced as a
+`stale_verification` warning with next actions; it is not silently treated as
+current and does not block a new provider request unless a future Registry
+consumer contract explicitly requires that behavior.
 The CLI also preserves `release-consumer-decision.json`. A decision that tells
 `datapan-cli` to consume the canonical Registry remains executable even when
 release adoption still requires manual review; the manual-review boundary and
