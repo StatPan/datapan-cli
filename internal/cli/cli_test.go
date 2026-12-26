@@ -532,6 +532,19 @@ func TestInstalledFreshnessPolicyRequiresLatestVerificationEvaluationTimeSource(
 	}
 }
 
+func TestInstalledFreshnessPolicyAcceptsFractionalLatestVerificationTimestamp(t *testing.T) {
+	t.Chdir(t.TempDir())
+	writeRegistryInstallStateForTest(t, defaultRegistryPath, `[]`, "v1")
+	if err := writeJSONFile(defaultReleaseVerificationPath, map[string]any{"generated_at": "2026-12-25T01:21:55.047901Z"}); err != nil {
+		t.Fatal(err)
+	}
+	writeFreshnessPolicyForTest(t, "2026-10-07T00:00:00Z", 30, 90)
+	policy := installedVerificationFreshnessPolicy()
+	if !policy.Valid || policy.Error != "" || policy.AsOfText != "2026-12-25T01:21:55.047901Z" || policy.AsOf.IsZero() {
+		t.Fatalf("unexpected fractional timestamp policy: %#v", policy)
+	}
+}
+
 func TestInstalledFreshnessPolicyRejectsMissingOrInvalidLatestVerificationReport(t *testing.T) {
 	tests := []struct {
 		name          string
