@@ -1932,3 +1932,84 @@ func TestHuggingFaceEndpointReturningLegacyTagWithCustomAssetURLPreservesLegacyW
 		t.Fatalf("expected 0 offline network calls, got %d", networkCalls)
 	}
 }
+
+type httpRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f httpRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestMultiHopRedirectChainThroughNonStatPanGitHubToCDN(t *testing.T) {
+	registry := `[{"id":"317","title":"다단계 리다이렉트 비-StatPan 릴리스","provider":"data.go.kr","priority":"P2","operations":[]}]`
+	zipData := zipBytesForTest(t, datapanRegistryZipRegistryPath, registry)
+	const mirrorURL = "https://mirror.example.test/latest.zip"
+	const customGitHubURL = "https://github.com/example-org/custom-registry/releases/download/v2026.07.01/datapan-registry-snapshot.zip"
+	const legacyStatPanURL = "https://github.com/StatPan/datapan-registry/releases/download/v2026.07.15/datapan-registry-snapshot.zip"
+	const cdnURL = "https://release-assets.githubusercontent.com/github-production-release-asset-2e65be/999999/12345?rscd=attachment%3B%20filename%3Ddatapan-registry-snapshot.zip"
+
+	t.Run("mirror -> non-StatPan GitHub -> CDN succeeds cleanly without legacy warning", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		client := &http.Client{Transport: httpRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			resp := &http.Response{StatusCode: 200, Header: make(http.Header), Request: req, Body: io.NopCloser(bytes.NewReader(zipData))}
+			switch req.URL.String() {
+			case mirrorURL:
+				resp.StatusCode = http.StatusFound
+				resp.Header.Set("Location", customGitHubURL)
+			case customGitHubURL:
+				resp.StatusCode = http.StatusFound
+				resp.Header.Set("Location", cdnURL)
+			case cdnURL:
+			default:
+				t.Fatalf("unexpected URL: %s", req.URL)
+			}
+			return resp, nil
+		})}
+		code, stdout, stderr := runTest([]string{"catalog", "install", "datapan-registry", "--url", mirrorURL, "--json"}, nil, client)
+		if code != exitOK || stderr != "" || strings.Contains(stdout, "legacy_source_warning") {
+			t.Fatalf("custom mirror -> non-StatPan GitHub -> CDN chain must succeed cleanly: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+		}
+	})
+
+	t.Run("mirror -> non-StatPan GitHub -> StatPan legacy release is still blocked", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		client := &http.Client{Transport: httpRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			resp := &http.Response{StatusCode: 200, Header: make(http.Header), Request: req, Body: io.NopCloser(bytes.NewReader(zipData))}
+			switch req.URL.String() {
+			case mirrorURL:
+				resp.StatusCode = http.StatusFound
+				resp.Header.Set("Location", customGitHubURL)
+			case customGitHubURL:
+				resp.StatusCode = http.StatusFound
+				resp.Header.Set("Location", legacyStatPanURL)
+			case legacyStatPanURL:
+				t.Fatalf("blocked StatPan legacy hop must never be requested: %s", req.URL)
+			default:
+				t.Fatalf("unexpected URL: %s", req.URL)
+			}
+			return resp, nil
+		})}
+		code, stdout, stderr := runTest([]string{"catalog", "install", "datapan-registry", "--url", mirrorURL, "--json"}, nil, client)
+		if code != exitRequest || stderr != "" || !strings.Contains(stdout, `"category": "legacy_github_release_blocked"`) {
+			t.Fatalf("mirror -> custom -> StatPan legacy chain must be blocked: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+		}
+	})
+
+	t.Run("mirror -> CDN directly without non-StatPan GitHub hop is still blocked", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		client := &http.Client{Transport: httpRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			resp := &http.Response{StatusCode: 200, Header: make(http.Header), Request: req, Body: io.NopCloser(bytes.NewReader(zipData))}
+			switch req.URL.String() {
+			case mirrorURL:
+				resp.StatusCode = http.StatusFound
+				resp.Header.Set("Location", cdnURL)
+			case cdnURL:
+				t.Fatalf("blocked direct CDN legacy hop must never be requested: %s", req.URL)
+			default:
+				t.Fatalf("unexpected URL: %s", req.URL)
+			}
+			return resp, nil
+		})}
+		code, stdout, stderr := runTest([]string{"catalog", "install", "datapan-registry", "--url", mirrorURL, "--json"}, nil, client)
+		if code != exitRequest || stderr != "" || !strings.Contains(stdout, `"category": "legacy_github_release_blocked"`) {
+			t.Fatalf("mirror -> CDN direct legacy chain must be blocked: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+		}
+	})
+}

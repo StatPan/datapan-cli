@@ -136,6 +136,67 @@ type RealHTTPClient struct {
 	blockLegacyGitHubRedirects bool
 	isLegacyRedirectURL        func(string) bool
 	onLegacyRedirect           func(string)
+	onNonStatPanRedirect       func(string)
+}
+
+func redirectChainFromNonStatPanGitHub(via []*http.Request) bool {
+	found := false
+	for _, hop := range via {
+		if hop == nil || hop.URL == nil {
+			continue
+		}
+		raw := hop.URL.String()
+		if isExplicitStatPanGitHubReleaseURL(raw) {
+			return false
+		}
+		if isNonStatPanGitHubReleaseURL(raw) {
+			found = true
+		}
+	}
+	return found
+}
+
+func redirectHopIsLegacy(next *http.Request, via []*http.Request, baseMatcher func(string) bool) bool {
+	if next == nil || next.URL == nil {
+		return false
+	}
+	target := next.URL.String()
+	if isExplicitStatPanGitHubReleaseURL(target) {
+		return true
+	}
+	if redirectChainFromNonStatPanGitHub(via) {
+		return false
+	}
+	if baseMatcher == nil {
+		baseMatcher = isLegacyDatapanRegistryGitHubReleaseURL
+	}
+	return baseMatcher(target)
+}
+
+func inspectRegistryRedirectHop(
+	next *http.Request,
+	via []*http.Request,
+	allowLegacyGitHubRelease bool,
+	baseMatcher func(string) bool,
+	onLegacyRedirect func(string),
+	onNonStatPanRedirect func(string),
+) error {
+	if next == nil || next.URL == nil {
+		return nil
+	}
+	target := next.URL.String()
+	if !isExplicitStatPanGitHubReleaseURL(target) && isNonStatPanGitHubReleaseURL(target) && onNonStatPanRedirect != nil {
+		onNonStatPanRedirect(target)
+	}
+	if redirectHopIsLegacy(next, via, baseMatcher) {
+		if onLegacyRedirect != nil {
+			onLegacyRedirect(target)
+		}
+		if !allowLegacyGitHubRelease {
+			return legacyDatapanRegistryGitHubReleaseError(target)
+		}
+	}
+	return nil
 }
 
 func (c RealHTTPClient) Do(req *http.Request) (*http.Response, error) {
@@ -145,7 +206,7 @@ func (c RealHTTPClient) Do(req *http.Request) (*http.Response, error) {
 	}
 	if c.rejectRedirects {
 		datago.ConfigureSingleRequestClient(client)
-	} else if c.blockLegacyGitHubRedirects || c.onLegacyRedirect != nil {
+	} else if c.blockLegacyGitHubRedirects || c.onLegacyRedirect != nil || c.onNonStatPanRedirect != nil {
 		matcher := c.isLegacyRedirectURL
 		if matcher == nil {
 			matcher = isLegacyDatapanRegistryGitHubReleaseURL
@@ -154,21 +215,13 @@ func (c RealHTTPClient) Do(req *http.Request) (*http.Response, error) {
 			if len(via) >= 10 {
 				return errors.New("stopped after 10 redirects")
 			}
-			if next != nil && next.URL != nil && matcher(next.URL.String()) {
-				if c.onLegacyRedirect != nil {
-					c.onLegacyRedirect(next.URL.String())
-				}
-				if c.blockLegacyGitHubRedirects {
-					return legacyDatapanRegistryGitHubReleaseError(next.URL.String())
-				}
-			}
-			return nil
+			return inspectRegistryRedirectHop(next, via, !c.blockLegacyGitHubRedirects, matcher, c.onLegacyRedirect, c.onNonStatPanRedirect)
 		}
 	}
 	return client.Do(req)
 }
 
-func registryDownloadHTTPClient(base HTTPClient, allowLegacyGitHubRelease bool, matcher func(string) bool, onLegacyRedirect func(string)) HTTPClient {
+func registryDownloadHTTPClient(base HTTPClient, allowLegacyGitHubRelease bool, matcher func(string) bool, onLegacyRedirect func(string), onNonStatPanRedirect func(string)) HTTPClient {
 	if matcher == nil {
 		matcher = isLegacyDatapanRegistryGitHubReleaseURL
 	}
@@ -177,6 +230,7 @@ func registryDownloadHTTPClient(base HTTPClient, allowLegacyGitHubRelease bool, 
 			blockLegacyGitHubRedirects: !allowLegacyGitHubRelease,
 			isLegacyRedirectURL:        matcher,
 			onLegacyRedirect:           onLegacyRedirect,
+			onNonStatPanRedirect:       onNonStatPanRedirect,
 		}
 	}
 	switch c := base.(type) {
@@ -194,6 +248,15 @@ func registryDownloadHTTPClient(base HTTPClient, allowLegacyGitHubRelease bool, 
 				onLegacyRedirect(target)
 			}
 		}
+		if onNonStatPanRedirect != nil {
+			prev := c.onNonStatPanRedirect
+			c.onNonStatPanRedirect = func(target string) {
+				if prev != nil {
+					prev(target)
+				}
+				onNonStatPanRedirect(target)
+			}
+		}
 		return c
 	case *RealHTTPClient:
 		if c == nil {
@@ -201,6 +264,7 @@ func registryDownloadHTTPClient(base HTTPClient, allowLegacyGitHubRelease bool, 
 				blockLegacyGitHubRedirects: !allowLegacyGitHubRelease,
 				isLegacyRedirectURL:        matcher,
 				onLegacyRedirect:           onLegacyRedirect,
+				onNonStatPanRedirect:       onNonStatPanRedirect,
 			}
 		}
 		cloned := *c
@@ -217,6 +281,15 @@ func registryDownloadHTTPClient(base HTTPClient, allowLegacyGitHubRelease bool, 
 				onLegacyRedirect(target)
 			}
 		}
+		if onNonStatPanRedirect != nil {
+			prev := cloned.onNonStatPanRedirect
+			cloned.onNonStatPanRedirect = func(target string) {
+				if prev != nil {
+					prev(target)
+				}
+				onNonStatPanRedirect(target)
+			}
+		}
 		return cloned
 	case *http.Client:
 		if c == nil {
@@ -224,18 +297,14 @@ func registryDownloadHTTPClient(base HTTPClient, allowLegacyGitHubRelease bool, 
 				blockLegacyGitHubRedirects: !allowLegacyGitHubRelease,
 				isLegacyRedirectURL:        matcher,
 				onLegacyRedirect:           onLegacyRedirect,
+				onNonStatPanRedirect:       onNonStatPanRedirect,
 			}
 		}
 		cloned := *c
 		prev := cloned.CheckRedirect
 		cloned.CheckRedirect = func(next *http.Request, via []*http.Request) error {
-			if next != nil && next.URL != nil && matcher(next.URL.String()) {
-				if onLegacyRedirect != nil {
-					onLegacyRedirect(next.URL.String())
-				}
-				if !allowLegacyGitHubRelease {
-					return legacyDatapanRegistryGitHubReleaseError(next.URL.String())
-				}
+			if err := inspectRegistryRedirectHop(next, via, allowLegacyGitHubRelease, matcher, onLegacyRedirect, onNonStatPanRedirect); err != nil {
+				return err
 			}
 			if prev != nil {
 				return prev(next, via)
@@ -2427,11 +2496,16 @@ func (a app) fetchDatapanRegistryReleaseWithOptions(releaseURL string, allowLega
 			out.ShardsAssetURL = asset.BrowserDownloadURL
 		}
 	}
+	finalURLLegacy := isLegacyDatapanRegistryGitHubReleaseURL(download.FinalURL)
+	if download.NonStatPanURL != "" && out.LegacySourceURL == "" {
+		finalURLLegacy = isExplicitStatPanGitHubReleaseURL(download.FinalURL)
+	}
 	isNonStatPanSource := out.LegacySourceURL == "" &&
 		!isLegacyDatapanRegistryGitHubReleaseURL(releaseURL) &&
-		!isLegacyDatapanRegistryGitHubReleaseURL(download.FinalURL) &&
+		!finalURLLegacy &&
 		(isNonStatPanGitHubReleaseURL(releaseURL) ||
 			isNonStatPanGitHubReleaseURL(download.FinalURL) ||
+			isNonStatPanGitHubReleaseURL(download.NonStatPanURL) ||
 			hasNonStatPanGitHubReleaseURL(metaURLs...))
 	if legacyMetaURL := legacySourceURLFromMetadata(isNonStatPanSource, metaURLs...); legacyMetaURL != "" {
 		out.LegacySourceURL = firstNonEmpty(out.LegacySourceURL, legacyMetaURL)
@@ -2440,6 +2514,7 @@ func (a app) fetchDatapanRegistryReleaseWithOptions(releaseURL string, allowLega
 		out.DatasetID = nonStatPanGitHubRepoID(
 			releaseURL,
 			download.FinalURL,
+			download.NonStatPanURL,
 			payload.HTMLURL,
 			payload.URL,
 			payload.AssetsURL,
@@ -3050,9 +3125,10 @@ func legacyDatapanRegistryGitHubReleaseError(target string) error {
 }
 
 type downloadedBytes struct {
-	Data      []byte
-	FinalURL  string
-	LegacyURL string
+	Data          []byte
+	FinalURL      string
+	LegacyURL     string
+	NonStatPanURL string
 }
 
 func (a app) downloadBytes(rawURL string) ([]byte, error) {
@@ -3081,6 +3157,7 @@ func (a app) downloadBytesDetailed(rawURL string, maximumBytes int64, allowLegac
 		isLegacyURL = isExplicitStatPanGitHubReleaseURL
 	}
 	legacyURL := ""
+	nonStatPanURL := ""
 	if isLegacyURL(rawURL) {
 		if !allowLegacyGitHubRelease {
 			return downloadedBytes{}, legacyDatapanRegistryGitHubReleaseError(rawURL)
@@ -3099,6 +3176,10 @@ func (a app) downloadBytesDetailed(rawURL string, maximumBytes int64, allowLegac
 	client := registryDownloadHTTPClient(a.http, allowLegacyGitHubRelease, isLegacyURL, func(target string) {
 		if legacyURL == "" {
 			legacyURL = sanitizeLegacyReleaseURL(target)
+		}
+	}, func(target string) {
+		if nonStatPanURL == "" {
+			nonStatPanURL = sanitizeLegacyReleaseURL(target)
 		}
 	})
 	resp, err := client.Do(req)
@@ -3120,7 +3201,11 @@ func (a app) downloadBytesDetailed(rawURL string, maximumBytes int64, allowLegac
 	finalURL := rawURL
 	if resp.Request != nil && resp.Request.URL != nil && strings.TrimSpace(resp.Request.URL.String()) != "" {
 		finalURL = resp.Request.URL.String()
-		if isLegacyURL(finalURL) {
+		postMatcher := isLegacyURL
+		if nonStatPanURL != "" && legacyURL == "" {
+			postMatcher = isExplicitStatPanGitHubReleaseURL
+		}
+		if postMatcher(finalURL) {
 			if !allowLegacyGitHubRelease {
 				return downloadedBytes{}, legacyDatapanRegistryGitHubReleaseError(finalURL)
 			}
@@ -3161,7 +3246,7 @@ func (a app) downloadBytesDetailed(rawURL string, maximumBytes int64, allowLegac
 		}
 		return downloadedBytes{}, fmt.Errorf("download %s expected %d bytes, got %d", rawURL, resp.ContentLength, len(body))
 	}
-	return downloadedBytes{Data: body, FinalURL: finalURL, LegacyURL: legacyURL}, nil
+	return downloadedBytes{Data: body, FinalURL: finalURL, LegacyURL: legacyURL, NonStatPanURL: nonStatPanURL}, nil
 }
 
 type registryDistributionError struct {
