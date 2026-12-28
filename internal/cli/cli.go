@@ -3047,6 +3047,21 @@ func isNonStatPanGitHubReleaseURL(raw string) bool {
 	}
 }
 
+func isSensitiveQueryParamKey(lowerKey string) bool {
+	switch lowerKey {
+	case "se", "sp", "sr", "sv", "st", "spr", "si", "sig", "skoid", "sktid", "skt", "ske", "sks", "skv":
+		return true
+	}
+	for _, marker := range []string{
+		"sig", "token", "jwt", "secret", "key", "auth", "cred", "pass", "cookie", "session", "sas",
+	} {
+		if strings.Contains(lowerKey, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 func sanitizeLegacyReleaseURL(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -3063,10 +3078,24 @@ func sanitizeLegacyReleaseURL(raw string) string {
 	case "objects.githubusercontent.com", "release-assets.githubusercontent.com":
 		safe := url.Values{}
 		for key, values := range u.Query() {
-			switch strings.ToLower(key) {
-			case "response-content-disposition", "rscd", "filename":
+			lowerKey := strings.ToLower(strings.TrimSpace(key))
+			if isSensitiveQueryParamKey(lowerKey) {
+				continue
+			}
+			switch lowerKey {
+			case "response-content-disposition", "rscd", "filename", "name":
 				for _, value := range values {
 					safe.Add(key, value)
+				}
+			default:
+				for _, value := range values {
+					if containsLegacyDatapanRegistryAssetMarker(value) {
+						safe.Add(key, value)
+					} else if strings.Contains(value, "%") {
+						if decoded, err := url.QueryUnescape(value); err == nil && containsLegacyDatapanRegistryAssetMarker(decoded) {
+							safe.Add(key, value)
+						}
+					}
 				}
 			}
 		}
@@ -10213,9 +10242,18 @@ func (a app) localRegistryTrust() registryTrustContext {
 		trust.ManifestBinding = "missing"
 		trust.ReasonCodes = append(trust.ReasonCodes, "registry_manifest_binding_missing")
 	}
+	legacyProvenance := isLegacyDatapanRegistryProvenance(provenance)
+	applyLegacyTrustDiagnostics := func() {
+		if !legacyProvenance {
+			return
+		}
+		trust.ReasonCodes = append(trust.ReasonCodes, "legacy_github_release_source")
+		trust.NextSteps = append(trust.NextSteps, "datapan catalog install datapan-registry --json")
+	}
 	if !sameFilePath(a.registryPath, provenance.RegistryPath) {
 		trust.ReasonCodes = append(trust.ReasonCodes, "active_registry_differs_from_provenance")
 		trust.NextSteps = append(trust.NextSteps, "install provenance for the active registry path")
+		applyLegacyTrustDiagnostics()
 		return trust
 	}
 
@@ -10226,6 +10264,7 @@ func (a app) localRegistryTrust() registryTrustContext {
 		trust.ExecutionAllowed = false
 		trust.ReasonCodes = append(trust.ReasonCodes, "registry_integrity_check_failed")
 		trust.NextSteps = append(trust.NextSteps, "datapan init --json")
+		applyLegacyTrustDiagnostics()
 		return trust
 	}
 	trust.RegistryDigestMatches = &matches
@@ -10235,6 +10274,7 @@ func (a app) localRegistryTrust() registryTrustContext {
 		trust.ExecutionAllowed = false
 		trust.ReasonCodes = append(trust.ReasonCodes, "registry_digest_mismatch")
 		trust.NextSteps = append(trust.NextSteps, "datapan init --json")
+		applyLegacyTrustDiagnostics()
 		return trust
 	}
 	trust.Integrity = "verified"
@@ -10242,10 +10282,7 @@ func (a app) localRegistryTrust() registryTrustContext {
 	if trust.ManifestBinding != "verified" {
 		trust.Status = "unverified"
 	}
-	if isLegacyDatapanRegistryProvenance(provenance) {
-		trust.ReasonCodes = append(trust.ReasonCodes, "legacy_github_release_source")
-		trust.NextSteps = append(trust.NextSteps, "datapan catalog install datapan-registry --json")
-	}
+	applyLegacyTrustDiagnostics()
 
 	releaseEvidence := installedReleaseEvidenceStatus(a.registryPath)
 	if releaseEvidence.ErrorActionCatalogPresent && !releaseEvidence.ErrorActionCatalogValid {
@@ -10892,11 +10929,26 @@ func (a app) registryReleaseStatus(registrySource, registryPath string) registry
 	status.RuntimeManualReview = provenance.RuntimeManualReview
 	status.RuntimeCompatibilityEffect = provenance.RuntimeCompatibilityRisk
 
+	legacyProvenance := isLegacyDatapanRegistryProvenance(provenance)
+	applyLegacyReleaseDiagnostics := func() {
+		if !legacyProvenance {
+			return
+		}
+		stale := true
+		current := false
+		status.Stale = &stale
+		status.Current = &current
+		status.LegacySource = true
+		status.Warning = legacyDatapanRegistryGitHubReleaseWarning
+		status.NextSteps = append(status.NextSteps, "datapan catalog install datapan-registry --json")
+	}
+
 	matches := registryPath != "" && sameFilePath(registryPath, provenance.RegistryPath)
 	status.ActiveRegistryMatches = &matches
 	if !matches {
 		status.Reason = "active_registry_differs_from_provenance"
 		status.NextSteps = append(status.NextSteps, "use the installed registry or run datapan init --registry PATH --json for the active path")
+		applyLegacyReleaseDiagnostics()
 		return status
 	}
 
@@ -10905,12 +10957,14 @@ func (a app) registryReleaseStatus(registrySource, registryPath string) registry
 		status.Reason = "registry_integrity_check_failed"
 		status.LatestFetchError = err.Error()
 		status.NextSteps = append(status.NextSteps, "datapan init --json")
+		applyLegacyReleaseDiagnostics()
 		return status
 	}
 	status.RegistryDigestMatches = &digestMatches
 	if !digestMatches {
 		status.Reason = "registry_digest_mismatch"
 		status.NextSteps = append(status.NextSteps, "datapan init --json")
+		applyLegacyReleaseDiagnostics()
 		return status
 	}
 
@@ -10922,15 +10976,9 @@ func (a app) registryReleaseStatus(registrySource, registryPath string) registry
 		status.RuntimeCompatibilityEffect = compatibility.RuntimeCompatibilityEffect
 	}
 
-	if isLegacyDatapanRegistryProvenance(provenance) {
-		stale := true
-		current := false
-		status.Stale = &stale
-		status.Current = &current
-		status.LegacySource = true
+	if legacyProvenance {
 		status.Reason = "legacy_github_release_source"
-		status.Warning = legacyDatapanRegistryGitHubReleaseWarning
-		status.NextSteps = append(status.NextSteps, "datapan catalog install datapan-registry --json")
+		applyLegacyReleaseDiagnostics()
 		return status
 	}
 
@@ -11085,7 +11133,11 @@ func printRegistryReleaseStatus(w io.Writer, status registryReleaseStatus) {
 		fmt.Fprintf(w, ", latest %s", status.LatestTag)
 	}
 	if status.RegistryDigestMatches != nil && !*status.RegistryDigestMatches {
-		fmt.Fprint(w, " (integrity mismatch)")
+		if status.LegacySource {
+			fmt.Fprint(w, " (integrity mismatch, stale: legacy GitHub Release source)")
+		} else {
+			fmt.Fprint(w, " (integrity mismatch)")
+		}
 	} else if status.LegacySource {
 		fmt.Fprint(w, " (stale: legacy GitHub Release source)")
 	} else if status.Stale != nil && *status.Stale {

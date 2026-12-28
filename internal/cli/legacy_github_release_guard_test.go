@@ -2013,3 +2013,119 @@ func TestMultiHopRedirectChainThroughNonStatPanGitHubToCDN(t *testing.T) {
 		}
 	})
 }
+
+func TestOptInLegacyCDNQueryParamPreservedAndSecretsStripped(t *testing.T) {
+	t.Chdir(t.TempDir())
+	const cdnURL = "https://release-assets.githubusercontent.com/github-production-release-asset-2e65be/123/456?name=datapan-registry-snapshot.zip&sig=TOPSECRET&token=SHOULDSTRIP"
+	registry := `[{"id":"318","title":"CDN 쿼리 레거시 마커 보존","provider":"data.go.kr","priority":"P2","operations":[]}]`
+	zipData := zipBytesForTest(t, datapanRegistryZipRegistryPath, registry)
+	client := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() != cdnURL {
+			t.Fatalf("unexpected URL: %s", req.URL)
+		}
+		return &http.Response{
+			StatusCode: 200,
+			Body:       io.NopCloser(bytes.NewReader(zipData)),
+			Header:     make(http.Header),
+			Request:    req,
+		}, nil
+	})
+	code, stdout, stderr := runTest([]string{"catalog", "install", "datapan-registry", "--url", cdnURL, "--json"}, nil, client)
+	if code != exitRequest || stderr != "" || !strings.Contains(stdout, `"category": "legacy_github_release_blocked"`) {
+		t.Fatalf("expected default install to block legacy CDN query param: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	if strings.Contains(stdout, "TOPSECRET") || strings.Contains(stdout, "SHOULDSTRIP") {
+		t.Fatalf("error output leaked presigned secrets: %s", stdout)
+	}
+	code, stdout, stderr = runTest([]string{"catalog", "install", "datapan-registry", "--url", cdnURL, "--allow-legacy-github-release", "--json"}, nil, client)
+	if code != exitOK || stderr != "" || !strings.Contains(stdout, `"legacy_source_warning"`) {
+		t.Fatalf("expected opt-in install to succeed with legacy warning: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	if strings.Contains(stdout, "TOPSECRET") || strings.Contains(stdout, "SHOULDSTRIP") {
+		t.Fatalf("opt-in output leaked presigned secrets: %s", stdout)
+	}
+	prov, err := readRegistryInstallProvenance(defaultRegistryInstallProvenancePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(prov.AssetURL, "TOPSECRET") || strings.Contains(prov.AssetURL, "SHOULDSTRIP") {
+		t.Fatalf("provenance leaked presigned secrets: %s", prov.AssetURL)
+	}
+	noNet := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		t.Fatalf("offline status/doctor must not hit network, got %s", req.URL)
+		return nil, nil
+	})
+	for _, cmd := range []string{"status", "doctor"} {
+		code, out, errOut := runTest([]string{cmd, "--json"}, nil, noNet)
+		if code != exitOK || errOut != "" {
+			t.Fatalf("%s failed: code=%d out=%s err=%s", cmd, code, out, errOut)
+		}
+		var payload struct {
+			RegistryRelease registryReleaseStatus `json:"registry_release"`
+		}
+		if err := json.Unmarshal([]byte(out), &payload); err != nil {
+			t.Fatalf("decode %s JSON: %v", cmd, err)
+		}
+		rr := payload.RegistryRelease
+		if !rr.LegacySource || rr.Stale == nil || !*rr.Stale || rr.Current == nil || *rr.Current || rr.Reason != "legacy_github_release_source" {
+			t.Fatalf("%s lost legacy provenance classification after sanitization: %#v", cmd, rr)
+		}
+	}
+}
+
+func TestLegacyProvenanceDiagnosticsCoexistWithIntegrityMismatch(t *testing.T) {
+	t.Chdir(t.TempDir())
+	registry := `[{"id":"319","title":"무결성 불일치와 레거시 진단 공존","provider":"data.go.kr","priority":"P2","operations":[]}]`
+	zipData := zipBytesForTest(t, datapanRegistryZipRegistryPath, registry)
+	const asset = "https://github.com/StatPan/datapan-registry/releases/download/v2026.07.15/datapan-registry-snapshot.zip"
+	client := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() != asset {
+			t.Fatalf("unexpected URL: %s", req.URL)
+		}
+		return &http.Response{
+			StatusCode: 200,
+			Body:       io.NopCloser(bytes.NewReader(zipData)),
+			Header:     make(http.Header),
+			Request:    req,
+		}, nil
+	})
+	code, stdout, stderr := runTest([]string{"catalog", "install", "datapan-registry", "--url", asset, "--allow-legacy-github-release", "--json"}, nil, client)
+	if code != exitOK || stderr != "" {
+		t.Fatalf("opt-in install failed: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	if err := os.WriteFile(defaultRegistryPath, []byte(strings.Replace(registry, "공존", "수정됨", 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	noNet := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		t.Fatalf("offline status/doctor must not hit network, got %s", req.URL)
+		return nil, nil
+	})
+	for _, cmd := range []string{"status", "doctor"} {
+		code, out, errOut := runTest([]string{cmd, "--json"}, nil, noNet)
+		if code != exitOK || errOut != "" {
+			t.Fatalf("%s failed: code=%d out=%s err=%s", cmd, code, out, errOut)
+		}
+		var payload struct {
+			RegistryRelease registryReleaseStatus `json:"registry_release"`
+			RegistryTrust   registryTrustContext  `json:"registry_trust"`
+			NextSteps       []string              `json:"next_steps"`
+		}
+		if err := json.Unmarshal([]byte(out), &payload); err != nil {
+			t.Fatalf("decode %s JSON: %v", cmd, err)
+		}
+		rr := payload.RegistryRelease
+		if rr.RegistryDigestMatches == nil || *rr.RegistryDigestMatches || rr.Reason != "registry_digest_mismatch" {
+			t.Fatalf("%s lost integrity mismatch diagnostics: %#v", cmd, rr)
+		}
+		if !rr.LegacySource || rr.Stale == nil || !*rr.Stale || rr.Current == nil || *rr.Current || rr.Warning == "" {
+			t.Fatalf("%s suppressed legacy provenance diagnostics on integrity mismatch: %#v", cmd, rr)
+		}
+		if !slices.Contains(rr.NextSteps, "datapan catalog install datapan-registry --json") {
+			t.Fatalf("%s missing Hugging Face refresh next step in registry_release: %v", cmd, rr.NextSteps)
+		}
+		if !slices.Contains(payload.RegistryTrust.ReasonCodes, "registry_digest_mismatch") ||
+			!slices.Contains(payload.RegistryTrust.ReasonCodes, "legacy_github_release_source") {
+			t.Fatalf("%s registry_trust missing coexisting reason codes: %v", cmd, payload.RegistryTrust.ReasonCodes)
+		}
+	}
+}
