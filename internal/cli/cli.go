@@ -2433,6 +2433,10 @@ func (a app) fetchDatapanRegistryReleaseWithOptions(releaseURL string, allowLega
 	if legacyMetaURL := legacySourceURLFromMetadata(isNonStatPanSource, metaURLs...); legacyMetaURL != "" {
 		out.LegacySourceURL = firstNonEmpty(out.LegacySourceURL, legacyMetaURL)
 		isNonStatPanSource = false
+	} else if isNonStatPanSource && !isNonStatPanGitHubReleaseURL(out.ResolvedReleaseURL) {
+		if customMetaURL := nonStatPanMetadataURL(payload.HTMLURL, payload.URL, payload.AssetsURL); customMetaURL != "" {
+			out.ResolvedReleaseURL = customMetaURL
+		}
 	}
 	out.NonStatPanGitHubSource = isNonStatPanSource
 	isLegacyAssetURL := isLegacyDatapanRegistryGitHubReleaseURL
@@ -2810,6 +2814,15 @@ func matchGitHubUserContentAsset(u *url.URL, cleanedPath string, predicate func(
 	return false
 }
 
+func nonStatPanMetadataURL(urls ...string) string {
+	for _, raw := range urls {
+		if isNonStatPanGitHubReleaseURL(raw) {
+			return sanitizeLegacyReleaseURL(normalizeGitHubReleaseURL(raw))
+		}
+	}
+	return ""
+}
+
 func hasNonStatPanGitHubReleaseURL(urls ...string) bool {
 	found := false
 	for _, raw := range urls {
@@ -2972,10 +2985,7 @@ func isLegacyDatapanRegistryProvenance(p registryInstallProvenance) bool {
 	if isLegacyDatapanRegistryGitHubReleaseURL(p.AssetURL) || isLegacyDatapanRegistryGitHubReleaseURL(p.ShardsAssetURL) {
 		return true
 	}
-	if isLegacyDatapanRegistryReleaseTag(p.ReleaseTag) {
-		return strings.TrimSpace(p.ReleaseAPIURL) == "" || isHuggingFaceDatasetAPI(p.ReleaseAPIURL)
-	}
-	return false
+	return isLegacyDatapanRegistryReleaseTag(p.ReleaseTag)
 }
 
 func legacyDatapanRegistryGitHubReleaseError(target string) error {
@@ -10906,6 +10916,11 @@ func releaseURLForLatestCheck(releaseURL string) string {
 	}
 	if before, _, found := strings.Cut(releaseURL, "/releases/tags/"); found {
 		return before + "/releases/latest"
+	}
+	if before, after, found := strings.Cut(releaseURL, "/releases/"); found && after != "" && after != "latest" {
+		if u, err := url.Parse(releaseURL); err == nil && strings.TrimRight(strings.ToLower(u.Hostname()), ".") == "api.github.com" {
+			return before + "/releases/latest"
+		}
 	}
 	if strings.TrimSpace(releaseURL) == "" {
 		return defaultDatapanRegistryReleaseAPI
