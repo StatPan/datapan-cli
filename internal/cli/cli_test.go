@@ -5533,7 +5533,7 @@ func TestCatalogInstallDatapanRegistryUsesGitHubTokenForAPIOnly(t *testing.T) {
 			return nil, nil
 		}
 	})
-	code, stdout, stderr := runTest([]string{"catalog", "install", "datapan-registry", "--registry", output, "--release-url", defaultDatapanRegistryGitHubReleaseAPI, "--json"}, fakeEnv{"GH_TOKEN": "secret-token"}, client)
+	code, stdout, stderr := runTest([]string{"catalog", "install", "datapan-registry", "--registry", output, "--release-url", defaultDatapanRegistryGitHubReleaseAPI, "--allow-legacy-github-release", "--json"}, fakeEnv{"GH_TOKEN": "secret-token"}, client)
 	if code != exitOK {
 		t.Fatalf("code=%d stdout=%s stderr=%s", code, stdout, stderr)
 	}
@@ -5579,7 +5579,7 @@ func TestCatalogInstallDatapanRegistryAcceptsGitHubReleasePageURL(t *testing.T) 
 			return nil, nil
 		}
 	})
-	code, stdout, stderr := runTest([]string{"catalog", "install", "datapan-registry", "--registry", output, "--release-url", "https://github.com/StatPan/datapan-registry/releases/tag/vtest", "--json"}, nil, client)
+	code, stdout, stderr := runTest([]string{"catalog", "install", "datapan-registry", "--registry", output, "--release-url", "https://github.com/StatPan/datapan-registry/releases/tag/vtest", "--allow-legacy-github-release", "--json"}, nil, client)
 	if code != exitOK {
 		t.Fatalf("code=%d stdout=%s stderr=%s", code, stdout, stderr)
 	}

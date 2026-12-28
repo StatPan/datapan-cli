@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -81,7 +82,12 @@ const defaultCallTimeout = 30 * time.Second
 // It keeps a provider response from exhausting the caller's local resources.
 const maxCallResponseBytes int64 = 2 << 20
 const defaultDatapanRegistryReleaseAPI = "https://huggingface.co/api/datasets/StatPan/datapan-registry"
+
+// defaultDatapanRegistryGitHubReleaseAPI is the legacy StatPan/datapan-registry
+// GitHub Releases endpoint (frozen at v2026.07.15). Canonical Registry releases
+// are distributed via Hugging Face (defaultDatapanRegistryReleaseAPI).
 const defaultDatapanRegistryGitHubReleaseAPI = "https://api.github.com/repos/StatPan/datapan-registry/releases/latest"
+const legacyDatapanRegistryGitHubReleaseWarning = "legacy StatPan/datapan-registry GitHub Releases are deprecated and frozen at v2026.07.15; refresh from canonical Hugging Face Dataset StatPan/datapan-registry (" + defaultDatapanRegistryReleaseAPI + ")"
 const datapanRegistryHFDatasetID = "StatPan/datapan-registry"
 const datapanRegistryHFRegistryPath = "data/data-go-kr.registry.json"
 const datapanRegistryHFManifestPath = "release/registry-shards.json"
@@ -1606,7 +1612,7 @@ func catalogImportTimeout(enrichLinkDetails bool, enrichLimit int) time.Duration
 
 func (a app) catalogInstall(args []string, jsonOut bool) int {
 	if len(args) == 0 || args[0] != "datapan-registry" {
-		return a.fail(exitUsage, "usage: datapan catalog install datapan-registry [--registry PATH] [--url URL] [--release-url URL] [--json]")
+		return a.fail(exitUsage, "usage: datapan catalog install datapan-registry [--registry PATH] [--url URL] [--release-url URL] [--allow-legacy-github-release] [--json]")
 	}
 	args = args[1:]
 	registryPath, args, err := consumeString(args, "--registry", defaultRegistryPath)
@@ -1621,13 +1627,14 @@ func (a app) catalogInstall(args []string, jsonOut bool) int {
 	if err != nil {
 		return a.fail(exitUsage, "%v", err)
 	}
+	allowLegacyGitHubRelease, args := consumeBool(args, "--allow-legacy-github-release")
 	if len(args) != 0 {
-		return a.fail(exitUsage, "usage: datapan catalog install datapan-registry [--registry PATH] [--url URL] [--release-url URL] [--json]")
+		return a.fail(exitUsage, "usage: datapan catalog install datapan-registry [--registry PATH] [--url URL] [--release-url URL] [--allow-legacy-github-release] [--json]")
 	}
 	if jsonOut && registryPath == "-" {
 		return a.fail(exitUsage, "use --registry PATH with --json; --registry - writes the registry JSON to stdout")
 	}
-	install, err := a.installDatapanRegistry(registryPath, assetURL, releaseURL)
+	install, err := a.installDatapanRegistry(registryPath, assetURL, releaseURL, allowLegacyGitHubRelease)
 	if err != nil {
 		return a.catalogInstallFailure(jsonOut, err)
 	}
@@ -1635,9 +1642,15 @@ func (a app) catalogInstall(args []string, jsonOut bool) int {
 		return a.writeJSON(install.Payload())
 	}
 	if registryPath == "-" {
+		if install.LegacySourceWarning != "" {
+			fmt.Fprintf(a.stderr, "warning: %s\n", install.LegacySourceWarning)
+		}
 		return exitOK
 	}
 	fmt.Fprintf(a.stdout, "Installed datapan-registry snapshot.\n")
+	if install.LegacySourceWarning != "" {
+		fmt.Fprintf(a.stdout, "  warning: %s\n", install.LegacySourceWarning)
+	}
 	fmt.Fprintf(a.stdout, "  registry: %s\n", registryPath)
 	fmt.Fprintf(a.stdout, "  specs: %d\n", len(install.Specs))
 	fmt.Fprintf(a.stdout, "  bytes: %d\n", len(install.RegistryData))
@@ -1683,6 +1696,7 @@ type datapanRegistryInstall struct {
 	DatasetID             string
 	DatasetRevision       string
 	DatasetManifestURL    string
+	LegacySourceWarning   string
 	Provenance            *registryInstallProvenance
 }
 
@@ -1768,22 +1782,47 @@ func (i datapanRegistryInstall) Payload() map[string]any {
 	if i.DatasetRevision != "" {
 		payload["dataset_revision"] = i.DatasetRevision
 	}
+	if i.LegacySourceWarning != "" {
+		payload["legacy_source_warning"] = i.LegacySourceWarning
+	}
 	if i.Provenance != nil {
 		payload["provenance"] = defaultRegistryInstallProvenancePath
 	}
 	return payload
 }
 
-func (a app) installDatapanRegistry(registryPath, assetURL, releaseURL string) (datapanRegistryInstall, error) {
+func (a app) installDatapanRegistry(registryPath, assetURL, releaseURL string, allowLegacyGitHubRelease bool) (datapanRegistryInstall, error) {
 	requestedAssetURL := strings.TrimSpace(assetURL)
 	normalizedReleaseURL := normalizeGitHubReleaseURL(releaseURL)
+	legacySource := false
 	var release datapanRegistryRelease
-	if assetURL == "" {
+	if assetURL != "" {
+		if isLegacyDatapanRegistryGitHubReleaseURL(assetURL) {
+			if !allowLegacyGitHubRelease {
+				return datapanRegistryInstall{}, legacyDatapanRegistryGitHubReleaseError(requestedAssetURL)
+			}
+			legacySource = true
+		}
+	} else {
+		if isLegacyDatapanRegistryGitHubReleaseURL(releaseURL) {
+			if !allowLegacyGitHubRelease {
+				return datapanRegistryInstall{}, legacyDatapanRegistryGitHubReleaseError(normalizedReleaseURL)
+			}
+			legacySource = true
+		}
 		a.reportProgress("[1/4] Checking latest public Registry release...")
 		var err error
-		release, err = a.fetchDatapanRegistryRelease(releaseURL)
+		release, err = a.fetchDatapanRegistryReleaseWithOptions(releaseURL, allowLegacyGitHubRelease)
 		if err != nil {
 			return datapanRegistryInstall{}, err
+		}
+		if isLegacyDatapanRegistryReleaseTag(release.TagName) ||
+			isLegacyDatapanRegistryGitHubReleaseURL(release.ZipAssetURL) ||
+			isLegacyDatapanRegistryGitHubReleaseURL(release.ShardsAssetURL) {
+			if !allowLegacyGitHubRelease {
+				return datapanRegistryInstall{}, legacyDatapanRegistryGitHubReleaseError(firstNonEmpty(release.ZipAssetURL, release.TagName, normalizedReleaseURL))
+			}
+			legacySource = true
 		}
 		assetURL = release.ZipAssetURL
 		if assetURL == "" {
@@ -1881,22 +1920,27 @@ func (a app) installDatapanRegistry(registryPath, assetURL, releaseURL string) (
 			snapshot.ReleaseFiles[name] = data
 		}
 	}
+	legacyWarning := ""
+	if legacySource {
+		legacyWarning = legacyDatapanRegistryGitHubReleaseWarning
+	}
 	if registryPath == "-" {
 		if err := writeOutput(registryPath, snapshot.RegistryData, a.stdout); err != nil {
 			return datapanRegistryInstall{}, err
 		}
 		return datapanRegistryInstall{
-			RegistryPath:       registryPath,
-			AssetURL:           assetURL,
-			ReleaseURL:         normalizedReleaseURL,
-			PinMode:            registryInstallPinMode(requestedAssetURL, normalizedReleaseURL),
-			RegistryData:       snapshot.RegistryData,
-			Specs:              specs,
-			Release:            snapshot.Release,
-			Distribution:       release.Distribution,
-			DatasetID:          release.DatasetID,
-			DatasetRevision:    release.DatasetRevision,
-			DatasetManifestURL: release.ManifestURL,
+			RegistryPath:        registryPath,
+			AssetURL:            assetURL,
+			ReleaseURL:          normalizedReleaseURL,
+			PinMode:             registryInstallPinMode(requestedAssetURL, normalizedReleaseURL),
+			RegistryData:        snapshot.RegistryData,
+			Specs:               specs,
+			Release:             snapshot.Release,
+			Distribution:        release.Distribution,
+			DatasetID:           release.DatasetID,
+			DatasetRevision:     release.DatasetRevision,
+			DatasetManifestURL:  release.ManifestURL,
+			LegacySourceWarning: legacyWarning,
 		}, nil
 	}
 	releaseDir := defaultReleaseDir
@@ -1905,21 +1949,22 @@ func (a app) installDatapanRegistry(registryPath, assetURL, releaseURL string) (
 		return datapanRegistryInstall{}, err
 	}
 	install := datapanRegistryInstall{
-		RegistryPath:       registryPath,
-		AssetURL:           assetURL,
-		ShardsAssetURL:     release.ShardsAssetURL,
-		ReleaseURL:         normalizedReleaseURL,
-		ReleaseTag:         release.TagName,
-		PinMode:            registryInstallPinMode(requestedAssetURL, normalizedReleaseURL),
-		RegistryData:       snapshot.RegistryData,
-		Specs:              specs,
-		Release:            snapshot.Release,
-		ReleaseDir:         releaseDir,
-		ReleaseFiles:       releaseFiles,
-		Distribution:       release.Distribution,
-		DatasetID:          release.DatasetID,
-		DatasetRevision:    release.DatasetRevision,
-		DatasetManifestURL: release.ManifestURL,
+		RegistryPath:        registryPath,
+		AssetURL:            assetURL,
+		ShardsAssetURL:      release.ShardsAssetURL,
+		ReleaseURL:          normalizedReleaseURL,
+		ReleaseTag:          release.TagName,
+		PinMode:             registryInstallPinMode(requestedAssetURL, normalizedReleaseURL),
+		RegistryData:        snapshot.RegistryData,
+		Specs:               specs,
+		Release:             snapshot.Release,
+		ReleaseDir:          releaseDir,
+		ReleaseFiles:        releaseFiles,
+		Distribution:        release.Distribution,
+		DatasetID:           release.DatasetID,
+		DatasetRevision:     release.DatasetRevision,
+		DatasetManifestURL:  release.ManifestURL,
+		LegacySourceWarning: legacyWarning,
 	}
 	if manifestData, ok := snapshot.ReleaseFiles["manifest.json"]; ok {
 		sum := sha256.Sum256(manifestData)
@@ -2058,8 +2103,9 @@ func (a app) init(args []string, jsonOut bool) int {
 	if err != nil {
 		return a.fail(exitUsage, "%v", err)
 	}
+	allowLegacyGitHubRelease, args := consumeBool(args, "--allow-legacy-github-release")
 	if len(args) != 0 {
-		return a.fail(exitUsage, "usage: datapan init [--registry PATH] [--url URL] [--release-url URL] [--json]")
+		return a.fail(exitUsage, "usage: datapan init [--registry PATH] [--url URL] [--release-url URL] [--allow-legacy-github-release] [--json]")
 	}
 	if registryPath == "-" {
 		return a.fail(exitUsage, "datapan init requires --registry PATH; use catalog install with --registry - to write raw registry JSON to stdout")
@@ -2069,7 +2115,7 @@ func (a app) init(args []string, jsonOut bool) int {
 			fmt.Fprintln(a.stderr, msg)
 		}
 	}
-	install, err := a.installDatapanRegistry(registryPath, assetURL, releaseURL)
+	install, err := a.installDatapanRegistry(registryPath, assetURL, releaseURL, allowLegacyGitHubRelease)
 	if err != nil {
 		return a.catalogInstallFailure(jsonOut, err)
 	}
@@ -2106,6 +2152,9 @@ func (a app) init(args []string, jsonOut bool) int {
 		return a.writeJSON(payload)
 	}
 	fmt.Fprintln(a.stdout, "Datapan initialized.")
+	if install.LegacySourceWarning != "" {
+		fmt.Fprintf(a.stdout, "  warning: %s\n", install.LegacySourceWarning)
+	}
 	fmt.Fprintf(a.stdout, "  registry: %s\n", registryPath)
 	fmt.Fprintf(a.stdout, "  specs: %d\n", len(install.Specs))
 	fmt.Fprintf(a.stdout, "  operations: %d\n", registryOperationCount(install.Specs))
@@ -2173,10 +2222,20 @@ type datapanRegistryRelease struct {
 }
 
 func (a app) fetchDatapanRegistryRelease(releaseURL string) (datapanRegistryRelease, error) {
+	return a.fetchDatapanRegistryReleaseWithOptions(releaseURL, false)
+}
+
+func (a app) fetchDatapanRegistryReleaseWithOptions(releaseURL string, allowLegacyGitHubRelease bool) (datapanRegistryRelease, error) {
+	if !allowLegacyGitHubRelease && isLegacyDatapanRegistryGitHubReleaseURL(releaseURL) {
+		return datapanRegistryRelease{}, legacyDatapanRegistryGitHubReleaseError(normalizeGitHubReleaseURL(releaseURL))
+	}
 	if isHuggingFaceDatasetAPI(releaseURL) {
-		return a.fetchHuggingFaceRegistryRelease(releaseURL)
+		return a.fetchHuggingFaceRegistryRelease(releaseURL, allowLegacyGitHubRelease)
 	}
 	releaseURL = normalizeGitHubReleaseURL(releaseURL)
+	if !allowLegacyGitHubRelease && isLegacyDatapanRegistryGitHubReleaseURL(releaseURL) {
+		return datapanRegistryRelease{}, legacyDatapanRegistryGitHubReleaseError(releaseURL)
+	}
 	data, err := a.downloadBytes(releaseURL)
 	if err != nil {
 		return datapanRegistryRelease{}, err
@@ -2202,6 +2261,11 @@ func (a app) fetchDatapanRegistryRelease(releaseURL string) (datapanRegistryRele
 			out.ShardsAssetURL = asset.BrowserDownloadURL
 		}
 	}
+	if !allowLegacyGitHubRelease && (isLegacyDatapanRegistryReleaseTag(out.TagName) ||
+		isLegacyDatapanRegistryGitHubReleaseURL(out.ZipAssetURL) ||
+		isLegacyDatapanRegistryGitHubReleaseURL(out.ShardsAssetURL)) {
+		return datapanRegistryRelease{}, legacyDatapanRegistryGitHubReleaseError(firstNonEmpty(out.ZipAssetURL, out.TagName, releaseURL))
+	}
 	return out, nil
 }
 
@@ -2218,7 +2282,7 @@ type huggingFaceRegistryManifest struct {
 	Commit               string `json:"commit,omitempty"`
 }
 
-func (a app) fetchHuggingFaceRegistryRelease(apiURL string) (datapanRegistryRelease, error) {
+func (a app) fetchHuggingFaceRegistryRelease(apiURL string, allowLegacyGitHubRelease bool) (datapanRegistryRelease, error) {
 	data, err := a.downloadBytes(apiURL)
 	if err != nil {
 		return datapanRegistryRelease{}, err
@@ -2234,7 +2298,8 @@ func (a app) fetchHuggingFaceRegistryRelease(apiURL string) (datapanRegistryRele
 		return datapanRegistryRelease{}, fmt.Errorf("decode Hugging Face Dataset metadata: %w", err)
 	}
 	// Preserve compatibility with tests and explicitly supplied legacy endpoints
-	// that return GitHub release metadata under a custom URL.
+	// that return GitHub release metadata under a custom URL, while refusing
+	// silent substitution of frozen StatPan/datapan-registry GitHub Releases.
 	if metadata.SHA == "" {
 		var legacy struct {
 			TagName string `json:"tag_name"`
@@ -2253,6 +2318,11 @@ func (a app) fetchHuggingFaceRegistryRelease(apiURL string) (datapanRegistryRele
 				if name == datapanRegistryShardsAssetName && out.ShardsAssetURL == "" {
 					out.ShardsAssetURL = strings.TrimSpace(asset.URL)
 				}
+			}
+			if !allowLegacyGitHubRelease && (isLegacyDatapanRegistryReleaseTag(out.TagName) ||
+				isLegacyDatapanRegistryGitHubReleaseURL(out.ZipAssetURL) ||
+				isLegacyDatapanRegistryGitHubReleaseURL(out.ShardsAssetURL)) {
+				return datapanRegistryRelease{}, legacyDatapanRegistryGitHubReleaseError(firstNonEmpty(out.ZipAssetURL, out.TagName, apiURL))
 			}
 			return out, nil
 		}
@@ -2483,6 +2553,54 @@ func normalizeGitHubReleaseURL(raw string) string {
 		return "https://api.github.com/repos/" + parts[0] + "/" + parts[1] + "/releases/latest"
 	}
 	return raw
+}
+
+func isLegacyDatapanRegistryGitHubReleaseURL(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	cleanedPath := strings.Trim(path.Clean("/"+u.Path), "/")
+	parts := strings.Split(cleanedPath, "/")
+	switch strings.ToLower(u.Hostname()) {
+	case "api.github.com":
+		return len(parts) >= 4 &&
+			strings.EqualFold(parts[0], "repos") &&
+			strings.EqualFold(parts[1], "StatPan") &&
+			strings.EqualFold(parts[2], "datapan-registry") &&
+			strings.EqualFold(parts[3], "releases")
+	case "github.com", "www.github.com":
+		return len(parts) >= 3 &&
+			strings.EqualFold(parts[0], "StatPan") &&
+			strings.EqualFold(parts[1], "datapan-registry") &&
+			strings.EqualFold(parts[2], "releases")
+	default:
+		return false
+	}
+}
+
+func isLegacyDatapanRegistryReleaseTag(tag string) bool {
+	lower := strings.ToLower(strings.TrimSpace(tag))
+	return strings.HasPrefix(lower, "v2026.07.") || strings.HasPrefix(lower, "v2026.06.")
+}
+
+func isLegacyDatapanRegistryProvenance(p registryInstallProvenance) bool {
+	return isLegacyDatapanRegistryGitHubReleaseURL(p.ReleaseAPIURL) ||
+		isLegacyDatapanRegistryGitHubReleaseURL(p.AssetURL) ||
+		isLegacyDatapanRegistryGitHubReleaseURL(p.ShardsAssetURL) ||
+		isLegacyDatapanRegistryReleaseTag(p.ReleaseTag)
+}
+
+func legacyDatapanRegistryGitHubReleaseError(target string) error {
+	return registryDistributionError{
+		Category: "legacy_github_release_blocked",
+		Action:   "omit --release-url/--url to install the canonical Hugging Face Dataset (StatPan/datapan-registry), or pass --allow-legacy-github-release only if you explicitly require the frozen legacy GitHub Release",
+		Err:      fmt.Errorf("legacy StatPan/datapan-registry GitHub Release %q is blocked by default: %s; omit --release-url/--url to use Hugging Face or pass --allow-legacy-github-release to override", target, legacyDatapanRegistryGitHubReleaseWarning),
+	}
 }
 
 func (a app) downloadBytes(rawURL string) ([]byte, error) {
@@ -9139,6 +9257,9 @@ func (a app) doctor(args []string, jsonOut bool) int {
 		readyForCalls = false
 	}
 	nextSteps := doctorNextSteps(a.registrySource, keyOK)
+	if registryRelease.LegacySource {
+		nextSteps = uniqueStrings(append([]string{"datapan catalog install datapan-registry --json"}, nextSteps...))
+	}
 	payload := map[string]any{
 		"ok":               true,
 		"version":          version,
@@ -9338,6 +9459,8 @@ type registryReleaseStatus struct {
 	LatestShardsAssetURL       string                    `json:"latest_shards_asset_url,omitempty"`
 	Stale                      *bool                     `json:"stale,omitempty"`
 	Current                    *bool                     `json:"current,omitempty"`
+	LegacySource               bool                      `json:"legacy_source,omitempty"`
+	Warning                    string                    `json:"warning,omitempty"`
 	ConsumerCompatibilityFound bool                      `json:"consumer_compatibility_present"`
 	CLIConsumerStatus          string                    `json:"cli_consumer_status,omitempty"`
 	CLICompatibilityMode       string                    `json:"cli_compatibility_mode,omitempty"`
@@ -9541,6 +9664,10 @@ func (a app) localRegistryTrust() registryTrustContext {
 	trust.Status = "trusted"
 	if trust.ManifestBinding != "verified" {
 		trust.Status = "unverified"
+	}
+	if isLegacyDatapanRegistryProvenance(provenance) {
+		trust.ReasonCodes = append(trust.ReasonCodes, "legacy_github_release_source")
+		trust.NextSteps = append(trust.NextSteps, "datapan catalog install datapan-registry --json")
 	}
 
 	releaseEvidence := installedReleaseEvidenceStatus(a.registryPath)
@@ -10218,6 +10345,18 @@ func (a app) registryReleaseStatus(registrySource, registryPath string) registry
 		status.RuntimeCompatibilityEffect = compatibility.RuntimeCompatibilityEffect
 	}
 
+	if isLegacyDatapanRegistryProvenance(provenance) {
+		stale := true
+		current := false
+		status.Stale = &stale
+		status.Current = &current
+		status.LegacySource = true
+		status.Reason = "legacy_github_release_source"
+		status.Warning = legacyDatapanRegistryGitHubReleaseWarning
+		status.NextSteps = append(status.NextSteps, "datapan catalog install datapan-registry --json")
+		return status
+	}
+
 	if strings.TrimSpace(provenance.ReleaseTag) == "" {
 		status.Reason = "installed_release_tag_missing"
 		status.NextSteps = append(status.NextSteps, "install from release metadata to enable freshness checks")
@@ -10320,6 +10459,9 @@ func registryDigestMatches(path, expected string) (bool, error) {
 
 func releaseURLForLatestCheck(releaseURL string) string {
 	releaseURL = normalizeGitHubReleaseURL(releaseURL)
+	if isLegacyDatapanRegistryGitHubReleaseURL(releaseURL) {
+		return defaultDatapanRegistryReleaseAPI
+	}
 	if before, _, found := strings.Cut(releaseURL, "/releases/tags/"); found {
 		return before + "/releases/latest"
 	}
@@ -10350,12 +10492,17 @@ func printRegistryReleaseStatus(w io.Writer, status registryReleaseStatus) {
 	}
 	if status.RegistryDigestMatches != nil && !*status.RegistryDigestMatches {
 		fmt.Fprint(w, " (integrity mismatch)")
+	} else if status.LegacySource {
+		fmt.Fprint(w, " (stale: legacy GitHub Release source)")
 	} else if status.Stale != nil && *status.Stale {
 		fmt.Fprint(w, " (stale)")
 	} else if status.Current != nil && *status.Current {
 		fmt.Fprint(w, " (current)")
 	}
 	fmt.Fprintln(w)
+	if status.Warning != "" {
+		fmt.Fprintf(w, "    warning: %s\n", status.Warning)
+	}
 	if status.CLIConsumerStatus != "" {
 		fmt.Fprintf(w, "    CLI compatibility: %s", status.CLIConsumerStatus)
 		if status.CLICompatibilityMode != "" {
@@ -13421,9 +13568,9 @@ Accepted data.go.kr key env vars:
   DATAPAN_DATA_GO_KR_KEY, DATA_PORTAL_API_KEY, DATA_GO_KR_SERVICE_KEY
 
 Links:
-  Install & docs: ` + canonicalInstallLink("cli", "help") + `
-  Datasets:       ` + canonicalDatasetLink("", "cli", "help") + `
-  Status:         ` + canonicalStatusLink("cli", "help"))
+  Install & docs: `+canonicalInstallLink("cli", "help")+`
+  Datasets:       `+canonicalDatasetLink("", "cli", "help")+`
+  Status:         `+canonicalStatusLink("cli", "help"))
 }
 
 func (a app) commandHelp(args []string) int {
@@ -13498,7 +13645,7 @@ func commandHelpText(key string) (string, bool) {
 		return `Full command reference (user, catalog, verification, health, and codegen):
 
 Usage:
-  datapan init [--registry PATH] [--url URL] [--release-url URL] [--json]
+  datapan init [--registry PATH] [--url URL] [--release-url URL] [--allow-legacy-github-release] [--json]
   datapan search [query] [--org NAME] [--category NAME] [--priority P0] [--provider NAME] [--callable] [--call-ready] [--json] [--limit N]
   datapan ready [query] [--org NAME] [--category NAME] [--priority P0] [--provider NAME] [--json] [--limit N]
   datapan try [query] [KEY=VALUE ...] [--org NAME] [--category NAME] [--provider NAME] [--priority P0] [--operation NAME] [--any] [--params-output PATH] [--output-dir DIR] [--json]
@@ -13516,7 +13663,7 @@ Usage:
   datapan catalog import data-go-kr [--output PATH|-] [--page N] [--per-page N] [--pages N|--all] [--max-pages N] [--retries N] [--retry-delay-ms N] [--timeout DURATION] [--query TEXT] [--org NAME] [--category NAME] [--enrich-link-details] [--enrich-limit N] [--json]
   datapan catalog update data-go-kr [--registry PATH] [--apply] [--backup] [--diff-limit N] [--retries N] [--retry-delay-ms N] [--enrich-link-details] [--enrich-limit N] [--json]
   datapan catalog enrich link-details [--registry PATH] [--output PATH|-] [--limit N] [--json]
-  datapan catalog install datapan-registry [--registry PATH] [--url URL] [--release-url URL] [--json]
+  datapan catalog install datapan-registry [--registry PATH] [--url URL] [--release-url URL] [--allow-legacy-github-release] [--json]
   datapan catalog overview [--registry PATH] [--limit N] [--output PATH|-] [--json]
   datapan catalog coverage [--registry PATH] [--verification REPORT] [--route-disposition REPORT] [--limit N] [--output PATH|-] [--json]
   datapan catalog studio [--registry PATH] [--output-dir DIR] [--limit N] [--query TEXT] [--org NAME] [--category NAME] [--provider NAME] [--priority P0] [--json]
@@ -13565,7 +13712,7 @@ Usage:
   datapan version [--json]`, true
 	case "init":
 		return `Usage:
-  datapan init [--registry PATH] [--url URL] [--release-url URL] [--json]
+  datapan init [--registry PATH] [--url URL] [--release-url URL] [--allow-legacy-github-release] [--json]
 
 Install or point Datapan at a registry. Without flags it installs the latest
 public StatPan/datapan-registry Hugging Face Dataset revision into
@@ -13659,7 +13806,7 @@ Check registry installation, auth environment, provider adapter state, installed
 release evidence, and suggested next commands.`, true
 	case "catalog":
 		return `Usage:
-  datapan catalog install datapan-registry [--registry PATH] [--url URL] [--release-url URL] [--json]
+  datapan catalog install datapan-registry [--registry PATH] [--url URL] [--release-url URL] [--allow-legacy-github-release] [--json]
   datapan catalog overview [--registry PATH] [--limit N] [--output PATH|-] [--json]
   datapan catalog coverage [--registry PATH] [--verification REPORT] [--route-disposition REPORT] [--limit N] [--output PATH|-] [--json]
   datapan catalog check-reuse --baseline FILE --candidate FILE [--json]
@@ -13689,7 +13836,7 @@ detail pages for LINK rows without operations and materializing external 활용
 links as operations.`, true
 	case "catalog install":
 		return `Usage:
-  datapan catalog install datapan-registry [--registry PATH] [--url URL] [--release-url URL] [--json]
+  datapan catalog install datapan-registry [--registry PATH] [--url URL] [--release-url URL] [--allow-legacy-github-release] [--json]
 
 Install the latest immutable StatPan/datapan-registry Hugging Face Dataset
 revision and verify its manifest-bound SHA-256.`, true

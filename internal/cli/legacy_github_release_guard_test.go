@@ -1,0 +1,479 @@
+package cli
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestCatalogInstallAndInitNeverFallbackToGitHubOnHuggingFaceFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args func(output string) []string
+	}{
+		{
+			name: "catalog install",
+			args: func(output string) []string {
+				return []string{"catalog", "install", "datapan-registry", "--registry", output, "--json"}
+			},
+		},
+		{
+			name: "init",
+			args: func(output string) []string {
+				return []string{"init", "--registry", output, "--json"}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			output := filepath.Join(t.TempDir(), "registry.json")
+			var urls []string
+			client := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				urls = append(urls, req.URL.String())
+				if strings.Contains(strings.ToLower(req.URL.Host), "github.com") {
+					t.Fatalf("must never fall back to GitHub Releases: %s", req.URL)
+				}
+				return nil, errors.New("simulated huggingface outage")
+			})
+			code, stdout, stderr := runTest(tc.args(output), nil, client)
+			if code != exitRequest || stderr != "" {
+				t.Fatalf("code=%d stdout=%s stderr=%s", code, stdout, stderr)
+			}
+			if len(urls) != 1 || urls[0] != defaultDatapanRegistryReleaseAPI {
+				t.Fatalf("expected single HF attempt without fallback, got %#v", urls)
+			}
+			if !strings.Contains(stdout, `"error": "registry_distribution_failed"`) || !strings.Contains(stdout, `"category": "distribution_unavailable"`) {
+				t.Fatalf("expected HF distribution failure payload: %s", stdout)
+			}
+			if _, err := os.Stat(output); !os.IsNotExist(err) {
+				t.Fatalf("failed install should not write registry: %v", err)
+			}
+		})
+	}
+}
+
+func TestLegacyStatPanGitHubReleaseBlockedByDefault(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		json bool
+	}{
+		{
+			name: "catalog install github api latest json",
+			args: []string{"catalog", "install", "datapan-registry", "--release-url", defaultDatapanRegistryGitHubReleaseAPI, "--json"},
+			json: true,
+		},
+		{
+			name: "catalog install github api latest human",
+			args: []string{"catalog", "install", "datapan-registry", "--release-url", defaultDatapanRegistryGitHubReleaseAPI},
+			json: false,
+		},
+		{
+			name: "catalog install github web latest",
+			args: []string{"catalog", "install", "datapan-registry", "--release-url", "https://github.com/StatPan/datapan-registry/releases/latest", "--json"},
+			json: true,
+		},
+		{
+			name: "catalog install github web frozen tag",
+			args: []string{"catalog", "install", "datapan-registry", "--release-url", "https://github.com/StatPan/datapan-registry/releases/tag/v2026.07.15", "--json"},
+			json: true,
+		},
+		{
+			name: "catalog install github api lowercase repo",
+			args: []string{"catalog", "install", "datapan-registry", "--release-url", "https://api.github.com/repos/statpan/datapan-registry/releases/tags/v2026.07.15", "--json"},
+			json: true,
+		},
+		{
+			name: "catalog install direct github release asset url",
+			args: []string{"catalog", "install", "datapan-registry", "--url", "https://github.com/StatPan/datapan-registry/releases/download/v2026.07.15/datapan-registry-v2026.07.15.zip", "--json"},
+			json: true,
+		},
+		{
+			name: "init github api latest json",
+			args: []string{"init", "--release-url", defaultDatapanRegistryGitHubReleaseAPI, "--json"},
+			json: true,
+		},
+		{
+			name: "init github web latest human",
+			args: []string{"init", "--release-url", "https://github.com/StatPan/datapan-registry/releases/latest"},
+			json: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			requests := 0
+			client := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				requests++
+				t.Fatalf("blocked legacy GitHub Release must not make HTTP requests, got %s", req.URL)
+				return nil, nil
+			})
+			code, stdout, stderr := runTest(tc.args, nil, client)
+			if code != exitRequest {
+				t.Fatalf("code=%d want=%d stdout=%s stderr=%s", code, exitRequest, stdout, stderr)
+			}
+			if requests != 0 {
+				t.Fatalf("expected 0 HTTP requests, got %d", requests)
+			}
+			out := stdout
+			if !tc.json {
+				out = stderr
+			}
+			for _, want := range []string{
+				"legacy_github_release_blocked",
+				"v2026.07.15",
+				"StatPan/datapan-registry",
+				defaultDatapanRegistryReleaseAPI,
+				"--allow-legacy-github-release",
+			} {
+				if !strings.Contains(out, want) {
+					t.Fatalf("expected %q in output:\nstdout=%s\nstderr=%s", want, stdout, stderr)
+				}
+			}
+			if tc.json && stderr != "" {
+				t.Fatalf("expected empty stderr in JSON mode, got %s", stderr)
+			}
+			if _, err := os.Stat(defaultRegistryPath); !os.IsNotExist(err) {
+				t.Fatalf("blocked install should not create registry: %v", err)
+			}
+			if _, err := os.Stat(defaultRegistryInstallProvenancePath); !os.IsNotExist(err) {
+				t.Fatalf("blocked install should not create provenance: %v", err)
+			}
+		})
+	}
+}
+
+func TestLegacyStatPanPayloadSubstitutionBlockedWithoutOptIn(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		releaseURL string
+		body       string
+	}{
+		{
+			name:       "frozen tag via default HF endpoint",
+			releaseURL: defaultDatapanRegistryReleaseAPI,
+			body:       `{"tag_name":"v2026.07.15","assets":[{"name":"datapan-registry-v2026.07.15.zip","browser_download_url":"https://example.test/frozen.zip"}]}`,
+		},
+		{
+			name:       "legacy StatPan GitHub asset via custom mirror",
+			releaseURL: "https://mirror.example.test/release.json",
+			body:       `{"tag_name":"vcustom","assets":[{"name":"datapan-registry.zip","browser_download_url":"https://github.com/StatPan/datapan-registry/releases/download/v2026.07.15/datapan-registry-v2026.07.15.zip"}]}`,
+		},
+		{
+			name:       "frozen tag via custom mirror",
+			releaseURL: "https://mirror.example.test/release.json",
+			body:       `{"tag_name":"v2026.07.15","assets":[{"name":"datapan-registry-v2026.07.15.zip","browser_download_url":"https://mirror.example.test/registry.zip"}]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			requests := 0
+			client := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				requests++
+				if req.URL.String() != tc.releaseURL {
+					t.Fatalf("must not download asset from blocked legacy payload: %s", req.URL)
+				}
+				return &http.Response{
+					StatusCode: 200,
+					Body:       io.NopCloser(strings.NewReader(tc.body)),
+					Header:     make(http.Header),
+				}, nil
+			})
+			args := []string{"catalog", "install", "datapan-registry", "--release-url", tc.releaseURL, "--json"}
+			code, stdout, stderr := runTest(args, nil, client)
+			if code != exitRequest || stderr != "" || requests != 1 {
+				t.Fatalf("code=%d requests=%d stdout=%s stderr=%s", code, requests, stdout, stderr)
+			}
+			if !strings.Contains(stdout, `"category": "legacy_github_release_blocked"`) {
+				t.Fatalf("expected legacy_github_release_blocked error: %s", stdout)
+			}
+		})
+	}
+}
+
+func TestLegacyStatPanGitHubReleaseAllowedWithExplicitOptInAndWarning(t *testing.T) {
+	registry := `[{"id":"100","title":"테스트 API","provider":"data.go.kr","priority":"P2","operations":[]}]`
+	zipData := zipBytesForTest(t, datapanRegistryZipRegistryPath, registry)
+
+	for _, tc := range []struct {
+		name   string
+		args   []string
+		isJSON bool
+	}{
+		{
+			name:   "catalog install json with opt-in",
+			args:   []string{"catalog", "install", "datapan-registry", "--release-url", defaultDatapanRegistryGitHubReleaseAPI, "--allow-legacy-github-release", "--json"},
+			isJSON: true,
+		},
+		{
+			name:   "init human with opt-in",
+			args:   []string{"init", "--release-url", "https://github.com/StatPan/datapan-registry/releases/tag/v2026.07.15", "--allow-legacy-github-release"},
+			isJSON: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			client := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.String() {
+				case defaultDatapanRegistryGitHubReleaseAPI, "https://api.github.com/repos/StatPan/datapan-registry/releases/tags/v2026.07.15":
+					return &http.Response{
+						StatusCode: 200,
+						Body: io.NopCloser(strings.NewReader(`{
+							"tag_name": "v2026.07.15",
+							"assets": [{"name": "datapan-registry-v2026.07.15.zip", "browser_download_url": "https://example.test/legacy.zip"}]
+						}`)),
+						Header: make(http.Header),
+					}, nil
+				case "https://example.test/legacy.zip":
+					return &http.Response{
+						StatusCode: 200,
+						Body:       io.NopCloser(bytes.NewReader(zipData)),
+						Header:     make(http.Header),
+					}, nil
+				default:
+					t.Fatalf("unexpected URL: %s", req.URL)
+					return nil, nil
+				}
+			})
+			code, stdout, stderr := runTest(tc.args, nil, client)
+			if code != exitOK {
+				t.Fatalf("code=%d stdout=%s stderr=%s", code, stdout, stderr)
+			}
+			if tc.isJSON {
+				if stderr != "" {
+					t.Fatalf("expected empty stderr in JSON mode, got %s", stderr)
+				}
+				if !strings.Contains(stdout, `"legacy_source_warning"`) || !strings.Contains(stdout, "v2026.07.15") {
+					t.Fatalf("expected legacy_source_warning in JSON payload: %s", stdout)
+				}
+			} else {
+				if !strings.Contains(stdout, "warning: legacy StatPan/datapan-registry GitHub Releases") {
+					t.Fatalf("expected legacy warning in human output:\n%s", stdout)
+				}
+			}
+		})
+	}
+}
+
+func TestNonStatPanCustomGitHubReleaseRemainsAllowedWithoutOptIn(t *testing.T) {
+	t.Chdir(t.TempDir())
+	output := filepath.Join(t.TempDir(), "registry.json")
+	registry := `[{"id":"105","title":"커스텀 릴리스 API","provider":"data.go.kr","priority":"P2","operations":[]}]`
+	zipData := zipBytesForTest(t, datapanRegistryZipRegistryPath, registry)
+	var urls []string
+	client := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		urls = append(urls, req.URL.String())
+		switch req.URL.String() {
+		case "https://api.github.com/repos/example-org/custom-registry/releases/tags/v1.0.0":
+			return &http.Response{
+				StatusCode: 200,
+				Body: io.NopCloser(strings.NewReader(`{
+					"tag_name": "v1.0.0",
+					"assets": [{"name": "custom-registry-v1.0.0.zip", "browser_download_url": "https://example.test/custom.zip"}]
+				}`)),
+				Header: make(http.Header),
+			}, nil
+		case "https://example.test/custom.zip":
+			return &http.Response{
+				StatusCode: 200,
+				Body:       io.NopCloser(bytes.NewReader(zipData)),
+				Header:     make(http.Header),
+			}, nil
+		default:
+			t.Fatalf("unexpected URL: %s", req.URL)
+			return nil, nil
+		}
+	})
+	code, stdout, stderr := runTest([]string{"catalog", "install", "datapan-registry", "--registry", output, "--release-url", "https://github.com/example-org/custom-registry/releases/tag/v1.0.0", "--json"}, nil, client)
+	if code != exitOK || stderr != "" {
+		t.Fatalf("code=%d stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	if len(urls) != 2 || urls[0] != "https://api.github.com/repos/example-org/custom-registry/releases/tags/v1.0.0" {
+		t.Fatalf("unexpected URLs: %#v", urls)
+	}
+	if strings.Contains(stdout, "legacy_source_warning") {
+		t.Fatalf("non-StatPan custom GitHub release should not emit legacy warning: %s", stdout)
+	}
+}
+
+func TestStatusAndDoctorFlagLegacyGitHubProvenanceAsStaleNeverCurrent(t *testing.T) {
+	registry := `[{"id":"local-1","title":"레거시 설치 Registry API","provider":"data.go.kr","priority":"P2","operations":[]}]`
+	sum := fmt.Sprintf("%x", sha256.Sum256([]byte(registry)))
+
+	for _, tc := range []struct {
+		name       string
+		provenance registryInstallProvenance
+	}{
+		{
+			name: "legacy github latest api and v2026.07.15 tag",
+			provenance: registryInstallProvenance{
+				SchemaVersion:  "datapan.registry-install.v1",
+				InstalledAt:    "2026-07-15T00:00:00Z",
+				Provider:       "datapan-registry",
+				RegistryPath:   defaultRegistryPath,
+				RegistrySHA256: sum,
+				ReleaseTag:     "v2026.07.15",
+				ReleaseAPIURL:  defaultDatapanRegistryGitHubReleaseAPI,
+				AssetURL:       "https://github.com/StatPan/datapan-registry/releases/download/v2026.07.15/datapan-registry-v2026.07.15.zip",
+				PinMode:        "latest",
+				SourceMode:     "default_installed",
+				Distribution:   "github_release",
+			},
+		},
+		{
+			name: "legacy github release tag web url",
+			provenance: registryInstallProvenance{
+				SchemaVersion:  "datapan.registry-install.v1",
+				InstalledAt:    "2026-07-15T00:00:00Z",
+				Provider:       "datapan-registry",
+				RegistryPath:   defaultRegistryPath,
+				RegistrySHA256: sum,
+				ReleaseTag:     "v2026.07.15",
+				ReleaseAPIURL:  "https://github.com/StatPan/datapan-registry/releases/tag/v2026.07.15",
+				AssetURL:       "https://example.test/legacy.zip",
+				PinMode:        "pinned",
+				SourceMode:     "default_installed",
+			},
+		},
+		{
+			name: "legacy v2026.07 tag even with empty release api url",
+			provenance: registryInstallProvenance{
+				SchemaVersion:  "datapan.registry-install.v1",
+				InstalledAt:    "2026-07-15T00:00:00Z",
+				Provider:       "datapan-registry",
+				RegistryPath:   defaultRegistryPath,
+				RegistrySHA256: sum,
+				ReleaseTag:     "v2026.07.15",
+				AssetURL:       "https://example.test/legacy.zip",
+				PinMode:        "pinned",
+				SourceMode:     "default_installed",
+			},
+		},
+		{
+			name: "direct url to legacy github release download without tag",
+			provenance: registryInstallProvenance{
+				SchemaVersion:  "datapan.registry-install.v1",
+				InstalledAt:    "2026-07-15T00:00:00Z",
+				Provider:       "datapan-registry",
+				RegistryPath:   defaultRegistryPath,
+				RegistrySHA256: sum,
+				AssetURL:       "https://github.com/StatPan/datapan-registry/releases/download/v2026.07.15/datapan-registry-v2026.07.15.zip",
+				PinMode:        "direct_url",
+				SourceMode:     "default_installed",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			if err := os.MkdirAll(filepath.Dir(defaultRegistryPath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := osWriteFile(defaultRegistryPath, []byte(registry)); err != nil {
+				t.Fatal(err)
+			}
+			data, err := jsonIndentedBytes(tc.provenance)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := osWriteFile(defaultRegistryInstallProvenancePath, data); err != nil {
+				t.Fatal(err)
+			}
+			client := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				t.Fatalf("legacy provenance status/doctor must not query GitHub Releases or report current via network: %s", req.URL)
+				return nil, nil
+			})
+
+			for _, cmd := range []string{"status", "doctor"} {
+				code, stdout, stderr := runTest([]string{cmd, "--json"}, nil, client)
+				if code != exitOK || stderr != "" {
+					t.Fatalf("%s --json: code=%d stdout=%s stderr=%s", cmd, code, stdout, stderr)
+				}
+				var payload struct {
+					RegistryRelease registryReleaseStatus `json:"registry_release"`
+					RegistryTrust   registryTrustContext  `json:"registry_trust"`
+					NextSteps       []string              `json:"next_steps"`
+				}
+				if err := json.Unmarshal([]byte(stdout), &payload); err != nil {
+					t.Fatalf("decode %s JSON: %v\n%s", cmd, err, stdout)
+				}
+				rr := payload.RegistryRelease
+				if rr.Stale == nil || !*rr.Stale || rr.Current == nil || *rr.Current {
+					t.Fatalf("%s expected stale=true current=false, got stale=%v current=%v", cmd, rr.Stale, rr.Current)
+				}
+				if !rr.LegacySource || rr.Reason != "legacy_github_release_source" {
+					t.Fatalf("%s expected legacy_source=true reason=legacy_github_release_source, got legacy=%t reason=%q", cmd, rr.LegacySource, rr.Reason)
+				}
+				if !strings.Contains(rr.Warning, "v2026.07.15") || !strings.Contains(rr.Warning, "Hugging Face") {
+					t.Fatalf("%s expected actionable Hugging Face migration warning, got %q", cmd, rr.Warning)
+				}
+				if len(rr.NextSteps) == 0 || rr.NextSteps[0] != "datapan catalog install datapan-registry --json" {
+					t.Fatalf("%s expected refresh next step in registry_release, got %#v", cmd, rr.NextSteps)
+				}
+				if len(payload.NextSteps) == 0 || payload.NextSteps[0] != "datapan catalog install datapan-registry --json" {
+					t.Fatalf("%s expected refresh next step first in top-level next_steps, got %#v", cmd, payload.NextSteps)
+				}
+				if !slices.Contains(payload.RegistryTrust.ReasonCodes, "legacy_github_release_source") {
+					t.Fatalf("%s expected legacy_github_release_source in registry_trust.reason_codes, got %#v", cmd, payload.RegistryTrust.ReasonCodes)
+				}
+
+				code, humanOut, humanErr := runTest([]string{cmd}, nil, client)
+				if code != exitOK || humanErr != "" {
+					t.Fatalf("%s human: code=%d stdout=%s stderr=%s", cmd, code, humanOut, humanErr)
+				}
+				for _, want := range []string{
+					"(stale: legacy GitHub Release source)",
+					"warning: legacy StatPan/datapan-registry GitHub Releases",
+					"state: legacy_github_release_source",
+					"next: datapan catalog install datapan-registry --json",
+				} {
+					if !strings.Contains(humanOut, want) {
+						t.Fatalf("%s human output missing %q:\n%s", cmd, want, humanOut)
+					}
+				}
+				if strings.Contains(humanOut, "(current)") {
+					t.Fatalf("%s human output must never report legacy provenance as current:\n%s", cmd, humanOut)
+				}
+			}
+		})
+	}
+}
+
+func TestReleaseURLForLatestCheckRedirectsLegacyStatPanGitHubToHuggingFace(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{
+			in:   defaultDatapanRegistryGitHubReleaseAPI,
+			want: defaultDatapanRegistryReleaseAPI,
+		},
+		{
+			in:   "https://api.github.com/repos/StatPan/datapan-registry/releases/tags/v2026.07.15",
+			want: defaultDatapanRegistryReleaseAPI,
+		},
+		{
+			in:   "https://github.com/StatPan/datapan-registry/releases/tag/v2026.07.15",
+			want: defaultDatapanRegistryReleaseAPI,
+		},
+		{
+			in:   "https://github.com/example-org/custom-registry/releases/tag/v1.0.0",
+			want: "https://api.github.com/repos/example-org/custom-registry/releases/latest",
+		},
+		{
+			in:   "",
+			want: defaultDatapanRegistryReleaseAPI,
+		},
+	} {
+		if got := releaseURLForLatestCheck(tc.in); got != tc.want {
+			t.Fatalf("releaseURLForLatestCheck(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
