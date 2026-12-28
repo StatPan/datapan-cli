@@ -33,20 +33,38 @@ func lockRegistryInstall() (*os.File, error) {
 	return f, nil
 }
 
+// Serialize every Registry mutation with recovery. Hold the returned lock through
+// the last rename, including any backup and rollback steps.
+func beginRegistryWrite(target string) (*os.File, error) {
+	lock, err := lockRegistryInstall()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := recoverRegistryLocked(lock, defaultRegistryInstallTransactionPath); err != nil {
+		lock.Close()
+		return nil, err
+	}
+	if err := checkRegistryOutput(lock, target); err != nil {
+		lock.Close()
+		return nil, err
+	}
+	return lock, nil
+}
+
 // Check both new installations and legacy rollback destinations before writing.
 func checkRegistryOutput(lock *os.File, target string) error {
 	if err := checkRegistryStagePath(target); err != nil {
 		return err
 	}
-	info, err := os.Stat(target)
+	info, err := os.Lstat(target)
 	if os.IsNotExist(err) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if info.IsDir() {
-		return fmt.Errorf("Registry output must not be a directory")
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("Registry output must be a regular file")
 	}
 	held, err := lock.Stat()
 	if err != nil {
@@ -95,43 +113,75 @@ func (o stageOwner) finish() {
 
 var registryStageTargets = [...]string{defaultRegistryPath, defaultReleaseDir, defaultRegistryInstallProvenancePath, defaultRegistryInstallTransactionPath}
 
-// A custom output must not inherit an abandoned transaction's ownership. Check
-// the first component under the install root, including a missing stage or a
-// descendant reached through a symlink to an existing staging directory.
+// Resolve the original parent before Clean or Abs: link/.. can name a
+// different directory from the lexical parent. For a not-yet-created path,
+// peel missing components until an existing ancestor can be resolved.
+func registryDestination(target string) (string, error) {
+	var suffix []string
+	for {
+		dir, base := filepath.Split(target)
+		if base == ".." || base == "." || base == "" {
+			return "", fmt.Errorf("invalid Registry output path: %s", target)
+		}
+		suffix = append(suffix, base)
+		if dir == "" {
+			dir = "."
+		}
+		resolved, err := filepath.EvalSymlinks(dir)
+		if os.IsNotExist(err) {
+			target = strings.TrimRightFunc(dir, func(r rune) bool { return r == '/' || r == filepath.Separator })
+			if target == "" || target == dir {
+				return "", err
+			}
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		for i := len(suffix) - 1; i >= 0; i-- {
+			resolved = filepath.Join(resolved, suffix[i])
+		}
+		return filepath.Abs(resolved)
+	}
+}
+
 func checkRegistryStagePath(target string) error {
+	path, err := registryDestination(target)
+	if err != nil {
+		return err
+	}
+	// Installation stages and backups use a cleaned parent. Do not let
+	// a symlink followed by .. split staging and publication across directories.
+	destination := path
+	cleaned, err := registryDestination(filepath.Clean(target))
+	if err != nil {
+		return err
+	}
 	root, err := os.Stat(filepath.Dir(defaultRegistryInstallTransactionPath))
 	if err != nil {
 		return err
 	}
-	path, err := filepath.Abs(target)
-	if err != nil {
-		return err
-	}
-	for {
-		parent := filepath.Dir(path)
-		if parent == path {
-			return nil
-		}
-		resolved, err := filepath.EvalSymlinks(parent)
-		if os.IsNotExist(err) {
-			path = parent
-			continue
-		}
-		if err != nil {
+	for parent := filepath.Dir(path); parent != path; parent = filepath.Dir(path) {
+		info, err := os.Stat(parent)
+		if err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		info, err := os.Stat(resolved)
-		if err != nil {
-			return err
-		}
-		if os.SameFile(info, root) {
-			if isRegistryStageName(filepath.Base(path)) {
+		if err == nil && os.SameFile(info, root) {
+			name := filepath.Base(path)
+			if isRegistryStageName(name) {
 				return fmt.Errorf("reserved Registry staging path: %s", target)
 			}
-			return nil
+			if strings.EqualFold(strings.TrimRight(name, ". "), filepath.Base(defaultRegistryInstallTransactionPath)) {
+				return fmt.Errorf("Registry output conflicts with the installation journal")
+			}
+			break
 		}
-		path = resolved
+		path = parent
 	}
+	if cleaned != destination {
+		return fmt.Errorf("ambiguous Registry output path: %s", target)
+	}
+	return nil
 }
 
 // Reserve only the exact versioned names. Match conservatively on filesystems

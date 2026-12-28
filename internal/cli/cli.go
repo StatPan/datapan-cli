@@ -1538,6 +1538,13 @@ func (a app) catalogUpdate(args []string, jsonOut bool) int {
 		}
 		return a.fail(exitAuth, "missing data.go.kr API key; set one of: %s\ndocs: %s", strings.Join(datago.KeyEnvNames, ", "), docsURL)
 	}
+	if apply {
+		lock, err := beginRegistryWrite(registryPath)
+		if err != nil {
+			return a.catalogUpdateWriteFailure(jsonOut, err)
+		}
+		defer lock.Close()
+	}
 	oldReg, oldExists, err := loadRegistryOrEmpty(registryPath)
 	if err != nil {
 		return a.catalogDiffFailure(jsonOut, "existing", registryPath, err)
@@ -1605,11 +1612,11 @@ func (a app) catalogUpdate(args []string, jsonOut bool) int {
 	if apply {
 		if oldExists && backup {
 			backupPath = registryPath + ".bak." + time.Now().UTC().Format("20060102T150405Z")
-			if err := copyFile(registryPath, backupPath); err != nil {
+			if err := backupRegistryExclusive(registryPath, backupPath); err != nil {
 				return a.catalogUpdateWriteFailure(jsonOut, err)
 			}
 		}
-		if err := writeRegistryAtomic(registryPath, specs); err != nil {
+		if err := writeRegistryAtomicLocked(registryPath, specs); err != nil {
 			return a.catalogUpdateWriteFailure(jsonOut, err)
 		}
 		applied = true
@@ -3884,17 +3891,11 @@ type registryInstallTransactionTarget struct {
 }
 
 func commitRegistryInstall(registryPath string, registryData []byte, releaseDir string, releaseFiles map[string][]byte, provenancePath string, provenanceData []byte) error {
-	lock, err := lockRegistryInstall()
+	lock, err := beginRegistryWrite(registryPath)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
-	if err := checkRegistryOutput(lock, registryPath); err != nil {
-		return err
-	}
-	if _, err := recoverRegistryLocked(lock, defaultRegistryInstallTransactionPath); err != nil {
-		return err
-	}
 	var owner stageOwner
 	if sameFilePath(registryPath, defaultRegistryPath) && sameFilePath(releaseDir, defaultReleaseDir) && sameFilePath(provenancePath, defaultRegistryInstallProvenancePath) {
 		if err := collectRegistryStages(); err != nil {
@@ -14934,26 +14935,41 @@ func writeRegistryOutput(path string, specs []datago.Spec, stdout io.Writer) err
 	if path == "-" {
 		return datago.EncodeRegistry(stdout, specs)
 	}
-	if path == "" {
-		path = defaultRegistryPath
-	}
-	if dir := strings.TrimSpace(filepathDir(path)); dir != "" {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
-		}
-	}
-	f, err := os.Create(path)
+	return writeRegistryAtomic(path, specs)
+}
+
+func backupRegistryExclusive(src, dst string) error {
+	data, err := os.ReadFile(src)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	return datago.EncodeRegistry(f, specs)
+	f, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(dst)
+	}
+	return err
 }
 
 func writeRegistryAtomic(path string, specs []datago.Spec) error {
 	if path == "" {
 		path = defaultRegistryPath
 	}
+	lock, err := beginRegistryWrite(path)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	return writeRegistryAtomicLocked(path, specs)
+}
+
+func writeRegistryAtomicLocked(path string, specs []datago.Spec) error {
 	dir := filepathDir(path)
 	if strings.TrimSpace(dir) == "" {
 		dir = "."
@@ -14974,15 +14990,8 @@ func writeRegistryAtomic(path string, specs []datago.Spec) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		if removeErr := os.Remove(path); removeErr != nil && !os.IsNotExist(removeErr) {
-			return err
-		}
-		if retryErr := os.Rename(tmpPath, path); retryErr != nil {
-			return retryErr
-		}
-	}
-	return nil
+	// A failed replacement must not unlink the previous Registry.
+	return os.Rename(tmpPath, path)
 }
 
 func copyFile(src, dst string) error {

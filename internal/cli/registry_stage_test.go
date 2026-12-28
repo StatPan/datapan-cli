@@ -3,6 +3,8 @@ package cli
 import (
 	"bufio"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -267,5 +269,104 @@ func TestCustomRegistryStageCollision(t *testing.T) {
 	}
 	if b, err := os.ReadFile(safe); err != nil || string(b) != "custom" {
 		t.Fatalf("custom output lost: %q %v", b, err)
+	}
+}
+
+func TestRegistryResolvedStage(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix parent traversal semantics")
+	}
+	t.Chdir(t.TempDir())
+	if err := os.MkdirAll(".datapan/subdir", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(".datapan/subdir", "alias"); err != nil {
+		t.Fatal(err)
+	}
+	o, err := startStageOwner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := "alias/../" + filepath.Base(o.path(defaultRegistryPath))
+	err = commitRegistryInstall(target, []byte("custom"), defaultReleaseDir, nil, defaultRegistryInstallProvenancePath, nil)
+	if err == nil || !strings.Contains(err.Error(), "reserved Registry staging path") || pathExists(o.path(defaultRegistryPath)) {
+		t.Fatalf("resolved stage write: %v", err)
+	}
+}
+
+func runRegistryMutation(args ...string) (int, string) {
+	client := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		body := `{"currentCount":1,"data":[{"list_id":"999","list_title":"Fixture API","org_nm":"Fixture","end_point_url":"https://example.test/api","operation_nm":"List"}],"page":1,"perPage":1,"totalCount":1}`
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+	})
+	code, out, stderr := runTest(append(args, "--json"), fakeEnv{"DATA_PORTAL_API_KEY": "fixture"}, client)
+	return code, out + stderr
+}
+
+func TestRegistryImportStage(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := installRegistrySample("old"); err != nil {
+		t.Fatal(err)
+	}
+	o, err := startStageOwner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := o.path(defaultRegistryPath)
+	run := func(path string) (int, string) {
+		return runRegistryMutation("catalog", "import", "data-go-kr", "--output", path, "--pages", "1", "--per-page", "1")
+	}
+	if code, out := run(target); code != exitRequest || !strings.Contains(out, "reserved Registry staging path") || pathExists(target) {
+		t.Fatalf("import %d %s", code, out)
+	}
+	safe := target + ".custom"
+	if code, out := run(safe); code != exitOK {
+		t.Fatal(out)
+	}
+	if err := installRegistrySample("next"); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(safe); err != nil || !strings.Contains(string(data), `"id": "999"`) {
+		t.Fatalf("import lost: %v %s", err, data)
+	}
+}
+
+func TestRegistryUpdateLock(t *testing.T) {
+	t.Chdir(t.TempDir())
+	const target = ".datapan/registry-install.lock"
+	if err := os.Mkdir(".datapan", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte(`[{"id":"100","title":"Old","provider":"data.go.kr","operations":[]}]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	held, err := lockRegistryInstall()
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := held.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func() (int, string) {
+		return runRegistryMutation("catalog", "update", "data-go-kr", "--registry", target, "--apply", "--backup")
+	}
+	code, out := run()
+	after, err := os.Stat(target)
+	if err != nil || !os.SameFile(before, after) || code == exitOK {
+		held.Close()
+		t.Fatalf("update changed held lock: %d %v %s", code, err, out)
+	}
+	if second, err := lockRegistryInstall(); err == nil {
+		second.Close()
+		held.Close()
+		t.Fatal("second lock acquired")
+	}
+	held.Close()
+	if code, out := run(); code != exitRequest || !strings.Contains(out, "conflicts with the installation lock") {
+		t.Fatalf("unheld lock target: %d %s", code, out)
+	}
+	if backups, err := filepath.Glob(target + ".bak.*"); err != nil || len(backups) != 0 {
+		t.Fatalf("unexpected backups: %v %v", backups, err)
 	}
 }
