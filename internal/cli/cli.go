@@ -2455,8 +2455,14 @@ func (a app) fetchHuggingFaceRegistryRelease(apiURL string, allowLegacyGitHubRel
 	for _, sibling := range metadata.Siblings {
 		files[sibling.Filename] = true
 	}
+	legacySourceURL := download.LegacyURL
 	if files[datapanRegistryHFDistributionManifestPath] {
-		return a.fetchHuggingFaceDistributionRelease(datasetID, metadata.SHA, allowLegacyGitHubRelease)
+		distRelease, err := a.fetchHuggingFaceDistributionRelease(datasetID, metadata.SHA, allowLegacyGitHubRelease)
+		if err != nil {
+			return datapanRegistryRelease{}, err
+		}
+		distRelease.LegacySourceURL = firstNonEmpty(distRelease.LegacySourceURL, legacySourceURL)
+		return distRelease, nil
 	}
 	for _, required := range []string{datapanRegistryHFManifestPath, datapanRegistryHFRegistryPath} {
 		if !files[required] {
@@ -2465,10 +2471,12 @@ func (a app) fetchHuggingFaceRegistryRelease(apiURL string, allowLegacyGitHubRel
 	}
 	bootstrapRevision := metadata.SHA
 	manifestURL := huggingFaceResolveURL(datasetID, bootstrapRevision, datapanRegistryHFManifestPath)
-	manifestData, err := a.downloadBytesWithOptions(manifestURL, allowLegacyGitHubRelease)
+	manifestDownload, err := a.downloadBytesDetailed(manifestURL, 256<<20, allowLegacyGitHubRelease)
 	if err != nil {
 		return datapanRegistryRelease{}, fmt.Errorf("download Hugging Face Registry manifest: %w", err)
 	}
+	legacySourceURL = firstNonEmpty(legacySourceURL, manifestDownload.LegacyURL)
+	manifestData := manifestDownload.Data
 	var manifest huggingFaceRegistryManifest
 	if err := json.Unmarshal(manifestData, &manifest); err != nil {
 		return datapanRegistryRelease{}, fmt.Errorf("decode Hugging Face Registry manifest: %w", err)
@@ -2486,14 +2494,17 @@ func (a app) fetchHuggingFaceRegistryRelease(apiURL string, allowLegacyGitHubRel
 	}
 	if revision != bootstrapRevision {
 		manifestURL = huggingFaceResolveURL(datasetID, revision, datapanRegistryHFManifestPath)
-		manifestData, err = a.downloadBytesWithOptions(manifestURL, allowLegacyGitHubRelease)
+		manifestDownload, err = a.downloadBytesDetailed(manifestURL, 256<<20, allowLegacyGitHubRelease)
 		if err != nil {
 			return datapanRegistryRelease{}, fmt.Errorf("download pinned Hugging Face Registry manifest: %w", err)
 		}
+		legacySourceURL = firstNonEmpty(legacySourceURL, manifestDownload.LegacyURL)
+		manifestData = manifestDownload.Data
 	}
 	out := datapanRegistryRelease{
 		TagName:         revision,
 		ZipAssetURL:     huggingFaceResolveURL(datasetID, revision, datapanRegistryHFRegistryPath),
+		LegacySourceURL: legacySourceURL,
 		Distribution:    "huggingface_dataset",
 		DatasetID:       datasetID,
 		DatasetRevision: revision,
@@ -2523,11 +2534,14 @@ type huggingFaceDistributionManifest struct {
 }
 
 func (a app) fetchHuggingFaceDistributionRelease(datasetID, pointerRevision string, allowLegacyGitHubRelease bool) (datapanRegistryRelease, error) {
+	legacySourceURL := ""
 	pointerURL := huggingFaceResolveURL(datasetID, pointerRevision, datapanRegistryHFDistributionManifestPath)
-	pointerData, err := a.downloadBytesWithOptions(pointerURL, allowLegacyGitHubRelease)
+	pointerDownload, err := a.downloadBytesDetailed(pointerURL, 256<<20, allowLegacyGitHubRelease)
 	if err != nil {
 		return datapanRegistryRelease{}, fmt.Errorf("download Hugging Face distribution manifest: %w", err)
 	}
+	legacySourceURL = firstNonEmpty(legacySourceURL, pointerDownload.LegacyURL)
+	pointerData := pointerDownload.Data
 	var manifest huggingFaceDistributionManifest
 	if err := json.Unmarshal(pointerData, &manifest); err != nil {
 		return datapanRegistryRelease{}, fmt.Errorf("decode Hugging Face distribution manifest: %w", err)
@@ -2565,10 +2579,12 @@ func (a app) fetchHuggingFaceDistributionRelease(datasetID, pointerRevision stri
 		if !ok {
 			return datapanRegistryRelease{}, fmt.Errorf("Hugging Face distribution manifest is missing required artifact %s", path)
 		}
-		data, err := a.downloadBytesWithOptions(huggingFaceResolveURL(datasetID, manifest.Dataset.Revision, path), allowLegacyGitHubRelease)
+		artifactDownload, err := a.downloadBytesDetailed(huggingFaceResolveURL(datasetID, manifest.Dataset.Revision, path), 256<<20, allowLegacyGitHubRelease)
 		if err != nil {
 			return datapanRegistryRelease{}, fmt.Errorf("download Hugging Face distribution artifact %s: %w", path, err)
 		}
+		legacySourceURL = firstNonEmpty(legacySourceURL, artifactDownload.LegacyURL)
+		data := artifactDownload.Data
 		if err := verifyHuggingFaceDistributionArtifact(record, data); err != nil {
 			return datapanRegistryRelease{}, err
 		}
@@ -2595,10 +2611,12 @@ func (a app) fetchHuggingFaceDistributionRelease(datasetID, pointerRevision stri
 		} else if evidenceCount%100 == 0 {
 			a.reportProgress("  downloaded %d evidence files...", evidenceCount)
 		}
-		data, err := a.downloadBytesBoundedWithOptions(huggingFaceResolveURL(datasetID, manifest.Dataset.Revision, path), maximumBytes, allowLegacyGitHubRelease)
+		planDownload, err := a.downloadBytesDetailed(huggingFaceResolveURL(datasetID, manifest.Dataset.Revision, path), maximumBytes, allowLegacyGitHubRelease)
 		if err != nil {
 			return nil, err
 		}
+		legacySourceURL = firstNonEmpty(legacySourceURL, planDownload.LegacyURL)
+		data := planDownload.Data
 		if err := verifyHuggingFaceDistributionArtifact(record, data); err != nil {
 			return nil, err
 		}
@@ -2613,8 +2631,9 @@ func (a app) fetchHuggingFaceDistributionRelease(datasetID, pointerRevision stri
 	registryRecord := records[datapanRegistryHFRegistryPath]
 	return datapanRegistryRelease{
 		TagName: manifest.Dataset.Revision, ZipAssetURL: huggingFaceResolveURL(datasetID, manifest.Dataset.Revision, datapanRegistryHFRegistryPath),
-		ShardsAssetURL: huggingFaceResolveURL(datasetID, manifest.Dataset.Revision, datapanRegistryHFShardsPath),
-		Distribution:   "huggingface_dataset", DatasetID: datasetID, DatasetRevision: manifest.Dataset.Revision,
+		ShardsAssetURL:  huggingFaceResolveURL(datasetID, manifest.Dataset.Revision, datapanRegistryHFShardsPath),
+		LegacySourceURL: legacySourceURL,
+		Distribution:    "huggingface_dataset", DatasetID: datasetID, DatasetRevision: manifest.Dataset.Revision,
 		RegistrySHA256: registryRecord.SHA256, ManifestURL: pointerURL, ManifestData: pointerData, EvidenceFiles: evidence, RegistryData: registryData,
 	}, nil
 }
@@ -2768,19 +2787,15 @@ type downloadedBytes struct {
 }
 
 func (a app) downloadBytes(rawURL string) ([]byte, error) {
-	return a.downloadBytesWithOptions(rawURL, false)
-}
-
-func (a app) downloadBytesWithOptions(rawURL string, allowLegacyGitHubRelease bool) ([]byte, error) {
-	return a.downloadBytesBoundedWithOptions(rawURL, 256<<20, allowLegacyGitHubRelease)
+	res, err := a.downloadBytesDetailed(rawURL, 256<<20, false)
+	if err != nil {
+		return nil, err
+	}
+	return res.Data, nil
 }
 
 func (a app) downloadBytesBounded(rawURL string, maximumBytes int64) ([]byte, error) {
-	return a.downloadBytesBoundedWithOptions(rawURL, maximumBytes, false)
-}
-
-func (a app) downloadBytesBoundedWithOptions(rawURL string, maximumBytes int64, allowLegacyGitHubRelease bool) ([]byte, error) {
-	res, err := a.downloadBytesDetailed(rawURL, maximumBytes, allowLegacyGitHubRelease)
+	res, err := a.downloadBytesDetailed(rawURL, maximumBytes, false)
 	if err != nil {
 		return nil, err
 	}

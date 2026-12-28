@@ -877,4 +877,97 @@ func TestOptInRedirectToLegacySourcePropagatesWarningAndProvenanceToStatusAndDoc
 			}
 		}
 	})
+
+	t.Run("huggingface manifest redirect to legacy source blocks by default and preserves warning and provenance on opt-in", func(t *testing.T) {
+		revision := strings.Repeat("b", 40)
+		registrySHA := fmt.Sprintf("%x", sha256.Sum256([]byte(registry)))
+		manifestURL := huggingFaceResolveURL(datapanRegistryHFDatasetID, revision, datapanRegistryHFManifestPath)
+		registryURL := huggingFaceResolveURL(datapanRegistryHFDatasetID, revision, datapanRegistryHFRegistryPath)
+		legacyManifestRedirect, err := url.Parse("https://github.com/StatPan/datapan-registry/releases/download/v2026.07.15/registry-shards.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		makeClient := func() HTTPClient {
+			return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.String() {
+				case defaultDatapanRegistryReleaseAPI:
+					return &http.Response{
+						StatusCode: 200,
+						Body: io.NopCloser(strings.NewReader(fmt.Sprintf(
+							`{"id":%q,"sha":%q,"siblings":[{"rfilename":%q},{"rfilename":%q}]}`,
+							datapanRegistryHFDatasetID, revision, datapanRegistryHFManifestPath, datapanRegistryHFRegistryPath,
+						))),
+						Header: make(http.Header),
+					}, nil
+				case manifestURL:
+					finalReq := req.Clone(req.Context())
+					finalReq.URL = legacyManifestRedirect
+					return &http.Response{
+						StatusCode: 200,
+						Body: io.NopCloser(strings.NewReader(fmt.Sprintf(
+							`{"schema_version":"datapan.registry-shards.v1","source_registry_sha256":%q}`,
+							registrySHA,
+						))),
+						Header:  make(http.Header),
+						Request: finalReq,
+					}, nil
+				case registryURL:
+					return &http.Response{
+						StatusCode: 200,
+						Body:       io.NopCloser(strings.NewReader(registry)),
+						Header:     make(http.Header),
+					}, nil
+				default:
+					t.Fatalf("unexpected URL: %s", req.URL)
+					return nil, nil
+				}
+			})
+		}
+
+		// Default install must fail closed.
+		t.Chdir(t.TempDir())
+		code, stdout, stderr := runTest([]string{"catalog", "install", "datapan-registry", "--json"}, nil, makeClient())
+		if code != exitRequest || stderr != "" || !strings.Contains(stdout, `"category": "legacy_github_release_blocked"`) {
+			t.Fatalf("expected default HF manifest legacy redirect to fail closed: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+		}
+
+		// Opt-in install must emit warning, record legacy provenance, and be flagged stale by status/doctor.
+		t.Chdir(t.TempDir())
+		code, stdout, stderr = runTest([]string{"catalog", "install", "datapan-registry", "--allow-legacy-github-release", "--json"}, nil, makeClient())
+		if code != exitOK || stderr != "" {
+			t.Fatalf("opt-in HF manifest redirect install failed: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+		}
+		if !strings.Contains(stdout, `"legacy_source_warning"`) {
+			t.Fatalf("expected legacy_source_warning on opt-in HF manifest redirect: %s", stdout)
+		}
+		provenance, err := readRegistryInstallProvenance(defaultRegistryInstallProvenancePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !isLegacyDatapanRegistryProvenance(provenance) {
+			t.Fatalf("expected redirected HF manifest legacy URL recorded in provenance: %#v", provenance)
+		}
+
+		noNet := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			t.Fatalf("status/doctor must flag legacy HF-redirect provenance without network call: %s", req.URL)
+			return nil, nil
+		})
+		for _, cmd := range []string{"status", "doctor"} {
+			code, out, errOut := runTest([]string{cmd, "--json"}, nil, noNet)
+			if code != exitOK || errOut != "" {
+				t.Fatalf("%s failed: code=%d out=%s err=%s", cmd, code, out, errOut)
+			}
+			var payload struct {
+				RegistryRelease registryReleaseStatus `json:"registry_release"`
+			}
+			if err := json.Unmarshal([]byte(out), &payload); err != nil {
+				t.Fatalf("decode %s JSON: %v\n%s", cmd, err, out)
+			}
+			rr := payload.RegistryRelease
+			if rr.Stale == nil || !*rr.Stale || rr.Current == nil || *rr.Current || !rr.LegacySource || rr.Reason != "legacy_github_release_source" {
+				t.Fatalf("%s reported legacy HF-redirect install as current/non-legacy: %#v", cmd, rr)
+			}
+		}
+	})
 }
