@@ -3935,7 +3935,10 @@ func commitRegistryInstall(registryPath string, registryData []byte, releaseDir 
 	}()
 
 	for _, target := range targets {
-		if _, err := os.Lstat(target.Target); err == nil {
+		if info, err := os.Lstat(target.Target); err == nil {
+			if target == &registryTarget && !info.Mode().IsRegular() {
+				return rollbackRegistryInstallTargets(targets, fmt.Errorf("Registry output must be a regular file"))
+			}
 			backup, err := registryInstallBackupPath(target.Target)
 			if err != nil {
 				return rollbackRegistryInstallTargets(targets, fmt.Errorf("reserve backup for %s: %w", target.Target, err))

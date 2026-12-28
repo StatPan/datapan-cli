@@ -85,10 +85,58 @@ func lockRegistryOutput(project *os.File, target string) (*registryOutputLock, e
 	if err != nil {
 		return nil, err
 	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := ensureRegistryParent(filepath.Dir(path)); err != nil {
 		return nil, err
 	}
+	output, err := acquireOutputLock(path)
+	if err != nil {
+		return nil, err
+	}
+	// A competing writer may have turned the absent file into a directory
+	// between the initial validation and acquisition of its destination lock.
+	if err := checkRegistryOutput(project, target); err != nil {
+		output.file.Close()
+		return nil, err
+	}
+	return output, nil
+}
+
+// A missing parent can itself be a pending file destination. Coordinate its
+// creation with file writers. Once created, a directory cannot be replaced by
+// a Registry writer, so no ancestor lock has to survive beyond Mkdir.
+func ensureRegistryParent(dir string) error {
+	info, err := os.Stat(dir)
+	if err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("Registry parent is not a directory: %s", dir)
+		}
+		return nil
+	}
+	parent := filepath.Dir(dir)
+	if !os.IsNotExist(err) || parent == dir {
+		return err
+	}
+	if err := ensureRegistryParent(parent); err != nil {
+		return err
+	}
+	lock, err := acquireOutputLock(dir)
+	if err != nil {
+		return err
+	}
+	defer lock.file.Close()
+	if lock.reserved {
+		return fmt.Errorf("Registry parent awaiting recovery: %s", dir)
+	}
+	if err := os.Mkdir(dir, 0755); err != nil {
+		if info, statErr := os.Lstat(dir); statErr != nil || !info.IsDir() {
+			return err
+		}
+	}
+	return nil
+}
+
+func acquireOutputLock(path string) (*registryOutputLock, error) {
+	dir := filepath.Dir(path)
 	name := strings.ToUpper(strings.TrimRight(filepath.Base(path), ". "))
 	base := filepath.Join(dir, fmt.Sprintf("%s%x", outputLockPrefix, sha256.Sum256([]byte(name))))
 	journal, err := registryDestination(defaultRegistryInstallTransactionPath)
@@ -300,6 +348,9 @@ func checkRegistryRoutes(root os.FileInfo, pending ...string) error {
 			info, err := os.Stat(parent)
 			if err != nil && !os.IsNotExist(err) {
 				return err
+			}
+			if destinations[path] && strings.EqualFold(name, filepath.Dir(defaultRegistryPath)) {
+				return fmt.Errorf("Registry output cannot replace the installation directory")
 			}
 			if strings.HasPrefix(strings.ToLower(name), outputLockPrefix) {
 				return fmt.Errorf("reserved Registry writer path: %s", path)

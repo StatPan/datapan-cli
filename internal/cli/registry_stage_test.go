@@ -547,3 +547,34 @@ func TestRegistrySharedWriter(t *testing.T) {
 		t.Fatal("write blocked after recovery")
 	}
 }
+
+func TestRegistryOverlappingOutputs(t *testing.T) {
+	first, second := t.TempDir(), t.TempDir()
+	parent := filepath.Join(t.TempDir(), "custom.json")
+	nested := filepath.Join(parent, "subdir", "nested.json")
+	t.Chdir(first)
+	held, err := beginRegistryWrite(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(second)
+	write := func() int {
+		code, _ := runRegistryMutation("catalog", "import", "data-go-kr", "--output", nested, "--pages", "1", "--per-page", "1")
+		return code
+	}
+	code := write()
+	held.Close()
+	if code == exitOK || pathExists(parent) {
+		t.Fatalf("child created below live output: %d", code)
+	}
+	if write() != exitOK {
+		t.Fatal("nested import failed after unlock")
+	}
+	t.Chdir(first)
+	if err := commitRegistryInstall(parent, []byte("new"), defaultReleaseDir, nil, defaultRegistryInstallProvenancePath, nil); err == nil {
+		t.Fatal("replaced parent directory")
+	}
+	if data, err := os.ReadFile(nested); err != nil || !strings.Contains(string(data), "999") {
+		t.Fatalf("lost nested import: %v", err)
+	}
+}
