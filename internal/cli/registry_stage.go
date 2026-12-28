@@ -291,6 +291,18 @@ var registryStageTargets = [...]string{defaultRegistryPath, defaultReleaseDir, d
 // different directory from the lexical parent. For a not-yet-created path,
 // peel missing components until an existing ancestor can be resolved.
 func registryDestination(target string) (string, error) {
+	// Getwd may preserve a symlink in PWD. Resolve it together with the
+	// raw relative parent, before cleaning parent references.
+	if !filepath.IsAbs(target) {
+		if filepath.VolumeName(target) != "" || (len(target) > 0 && os.IsPathSeparator(target[0])) {
+			return "", fmt.Errorf("ambiguous Registry volume: %s", target)
+		}
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		target = cwd + string(filepath.Separator) + target
+	}
 	var suffix []string
 	for {
 		dir, base := filepath.Split(target)
@@ -559,7 +571,6 @@ func clearRegistryIntent(held *registryOutputLock) error {
 				return err
 			}
 			syncParentDirectory(marker)
-
 		} else if !os.IsNotExist(err) {
 			return err
 		}

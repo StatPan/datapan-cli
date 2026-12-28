@@ -738,3 +738,44 @@ func TestRegistryEmptyReservation(t *testing.T) {
 		t.Fatal("empty reservation survived")
 	}
 }
+
+func TestRegistryPhysicalWorkingDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("logical PWD is Unix-specific")
+	}
+	root := t.TempDir()
+	project := filepath.Join(root, "project")
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Mkdir(project, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(project, alias); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(project)
+	t.Setenv("PWD", alias)
+	held, err := beginRegistryWrite("../shared.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(root, "shared.json")
+	t.Chdir(t.TempDir())
+	if other, err := beginRegistryWrite(target); err == nil {
+		other.Close()
+		t.Error("acquired physical target twice")
+	}
+	t.Chdir(project)
+	t.Setenv("PWD", alias)
+	if err := held.output.reserve(""); err != nil {
+		t.Fatal(err)
+	}
+	held.output.file.Close()
+	held.project.Close()
+	t.Setenv("PWD", project)
+	if err := installRegistrySample("next"); err != nil {
+		t.Fatal(err)
+	}
+	if pathExists(held.output.pending) || pathExists(reservationIntent) {
+		t.Fatal("reservation survived PWD change")
+	}
+}
