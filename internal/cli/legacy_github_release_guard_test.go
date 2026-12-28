@@ -1658,6 +1658,14 @@ func TestLegacyMetadataIdentityURLAndHTMLURLBlockedAndOptInPreservesProvenance(t
 }
 
 func TestMirroredNonStatPanGitHubReleaseWithDatedTagRemainsAllowedAndCurrent(t *testing.T) {
+	schemaPath, err := filepath.Abs(filepath.Join("..", "..", "schemas", "datapan.registry-install.v1.schema.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema, err := jsonschema.NewCompiler().Compile(schemaPath)
+	if err != nil {
+		t.Fatalf("compile registry-install schema: %v", err)
+	}
 	t.Chdir(t.TempDir())
 	registry := `[{"id":"315","title":"미러 비-StatPan 날짜 태그 API","provider":"data.go.kr","priority":"P2","operations":[]}]`
 	zipData := zipBytesForTest(t, datapanRegistryZipRegistryPath, registry)
@@ -1711,21 +1719,22 @@ func TestMirroredNonStatPanGitHubReleaseWithDatedTagRemainsAllowedAndCurrent(t *
 		}
 	}
 
-	t.Run("mirrored non-StatPan release with CDN snapshot asset preserves custom identity in provenance", func(t *testing.T) {
+	t.Run("mirrored non-StatPan release with CDN snapshot asset preserves mirror URL, pin_mode latest, and repo identity", func(t *testing.T) {
 		t.Chdir(t.TempDir())
+
 		cdnAssetURL := "https://release-assets.githubusercontent.com/github-production-release-asset-2e65be/999999/12345?rscd=attachment%3B%20filename%3Ddatapan-registry-snapshot.zip"
+		mirrorTag := "v2026.07.01"
 		mirrorCDNClient := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			switch req.URL.String() {
-			case "https://mirror.example.test/custom-release.json",
-				"https://api.github.com/repos/example-org/custom-registry/releases/latest":
+			case "https://mirror.example.test/custom-release.json":
 				return &http.Response{
 					StatusCode: 200,
 					Body: io.NopCloser(strings.NewReader(fmt.Sprintf(`{
 						"url": "https://api.github.com/repos/example-org/custom-registry/releases/98765",
-						"html_url": "https://github.com/example-org/custom-registry/releases/tag/v2026.07.01",
-						"tag_name": "v2026.07.01",
+						"html_url": "https://github.com/example-org/custom-registry/releases/tag/%s",
+						"tag_name": %q,
 						"assets": [{"name": "datapan-registry-snapshot.zip", "browser_download_url": %q}]
-					}`, cdnAssetURL))),
+					}`, mirrorTag, mirrorTag, cdnAssetURL))),
 					Header: make(http.Header),
 				}, nil
 			case cdnAssetURL:
@@ -1735,7 +1744,7 @@ func TestMirroredNonStatPanGitHubReleaseWithDatedTagRemainsAllowedAndCurrent(t *
 					Header:     make(http.Header),
 				}, nil
 			default:
-				t.Fatalf("unexpected URL: %s", req.URL)
+				t.Fatalf("unexpected URL (must keep querying mirror, not rewrite to GitHub): %s", req.URL)
 				return nil, nil
 			}
 		})
@@ -1747,12 +1756,23 @@ func TestMirroredNonStatPanGitHubReleaseWithDatedTagRemainsAllowedAndCurrent(t *
 		if code != exitOK || stderr != "" || strings.Contains(stdout, "legacy_source_warning") {
 			t.Fatalf("mirrored non-StatPan release with CDN asset failed: code=%d stdout=%s stderr=%s", code, stdout, stderr)
 		}
+		rawProv, err := os.ReadFile(defaultRegistryInstallProvenancePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc any
+		if err := json.Unmarshal(rawProv, &doc); err != nil {
+			t.Fatalf("decode provenance: %v", err)
+		}
+		if err := schema.Validate(doc); err != nil {
+			t.Fatalf("provenance violates datapan.registry-install.v1.schema.json: %v\n%s", err, string(rawProv))
+		}
 		provenance, err := readRegistryInstallProvenance(defaultRegistryInstallProvenancePath)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if provenance.ReleaseAPIURL != "https://api.github.com/repos/example-org/custom-registry/releases/tags/v2026.07.01" {
-			t.Fatalf("expected non-StatPan release identity preserved in provenance, got %q", provenance.ReleaseAPIURL)
+		if provenance.ReleaseAPIURL != "https://mirror.example.test/custom-release.json" || provenance.PinMode != "latest" || provenance.DatasetID != "example-org/custom-registry" {
+			t.Fatalf("expected mirror URL, pin_mode=latest, and dataset_id=example-org/custom-registry in provenance, got %#v", provenance)
 		}
 		for _, cmd := range []string{"status", "doctor"} {
 			code, out, errOut := runTest([]string{cmd, "--json"}, nil, mirrorCDNClient)
@@ -1768,6 +1788,25 @@ func TestMirroredNonStatPanGitHubReleaseWithDatedTagRemainsAllowedAndCurrent(t *
 			rr := payload.RegistryRelease
 			if rr.LegacySource || rr.Current == nil || !*rr.Current || rr.Stale == nil || *rr.Stale {
 				t.Fatalf("%s falsely flagged mirrored non-StatPan CDN release as legacy/stale: %#v", cmd, rr)
+			}
+		}
+
+		// When the mirror publishes a newer release, status and doctor must detect it from the mirror.
+		mirrorTag = "v2026.08.02"
+		for _, cmd := range []string{"status", "doctor"} {
+			code, out, errOut := runTest([]string{cmd, "--json"}, nil, mirrorCDNClient)
+			if code != exitOK || errOut != "" {
+				t.Fatalf("%s after mirror update failed: code=%d out=%s err=%s", cmd, code, out, errOut)
+			}
+			var payload struct {
+				RegistryRelease registryReleaseStatus `json:"registry_release"`
+			}
+			if err := json.Unmarshal([]byte(out), &payload); err != nil {
+				t.Fatalf("decode %s JSON: %v", cmd, err)
+			}
+			rr := payload.RegistryRelease
+			if rr.LegacySource || rr.LatestTag != "v2026.08.02" || rr.Stale == nil || !*rr.Stale || rr.Current == nil || *rr.Current || rr.Reason != "newer_registry_release_available" {
+				t.Fatalf("%s failed to detect newer mirror version v2026.08.02: %#v", cmd, rr)
 			}
 		}
 	})

@@ -1931,8 +1931,6 @@ func (a app) installDatapanRegistry(registryPath, assetURL, releaseURL string, a
 			if !isLegacyDatapanRegistryGitHubReleaseURL(normalizedReleaseURL) {
 				normalizedReleaseURL = normalizeGitHubReleaseURL(release.LegacySourceURL)
 			}
-		} else if isNonStatPanGitHubReleaseURL(release.ResolvedReleaseURL) && !isNonStatPanGitHubReleaseURL(normalizedReleaseURL) {
-			normalizedReleaseURL = sanitizeLegacyReleaseURL(normalizeGitHubReleaseURL(release.ResolvedReleaseURL))
 		}
 		isNonStatPanMetadata := release.LegacySourceURL == "" &&
 			!isLegacyDatapanRegistryGitHubReleaseURL(normalizedReleaseURL) &&
@@ -2433,10 +2431,15 @@ func (a app) fetchDatapanRegistryReleaseWithOptions(releaseURL string, allowLega
 	if legacyMetaURL := legacySourceURLFromMetadata(isNonStatPanSource, metaURLs...); legacyMetaURL != "" {
 		out.LegacySourceURL = firstNonEmpty(out.LegacySourceURL, legacyMetaURL)
 		isNonStatPanSource = false
-	} else if isNonStatPanSource && !isNonStatPanGitHubReleaseURL(out.ResolvedReleaseURL) {
-		if customMetaURL := nonStatPanMetadataURL(payload.HTMLURL, payload.URL, payload.AssetsURL); customMetaURL != "" {
-			out.ResolvedReleaseURL = customMetaURL
-		}
+	} else if isNonStatPanSource {
+		out.DatasetID = nonStatPanGitHubRepoID(
+			releaseURL,
+			download.FinalURL,
+			payload.HTMLURL,
+			payload.URL,
+			payload.AssetsURL,
+			out.ZipAssetURL,
+		)
 	}
 	out.NonStatPanGitHubSource = isNonStatPanSource
 	isLegacyAssetURL := isLegacyDatapanRegistryGitHubReleaseURL
@@ -2814,13 +2817,44 @@ func matchGitHubUserContentAsset(u *url.URL, cleanedPath string, predicate func(
 	return false
 }
 
-func nonStatPanMetadataURL(urls ...string) string {
+func nonStatPanGitHubRepoID(urls ...string) string {
 	for _, raw := range urls {
-		if isNonStatPanGitHubReleaseURL(raw) {
-			return sanitizeLegacyReleaseURL(normalizeGitHubReleaseURL(raw))
+		if !isNonStatPanGitHubReleaseURL(raw) {
+			continue
+		}
+		u, err := url.Parse(strings.TrimSpace(raw))
+		if err != nil {
+			continue
+		}
+		host := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
+		cleanedPath := strings.Trim(path.Clean("/"+u.Path), "/")
+		parts := strings.Split(cleanedPath, "/")
+		var owner, repo string
+		switch host {
+		case "api.github.com":
+			if len(parts) >= 4 && strings.EqualFold(parts[0], "repos") && strings.EqualFold(parts[3], "releases") {
+				owner, repo = parts[1], parts[2]
+			}
+		case "github.com", "www.github.com":
+			if len(parts) >= 3 && strings.EqualFold(parts[2], "releases") {
+				owner, repo = parts[0], parts[1]
+			}
+		}
+		owner = strings.TrimSpace(owner)
+		repo = strings.TrimSuffix(strings.TrimSpace(repo), ".git")
+		if owner != "" && repo != "" && !strings.Contains(owner, "/") && !strings.Contains(repo, "/") {
+			return owner + "/" + repo
 		}
 	}
 	return ""
+}
+
+func isNonStatPanProvenanceDatasetID(p registryInstallProvenance) bool {
+	if p.Distribution == "huggingface_dataset" {
+		return false
+	}
+	id := strings.TrimSpace(p.DatasetID)
+	return id != "" && !strings.EqualFold(id, datapanRegistryHFDatasetID)
 }
 
 func hasNonStatPanGitHubReleaseURL(urls ...string) bool {
@@ -2979,7 +3013,9 @@ func isLegacyDatapanRegistryProvenance(p registryInstallProvenance) bool {
 			isLegacyDatapanRegistryGitHubReleaseURL(p.ShardsAssetURL) ||
 			isLegacyDatapanRegistryReleaseTag(p.ReleaseTag)
 	}
-	if isNonStatPanGitHubReleaseURL(p.ReleaseAPIURL) || isNonStatPanGitHubReleaseURL(p.AssetURL) {
+	if isNonStatPanGitHubReleaseURL(p.ReleaseAPIURL) ||
+		isNonStatPanGitHubReleaseURL(p.AssetURL) ||
+		isNonStatPanProvenanceDatasetID(p) {
 		return false
 	}
 	if isLegacyDatapanRegistryGitHubReleaseURL(p.AssetURL) || isLegacyDatapanRegistryGitHubReleaseURL(p.ShardsAssetURL) {
