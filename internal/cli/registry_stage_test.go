@@ -647,6 +647,19 @@ func TestRegistryDefaultDraft(t *testing.T) {
 	if err := os.WriteFile("input.json", []byte(`[{"id":"100","title":"Old","provider":"data.go.kr","operations":[]}]`), 0600); err != nil {
 		t.Fatal(err)
 	}
+	if runtime.GOOS != "windows" {
+		outside := t.TempDir()
+		if err := os.Mkdir(filepath.Join(outside, "sub"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(outside, "sub"), "alias"); err != nil {
+			t.Fatal(err)
+		}
+		code, _, _ := runTest([]string{"catalog", "release", "draft", "--registry", "input.json", "--output-dir", "alias/../.datapan/release", "--json"}, nil, nil)
+		if code == exitOK || pathExists(defaultReleaseDir) {
+			t.Fatal("ambiguous draft redirected to default release")
+		}
+	}
 	draft := func() int {
 		code, _, _ := runTest([]string{"catalog", "release", "draft", "--registry", "input.json", "--json"}, nil, nil)
 		return code
@@ -777,5 +790,29 @@ func TestRegistryPhysicalWorkingDirectory(t *testing.T) {
 	}
 	if pathExists(held.output.pending) || pathExists(reservationIntent) {
 		t.Fatal("reservation survived PWD change")
+	}
+}
+
+func TestRegistryLiteralSeparator(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("backslash is a path separator")
+	}
+	first := t.TempDir()
+	t.Chdir(first)
+	target := filepath.Join(t.TempDir(), "shared")
+	held, err := beginRegistryWrite(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := held.output.reserve(""); err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	defer t.Chdir(first)
+	t.Chdir(t.TempDir())
+	out := target + "\\nested.json"
+	code, _ := runRegistryMutation("catalog", "import", "data-go-kr", "--output", out, "--pages", "1", "--per-page", "1")
+	if code != exitOK || !pathExists(out) || pathExists(target) {
+		t.Fatalf("incorrect parent for literal backslash: %d", code)
 	}
 }

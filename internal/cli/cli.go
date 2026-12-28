@@ -7398,6 +7398,18 @@ func (a app) catalogReleaseReadiness(args []string, jsonOut bool) int {
 func (a app) writeReleaseDraft(reg datago.Registry, registryPath, previousRegistryPath, outputDir, verificationPath string, providerLimit int, jsonOut bool) int {
 	generatedAt := time.Now().UTC().Format(time.RFC3339)
 	if sameFilePath(outputDir, defaultReleaseDir) {
+		// Lexical equality alone can redirect link/../release into installed evidence.
+		requested, err := registryDestination(joinPath(outputDir, "manifest.json"))
+		if err != nil {
+			return a.releaseFailure(jsonOut, err)
+		}
+		expected, err := registryDestination(defaultReleaseManifestPath)
+		if err != nil {
+			return a.releaseFailure(jsonOut, err)
+		}
+		if requested != expected {
+			return a.releaseFailure(jsonOut, fmt.Errorf("ambiguous release draft directory: %s", outputDir))
+		}
 		outputDir = defaultReleaseDir
 	}
 	paths := releaseDraftPaths(outputDir)
@@ -15007,10 +15019,7 @@ func writeRegistryAtomic(path string, specs []datago.Spec) error {
 }
 
 func writeRegistryAtomicLocked(path string, specs []datago.Spec) error {
-	dir := filepathDir(path)
-	if strings.TrimSpace(dir) == "" {
-		dir = "."
-	}
+	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -15036,7 +15045,7 @@ func copyFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	if dir := strings.TrimSpace(filepathDir(dst)); dir != "" {
+	if dir, _ := filepath.Split(dst); dir != "" {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
@@ -15049,7 +15058,7 @@ func writeOutput(path string, data []byte, stdout io.Writer) error {
 		_, err := stdout.Write(data)
 		return err
 	}
-	if dir := strings.TrimSpace(filepathDir(path)); dir != "" {
+	if dir, _ := filepath.Split(path); dir != "" {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
