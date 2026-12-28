@@ -946,7 +946,7 @@ GitHub Release endpoint. Legacy `StatPan/datapan-registry` GitHub Releases
 Face (`StatPan/datapan-registry`) or pass `--allow-legacy-github-release` only
 when explicitly overriding the guard. Existing `.datapan/registry-install.json`
 provenance pointing to legacy `StatPan/datapan-registry` GitHub Releases or
-`v2026.07.*` tags is reported as stale (`legacy_github_release_source`) with a
+`v2026.06.*` / `v2026.07.*` tags is reported as stale (`legacy_github_release_source`) with a
 migration warning in `status` and `doctor` rather than checking the frozen
 GitHub Release. JSON output reports `ok`, `provider`,
 `registry`, `url`, `bytes`, `specs`, `installed`, `release_tag`, `release_url`,
