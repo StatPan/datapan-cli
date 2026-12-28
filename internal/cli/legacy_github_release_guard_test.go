@@ -1327,6 +1327,7 @@ func TestLegacyInstallWithCustomGitHubAssetURLRemainsStaleInStatusAndDoctor(t *t
 			return &http.Response{
 				StatusCode: 200,
 				Body: io.NopCloser(strings.NewReader(`{
+					"html_url": "https://github.com/StatPan/datapan-registry/releases/tag/v2026.07.15",
 					"tag_name": "v2026.07.15",
 					"assets": [{"name": "datapan-registry-v2026.07.15.zip", "browser_download_url": "https://github.com/example-org/custom-mirror/releases/download/v1/asset.zip"}]
 				}`)),
@@ -1651,6 +1652,112 @@ func TestLegacyMetadataIdentityURLAndHTMLURLBlockedAndOptInPreservesProvenance(t
 			rr := payload.RegistryRelease
 			if rr.Stale == nil || !*rr.Stale || rr.Current == nil || *rr.Current || !rr.LegacySource || rr.Reason != "legacy_github_release_source" {
 				t.Fatalf("%s failed to flag legacy metadata provenance as stale: %#v", cmd, rr)
+			}
+		}
+	})
+}
+
+func TestMirroredNonStatPanGitHubReleaseWithDatedTagRemainsAllowedAndCurrent(t *testing.T) {
+	t.Chdir(t.TempDir())
+	registry := `[{"id":"315","title":"미러 비-StatPan 날짜 태그 API","provider":"data.go.kr","priority":"P2","operations":[]}]`
+	zipData := zipBytesForTest(t, datapanRegistryZipRegistryPath, registry)
+	client := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case "https://mirror.example.test/custom-release.json":
+			return &http.Response{
+				StatusCode: 200,
+				Body: io.NopCloser(strings.NewReader(`{
+					"url": "https://api.github.com/repos/example-org/custom-registry/releases/98765",
+					"html_url": "https://github.com/example-org/custom-registry/releases/tag/v2026.07.01",
+					"tag_name": "v2026.07.01",
+					"assets": [{"name": "custom-registry-v2026.07.01.zip", "browser_download_url": "https://github.com/example-org/custom-registry/releases/download/v2026.07.01/custom-registry-v2026.07.01.zip"}]
+				}`)),
+				Header: make(http.Header),
+			}, nil
+		case "https://github.com/example-org/custom-registry/releases/download/v2026.07.01/custom-registry-v2026.07.01.zip":
+			return &http.Response{
+				StatusCode: 200,
+				Body:       io.NopCloser(bytes.NewReader(zipData)),
+				Header:     make(http.Header),
+			}, nil
+		default:
+			t.Fatalf("unexpected URL: %s", req.URL)
+			return nil, nil
+		}
+	})
+	code, stdout, stderr := runTest(
+		[]string{"catalog", "install", "datapan-registry", "--release-url", "https://mirror.example.test/custom-release.json", "--json"},
+		nil,
+		client,
+	)
+	if code != exitOK || stderr != "" || strings.Contains(stdout, "legacy_source_warning") {
+		t.Fatalf("mirrored non-StatPan GitHub release with dated tag must succeed cleanly: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	for _, cmd := range []string{"status", "doctor"} {
+		code, out, errOut := runTest([]string{cmd, "--json"}, nil, client)
+		if code != exitOK || errOut != "" {
+			t.Fatalf("%s failed: code=%d out=%s err=%s", cmd, code, out, errOut)
+		}
+		var payload struct {
+			RegistryRelease registryReleaseStatus `json:"registry_release"`
+		}
+		if err := json.Unmarshal([]byte(out), &payload); err != nil {
+			t.Fatalf("decode %s JSON: %v", cmd, err)
+		}
+		rr := payload.RegistryRelease
+		if rr.LegacySource || rr.Current == nil || !*rr.Current || rr.Stale == nil || *rr.Stale {
+			t.Fatalf("%s falsely flagged mirrored non-StatPan custom release as legacy/stale: %#v", cmd, rr)
+		}
+	}
+
+	t.Run("mirrored non-StatPan release with mirror-hosted asset URL also stays current", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		mirrorAssetClient := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.String() {
+			case "https://mirror.example.test/custom-release.json":
+				return &http.Response{
+					StatusCode: 200,
+					Body: io.NopCloser(strings.NewReader(`{
+						"url": "https://api.github.com/repos/example-org/custom-registry/releases/98765",
+						"html_url": "https://github.com/example-org/custom-registry/releases/tag/v2026.07.01",
+						"tag_name": "v2026.07.01",
+						"assets": [{"name": "custom-registry-v2026.07.01.zip", "browser_download_url": "https://mirror.example.test/custom.zip"}]
+					}`)),
+					Header: make(http.Header),
+				}, nil
+			case "https://mirror.example.test/custom.zip":
+				return &http.Response{
+					StatusCode: 200,
+					Body:       io.NopCloser(bytes.NewReader(zipData)),
+					Header:     make(http.Header),
+				}, nil
+			default:
+				t.Fatalf("unexpected URL: %s", req.URL)
+				return nil, nil
+			}
+		})
+		code, stdout, stderr := runTest(
+			[]string{"catalog", "install", "datapan-registry", "--release-url", "https://mirror.example.test/custom-release.json", "--json"},
+			nil,
+			mirrorAssetClient,
+		)
+		if code != exitOK || stderr != "" || strings.Contains(stdout, "legacy_source_warning") {
+			t.Fatalf("mirrored non-StatPan release with mirror asset failed: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+		}
+		for _, cmd := range []string{"status", "doctor"} {
+			code, out, errOut := runTest([]string{cmd, "--json"}, nil, mirrorAssetClient)
+			if code != exitOK || errOut != "" {
+				t.Fatalf("%s failed: code=%d out=%s err=%s", cmd, code, out, errOut)
+			}
+			var payload struct {
+				RegistryRelease registryReleaseStatus `json:"registry_release"`
+			}
+			if err := json.Unmarshal([]byte(out), &payload); err != nil {
+				t.Fatalf("decode %s JSON: %v", cmd, err)
+			}
+			rr := payload.RegistryRelease
+			if rr.LegacySource || rr.Current == nil || !*rr.Current || rr.Stale == nil || *rr.Stale {
+				t.Fatalf("%s falsely flagged mirror-hosted non-StatPan release as legacy/stale: %#v", cmd, rr)
 			}
 		}
 	})

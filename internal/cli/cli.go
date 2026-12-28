@@ -1934,7 +1934,12 @@ func (a app) installDatapanRegistry(registryPath, assetURL, releaseURL string, a
 		} else if isNonStatPanGitHubReleaseURL(release.ResolvedReleaseURL) && !isNonStatPanGitHubReleaseURL(normalizedReleaseURL) {
 			normalizedReleaseURL = sanitizeLegacyReleaseURL(normalizeGitHubReleaseURL(release.ResolvedReleaseURL))
 		}
-		isNonStatPanMetadata := isNonStatPanGitHubReleaseURL(normalizedReleaseURL) || isNonStatPanGitHubReleaseURL(release.ResolvedReleaseURL)
+		isNonStatPanMetadata := release.LegacySourceURL == "" &&
+			!isLegacyDatapanRegistryGitHubReleaseURL(normalizedReleaseURL) &&
+			(isNonStatPanGitHubReleaseURL(normalizedReleaseURL) ||
+				isNonStatPanGitHubReleaseURL(release.ResolvedReleaseURL) ||
+				isNonStatPanGitHubReleaseURL(release.ZipAssetURL) ||
+				release.NonStatPanGitHubSource)
 		isLegacyAssetURL := isLegacyDatapanRegistryGitHubReleaseURL
 		if isNonStatPanMetadata {
 			isLegacyAssetURL = isExplicitStatPanGitHubReleaseURL
@@ -1953,7 +1958,13 @@ func (a app) installDatapanRegistry(registryPath, assetURL, releaseURL string, a
 		}
 	}
 	var snapshot datapanRegistryZipSnapshot
-	nonStatPanCustomRelease := requestedAssetURL == "" && (isNonStatPanGitHubReleaseURL(normalizedReleaseURL) || isNonStatPanGitHubReleaseURL(release.ResolvedReleaseURL))
+	nonStatPanCustomRelease := requestedAssetURL == "" &&
+		release.LegacySourceURL == "" &&
+		!isLegacyDatapanRegistryGitHubReleaseURL(normalizedReleaseURL) &&
+		(isNonStatPanGitHubReleaseURL(normalizedReleaseURL) ||
+			isNonStatPanGitHubReleaseURL(release.ResolvedReleaseURL) ||
+			isNonStatPanGitHubReleaseURL(assetURL) ||
+			release.NonStatPanGitHubSource)
 	if release.Distribution == "huggingface_dataset" {
 		registryData := release.RegistryData
 		if len(registryData) == 0 {
@@ -2344,19 +2355,20 @@ func initNextSteps(registryPath string, credentialPresent bool) []string {
 }
 
 type datapanRegistryRelease struct {
-	TagName            string
-	ZipAssetURL        string
-	ShardsAssetURL     string
-	ResolvedReleaseURL string
-	LegacySourceURL    string
-	Distribution       string
-	DatasetID          string
-	DatasetRevision    string
-	RegistrySHA256     string
-	ManifestURL        string
-	ManifestData       []byte
-	EvidenceFiles      map[string][]byte
-	RegistryData       []byte
+	TagName                string
+	ZipAssetURL            string
+	ShardsAssetURL         string
+	ResolvedReleaseURL     string
+	LegacySourceURL        string
+	NonStatPanGitHubSource bool
+	Distribution           string
+	DatasetID              string
+	DatasetRevision        string
+	RegistrySHA256         string
+	ManifestURL            string
+	ManifestData           []byte
+	EvidenceFiles          map[string][]byte
+	RegistryData           []byte
 }
 
 func (a app) fetchDatapanRegistryRelease(releaseURL string) (datapanRegistryRelease, error) {
@@ -2412,10 +2424,17 @@ func (a app) fetchDatapanRegistryReleaseWithOptions(releaseURL string, allowLega
 			out.ShardsAssetURL = asset.BrowserDownloadURL
 		}
 	}
-	isNonStatPanSource := isNonStatPanGitHubReleaseURL(releaseURL) || isNonStatPanGitHubReleaseURL(download.FinalURL)
+	isNonStatPanSource := out.LegacySourceURL == "" &&
+		!isLegacyDatapanRegistryGitHubReleaseURL(releaseURL) &&
+		!isLegacyDatapanRegistryGitHubReleaseURL(download.FinalURL) &&
+		(isNonStatPanGitHubReleaseURL(releaseURL) ||
+			isNonStatPanGitHubReleaseURL(download.FinalURL) ||
+			hasNonStatPanGitHubReleaseURL(metaURLs...))
 	if legacyMetaURL := legacySourceURLFromMetadata(isNonStatPanSource, metaURLs...); legacyMetaURL != "" {
 		out.LegacySourceURL = firstNonEmpty(out.LegacySourceURL, legacyMetaURL)
+		isNonStatPanSource = false
 	}
+	out.NonStatPanGitHubSource = isNonStatPanSource
 	isLegacyAssetURL := isLegacyDatapanRegistryGitHubReleaseURL
 	if isNonStatPanSource {
 		isLegacyAssetURL = isExplicitStatPanGitHubReleaseURL
@@ -2791,6 +2810,19 @@ func matchGitHubUserContentAsset(u *url.URL, cleanedPath string, predicate func(
 	return false
 }
 
+func hasNonStatPanGitHubReleaseURL(urls ...string) bool {
+	found := false
+	for _, raw := range urls {
+		if isExplicitStatPanGitHubReleaseURL(raw) {
+			return false
+		}
+		if isNonStatPanGitHubReleaseURL(raw) {
+			found = true
+		}
+	}
+	return found
+}
+
 func legacySourceURLFromMetadata(isNonStatPanSource bool, urls ...string) string {
 	for _, raw := range urls {
 		if isExplicitStatPanGitHubReleaseURL(raw) {
@@ -2927,16 +2959,23 @@ func isLegacyDatapanRegistryProvenance(p registryInstallProvenance) bool {
 		return true
 	}
 	if p.PinMode == "direct_url" {
+		if isNonStatPanGitHubReleaseURL(p.AssetURL) {
+			return isLegacyDatapanRegistryGitHubReleaseURL(p.ShardsAssetURL)
+		}
 		return isLegacyDatapanRegistryGitHubReleaseURL(p.AssetURL) ||
 			isLegacyDatapanRegistryGitHubReleaseURL(p.ShardsAssetURL) ||
 			isLegacyDatapanRegistryReleaseTag(p.ReleaseTag)
 	}
-	if isNonStatPanGitHubReleaseURL(p.ReleaseAPIURL) {
+	if isNonStatPanGitHubReleaseURL(p.ReleaseAPIURL) || isNonStatPanGitHubReleaseURL(p.AssetURL) {
 		return false
 	}
-	return isLegacyDatapanRegistryGitHubReleaseURL(p.AssetURL) ||
-		isLegacyDatapanRegistryGitHubReleaseURL(p.ShardsAssetURL) ||
-		isLegacyDatapanRegistryReleaseTag(p.ReleaseTag)
+	if isLegacyDatapanRegistryGitHubReleaseURL(p.AssetURL) || isLegacyDatapanRegistryGitHubReleaseURL(p.ShardsAssetURL) {
+		return true
+	}
+	if isLegacyDatapanRegistryReleaseTag(p.ReleaseTag) {
+		return strings.TrimSpace(p.ReleaseAPIURL) == "" || isHuggingFaceDatasetAPI(p.ReleaseAPIURL)
+	}
+	return false
 }
 
 func legacyDatapanRegistryGitHubReleaseError(target string) error {
@@ -10756,6 +10795,18 @@ func (a app) registryReleaseStatus(registrySource, registryPath string) registry
 	releaseURL := releaseURLForLatestCheck(provenance.ReleaseAPIURL)
 	latest, err := a.fetchDatapanRegistryRelease(releaseURL)
 	if err != nil {
+		var distributionErr registryDistributionError
+		if errors.As(err, &distributionErr) && distributionErr.Category == "legacy_github_release_blocked" {
+			stale := true
+			current := false
+			status.Stale = &stale
+			status.Current = &current
+			status.LegacySource = true
+			status.Reason = "legacy_github_release_source"
+			status.Warning = legacyDatapanRegistryGitHubReleaseWarning
+			status.NextSteps = append(status.NextSteps, "datapan catalog install datapan-registry --json")
+			return status
+		}
 		status.Reason = "latest_fetch_failed"
 		status.LatestFetchError = err.Error()
 		status.NextSteps = append(status.NextSteps, "retry datapan status --json when the Registry distribution is reachable")
