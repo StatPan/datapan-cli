@@ -134,6 +134,7 @@ type RealHTTPClient struct {
 	rejectRedirects            bool
 	publicTargetsOnly          bool
 	blockLegacyGitHubRedirects bool
+	onLegacyRedirect           func(string)
 }
 
 func (c RealHTTPClient) Do(req *http.Request) (*http.Response, error) {
@@ -143,13 +144,18 @@ func (c RealHTTPClient) Do(req *http.Request) (*http.Response, error) {
 	}
 	if c.rejectRedirects {
 		datago.ConfigureSingleRequestClient(client)
-	} else if c.blockLegacyGitHubRedirects {
+	} else if c.blockLegacyGitHubRedirects || c.onLegacyRedirect != nil {
 		client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return errors.New("stopped after 10 redirects")
 			}
 			if next != nil && next.URL != nil && isLegacyDatapanRegistryGitHubReleaseURL(next.URL.String()) {
-				return legacyDatapanRegistryGitHubReleaseError(next.URL.String())
+				if c.onLegacyRedirect != nil {
+					c.onLegacyRedirect(next.URL.String())
+				}
+				if c.blockLegacyGitHubRedirects {
+					return legacyDatapanRegistryGitHubReleaseError(next.URL.String())
+				}
 			}
 			return nil
 		}
@@ -157,33 +163,66 @@ func (c RealHTTPClient) Do(req *http.Request) (*http.Response, error) {
 	return client.Do(req)
 }
 
-func registryDownloadHTTPClient(base HTTPClient, allowLegacyGitHubRelease bool) HTTPClient {
+func registryDownloadHTTPClient(base HTTPClient, allowLegacyGitHubRelease bool, onLegacyRedirect func(string)) HTTPClient {
 	if base == nil {
-		return RealHTTPClient{blockLegacyGitHubRedirects: !allowLegacyGitHubRelease}
-	}
-	if allowLegacyGitHubRelease {
-		return base
+		return RealHTTPClient{
+			blockLegacyGitHubRedirects: !allowLegacyGitHubRelease,
+			onLegacyRedirect:           onLegacyRedirect,
+		}
 	}
 	switch c := base.(type) {
 	case RealHTTPClient:
-		c.blockLegacyGitHubRedirects = true
+		if !allowLegacyGitHubRelease {
+			c.blockLegacyGitHubRedirects = true
+		}
+		if onLegacyRedirect != nil {
+			prev := c.onLegacyRedirect
+			c.onLegacyRedirect = func(target string) {
+				if prev != nil {
+					prev(target)
+				}
+				onLegacyRedirect(target)
+			}
+		}
 		return c
 	case *RealHTTPClient:
 		if c == nil {
-			return RealHTTPClient{blockLegacyGitHubRedirects: true}
+			return RealHTTPClient{
+				blockLegacyGitHubRedirects: !allowLegacyGitHubRelease,
+				onLegacyRedirect:           onLegacyRedirect,
+			}
 		}
 		cloned := *c
-		cloned.blockLegacyGitHubRedirects = true
+		if !allowLegacyGitHubRelease {
+			cloned.blockLegacyGitHubRedirects = true
+		}
+		if onLegacyRedirect != nil {
+			prev := cloned.onLegacyRedirect
+			cloned.onLegacyRedirect = func(target string) {
+				if prev != nil {
+					prev(target)
+				}
+				onLegacyRedirect(target)
+			}
+		}
 		return cloned
 	case *http.Client:
 		if c == nil {
-			return RealHTTPClient{blockLegacyGitHubRedirects: true}
+			return RealHTTPClient{
+				blockLegacyGitHubRedirects: !allowLegacyGitHubRelease,
+				onLegacyRedirect:           onLegacyRedirect,
+			}
 		}
 		cloned := *c
 		prev := cloned.CheckRedirect
 		cloned.CheckRedirect = func(next *http.Request, via []*http.Request) error {
 			if next != nil && next.URL != nil && isLegacyDatapanRegistryGitHubReleaseURL(next.URL.String()) {
-				return legacyDatapanRegistryGitHubReleaseError(next.URL.String())
+				if onLegacyRedirect != nil {
+					onLegacyRedirect(next.URL.String())
+				}
+				if !allowLegacyGitHubRelease {
+					return legacyDatapanRegistryGitHubReleaseError(next.URL.String())
+				}
 			}
 			if prev != nil {
 				return prev(next, via)
@@ -1870,6 +1909,15 @@ func (a app) installDatapanRegistry(registryPath, assetURL, releaseURL string, a
 		if err != nil {
 			return datapanRegistryInstall{}, err
 		}
+		if release.LegacySourceURL != "" {
+			if !allowLegacyGitHubRelease {
+				return datapanRegistryInstall{}, legacyDatapanRegistryGitHubReleaseError(release.LegacySourceURL)
+			}
+			legacySource = true
+			if !isLegacyDatapanRegistryGitHubReleaseURL(normalizedReleaseURL) {
+				normalizedReleaseURL = normalizeGitHubReleaseURL(release.LegacySourceURL)
+			}
+		}
 		if isLegacyDatapanRegistryReleaseTag(release.TagName) ||
 			isLegacyDatapanRegistryGitHubReleaseURL(release.ZipAssetURL) ||
 			isLegacyDatapanRegistryGitHubReleaseURL(release.ShardsAssetURL) {
@@ -1887,11 +1935,15 @@ func (a app) installDatapanRegistry(registryPath, assetURL, releaseURL string, a
 	if release.Distribution == "huggingface_dataset" {
 		registryData := release.RegistryData
 		if len(registryData) == 0 {
-			var err error
-			registryData, err = a.downloadBytesWithOptions(assetURL, allowLegacyGitHubRelease)
+			download, err := a.downloadBytesDetailed(assetURL, 256<<20, allowLegacyGitHubRelease)
 			if err != nil {
 				return datapanRegistryInstall{}, err
 			}
+			if download.LegacyURL != "" {
+				legacySource = true
+				assetURL = download.LegacyURL
+			}
+			registryData = download.Data
 		}
 		sum := fmt.Sprintf("%x", sha256.Sum256(registryData))
 		if !strings.EqualFold(sum, release.RegistrySHA256) {
@@ -1930,11 +1982,15 @@ func (a app) installDatapanRegistry(registryPath, assetURL, releaseURL string, a
 		}
 	} else {
 		a.reportProgress("[2/4] Downloading Registry release archive...")
-		zipData, err := a.downloadBytesWithOptions(assetURL, allowLegacyGitHubRelease)
+		download, err := a.downloadBytesDetailed(assetURL, 256<<20, allowLegacyGitHubRelease)
 		if err != nil {
 			return datapanRegistryInstall{}, err
 		}
-		snapshot, err = datapanRegistrySnapshotFromZip(zipData)
+		if download.LegacyURL != "" {
+			legacySource = true
+			assetURL = download.LegacyURL
+		}
+		snapshot, err = datapanRegistrySnapshotFromZip(download.Data)
 		if err != nil {
 			return datapanRegistryInstall{}, err
 		}
@@ -1961,11 +2017,15 @@ func (a app) installDatapanRegistry(registryPath, assetURL, releaseURL string, a
 		return datapanRegistryInstall{}, err
 	}
 	if registryPath != "-" && release.ShardsAssetURL != "" {
-		shardsData, err := a.downloadBytesWithOptions(release.ShardsAssetURL, allowLegacyGitHubRelease)
+		shardsDownload, err := a.downloadBytesDetailed(release.ShardsAssetURL, 256<<20, allowLegacyGitHubRelease)
 		if err != nil {
 			return datapanRegistryInstall{}, fmt.Errorf("download registry shards: %w", err)
 		}
-		shards, err := datapanRegistryShardsArchiveFromTarGz(shardsData, snapshot.RegistryData)
+		if shardsDownload.LegacyURL != "" {
+			legacySource = true
+			release.ShardsAssetURL = shardsDownload.LegacyURL
+		}
+		shards, err := datapanRegistryShardsArchiveFromTarGz(shardsDownload.Data, snapshot.RegistryData)
 		if err != nil {
 			return datapanRegistryInstall{}, err
 		}
@@ -2265,6 +2325,7 @@ type datapanRegistryRelease struct {
 	TagName         string
 	ZipAssetURL     string
 	ShardsAssetURL  string
+	LegacySourceURL string
 	Distribution    string
 	DatasetID       string
 	DatasetRevision string
@@ -2290,7 +2351,7 @@ func (a app) fetchDatapanRegistryReleaseWithOptions(releaseURL string, allowLega
 	if !allowLegacyGitHubRelease && isLegacyDatapanRegistryGitHubReleaseURL(releaseURL) {
 		return datapanRegistryRelease{}, legacyDatapanRegistryGitHubReleaseError(releaseURL)
 	}
-	data, err := a.downloadBytesWithOptions(releaseURL, allowLegacyGitHubRelease)
+	download, err := a.downloadBytesDetailed(releaseURL, 256<<20, allowLegacyGitHubRelease)
 	if err != nil {
 		return datapanRegistryRelease{}, err
 	}
@@ -2301,10 +2362,10 @@ func (a app) fetchDatapanRegistryReleaseWithOptions(releaseURL string, allowLega
 			BrowserDownloadURL string `json:"browser_download_url"`
 		} `json:"assets"`
 	}
-	if err := json.Unmarshal(data, &payload); err != nil {
+	if err := json.Unmarshal(download.Data, &payload); err != nil {
 		return datapanRegistryRelease{}, fmt.Errorf("decode release metadata: %w", err)
 	}
-	out := datapanRegistryRelease{TagName: payload.TagName, Distribution: "github_release"}
+	out := datapanRegistryRelease{TagName: payload.TagName, Distribution: "github_release", LegacySourceURL: download.LegacyURL}
 	for _, asset := range payload.Assets {
 		name := strings.ToLower(strings.TrimSpace(asset.Name))
 		downloadURL := strings.TrimSpace(asset.BrowserDownloadURL)
@@ -2337,10 +2398,11 @@ type huggingFaceRegistryManifest struct {
 }
 
 func (a app) fetchHuggingFaceRegistryRelease(apiURL string, allowLegacyGitHubRelease bool) (datapanRegistryRelease, error) {
-	data, err := a.downloadBytesWithOptions(apiURL, allowLegacyGitHubRelease)
+	download, err := a.downloadBytesDetailed(apiURL, 256<<20, allowLegacyGitHubRelease)
 	if err != nil {
 		return datapanRegistryRelease{}, err
 	}
+	data := download.Data
 	var metadata struct {
 		ID       string `json:"id"`
 		SHA      string `json:"sha"`
@@ -2363,7 +2425,7 @@ func (a app) fetchHuggingFaceRegistryRelease(apiURL string, allowLegacyGitHubRel
 			} `json:"assets"`
 		}
 		if json.Unmarshal(data, &legacy) == nil && legacy.TagName != "" {
-			out := datapanRegistryRelease{TagName: legacy.TagName, Distribution: "github_release"}
+			out := datapanRegistryRelease{TagName: legacy.TagName, Distribution: "github_release", LegacySourceURL: download.LegacyURL}
 			for _, asset := range legacy.Assets {
 				name := strings.ToLower(strings.TrimSpace(asset.Name))
 				if strings.HasSuffix(name, datapanRegistryZipAssetSuffix) && out.ZipAssetURL == "" {
@@ -2699,6 +2761,12 @@ func legacyDatapanRegistryGitHubReleaseError(target string) error {
 	}
 }
 
+type downloadedBytes struct {
+	Data      []byte
+	FinalURL  string
+	LegacyURL string
+}
+
 func (a app) downloadBytes(rawURL string) ([]byte, error) {
 	return a.downloadBytesWithOptions(rawURL, false)
 }
@@ -2712,41 +2780,66 @@ func (a app) downloadBytesBounded(rawURL string, maximumBytes int64) ([]byte, er
 }
 
 func (a app) downloadBytesBoundedWithOptions(rawURL string, maximumBytes int64, allowLegacyGitHubRelease bool) ([]byte, error) {
+	res, err := a.downloadBytesDetailed(rawURL, maximumBytes, allowLegacyGitHubRelease)
+	if err != nil {
+		return nil, err
+	}
+	return res.Data, nil
+}
+
+func (a app) downloadBytesDetailed(rawURL string, maximumBytes int64, allowLegacyGitHubRelease bool) (downloadedBytes, error) {
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" || maximumBytes < 1 {
-		return nil, fmt.Errorf("download URL is empty")
+		return downloadedBytes{}, fmt.Errorf("download URL is empty")
 	}
-	if !allowLegacyGitHubRelease && isLegacyDatapanRegistryGitHubReleaseURL(rawURL) {
-		return nil, legacyDatapanRegistryGitHubReleaseError(rawURL)
+	legacyURL := ""
+	if isLegacyDatapanRegistryGitHubReleaseURL(rawURL) {
+		if !allowLegacyGitHubRelease {
+			return downloadedBytes{}, legacyDatapanRegistryGitHubReleaseError(rawURL)
+		}
+		legacyURL = rawURL
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, err
+		return downloadedBytes{}, err
 	}
 	req.Header.Set("Accept", "application/json, application/zip, application/octet-stream")
 	req.Header.Set("User-Agent", "datapan-cli")
 	a.addGitHubAPIHeaders(req)
-	client := registryDownloadHTTPClient(a.http, allowLegacyGitHubRelease)
+	client := registryDownloadHTTPClient(a.http, allowLegacyGitHubRelease, func(target string) {
+		if legacyURL == "" {
+			legacyURL = target
+		}
+	})
 	resp, err := client.Do(req)
 	if err != nil {
 		var distributionErr registryDistributionError
 		if errors.As(err, &distributionErr) {
-			return nil, distributionErr
+			return downloadedBytes{}, distributionErr
 		}
 		if strings.EqualFold(req.URL.Host, "huggingface.co") {
 			category := "distribution_unavailable"
 			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
 				category = "distribution_timeout"
 			}
-			return nil, registryDistributionError{Category: category, Action: "retry the immutable Hugging Face Registry download", Err: err}
+			return downloadedBytes{}, registryDistributionError{Category: category, Action: "retry the immutable Hugging Face Registry download", Err: err}
 		}
-		return nil, err
+		return downloadedBytes{}, err
 	}
 	defer resp.Body.Close()
-	if !allowLegacyGitHubRelease && resp.Request != nil && resp.Request.URL != nil && isLegacyDatapanRegistryGitHubReleaseURL(resp.Request.URL.String()) {
-		return nil, legacyDatapanRegistryGitHubReleaseError(resp.Request.URL.String())
+	finalURL := rawURL
+	if resp.Request != nil && resp.Request.URL != nil && strings.TrimSpace(resp.Request.URL.String()) != "" {
+		finalURL = resp.Request.URL.String()
+		if isLegacyDatapanRegistryGitHubReleaseURL(finalURL) {
+			if !allowLegacyGitHubRelease {
+				return downloadedBytes{}, legacyDatapanRegistryGitHubReleaseError(finalURL)
+			}
+			if legacyURL == "" {
+				legacyURL = finalURL
+			}
+		}
 	}
 	if strings.EqualFold(req.URL.Host, "huggingface.co") && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
 		category, action := "distribution_unavailable", "retry when the Hugging Face Dataset is reachable"
@@ -2755,7 +2848,7 @@ func (a app) downloadBytesBoundedWithOptions(rawURL string, maximumBytes int64, 
 		} else if resp.StatusCode == http.StatusTooManyRequests {
 			category, action = "distribution_rate_limited", "retry after the Hugging Face rate-limit window"
 		}
-		return nil, registryDistributionError{Category: category, Action: action, Err: fmt.Errorf("download %s returned HTTP %d", rawURL, resp.StatusCode)}
+		return downloadedBytes{}, registryDistributionError{Category: category, Action: action, Err: fmt.Errorf("download %s returned HTTP %d", rawURL, resp.StatusCode)}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maximumBytes+1))
 	if err != nil {
@@ -2764,23 +2857,23 @@ func (a app) downloadBytesBoundedWithOptions(rawURL string, maximumBytes int64, 
 			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
 				category = "distribution_timeout"
 			}
-			return nil, registryDistributionError{Category: category, Action: "retry the immutable Hugging Face Registry download", Err: err}
+			return downloadedBytes{}, registryDistributionError{Category: category, Action: "retry the immutable Hugging Face Registry download", Err: err}
 		}
-		return nil, err
+		return downloadedBytes{}, err
 	}
 	if int64(len(body)) > maximumBytes {
-		return nil, fmt.Errorf("download exceeds its %d-byte resource ceiling", maximumBytes)
+		return downloadedBytes{}, fmt.Errorf("download exceeds its %d-byte resource ceiling", maximumBytes)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("download %s returned HTTP %d", rawURL, resp.StatusCode)
+		return downloadedBytes{}, fmt.Errorf("download %s returned HTTP %d", rawURL, resp.StatusCode)
 	}
 	if resp.ContentLength > 0 && int64(len(body)) != resp.ContentLength {
 		if strings.EqualFold(req.URL.Host, "huggingface.co") {
-			return nil, registryDistributionError{Category: "distribution_interrupted", Action: "retry the immutable Hugging Face Registry download", Err: fmt.Errorf("download %s expected %d bytes, got %d", rawURL, resp.ContentLength, len(body))}
+			return downloadedBytes{}, registryDistributionError{Category: "distribution_interrupted", Action: "retry the immutable Hugging Face Registry download", Err: fmt.Errorf("download %s expected %d bytes, got %d", rawURL, resp.ContentLength, len(body))}
 		}
-		return nil, fmt.Errorf("download %s expected %d bytes, got %d", rawURL, resp.ContentLength, len(body))
+		return downloadedBytes{}, fmt.Errorf("download %s expected %d bytes, got %d", rawURL, resp.ContentLength, len(body))
 	}
-	return body, nil
+	return downloadedBytes{Data: body, FinalURL: finalURL, LegacyURL: legacyURL}, nil
 }
 
 type registryDistributionError struct {

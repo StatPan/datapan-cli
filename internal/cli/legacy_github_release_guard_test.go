@@ -744,3 +744,137 @@ func TestDirectURLCombinedWithLegacyReleaseURLOrWhitespaceURLBlocked(t *testing.
 		})
 	}
 }
+
+func TestOptInRedirectToLegacySourcePropagatesWarningAndProvenanceToStatusAndDoctor(t *testing.T) {
+	registry := `[{"id":"303","title":"리다이렉트 opt-in API","provider":"data.go.kr","priority":"P2","operations":[]}]`
+	zipData := zipBytesForTest(t, datapanRegistryZipRegistryPath, registry)
+
+	t.Run("direct url redirect to legacy asset propagates warning and stale provenance", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		legacyFinal, err := url.Parse("https://objects.githubusercontent.com/github-production-release-asset-2e65be/123/456?response-content-disposition=attachment%3B%20filename%3Ddatapan-registry-v2026.07.15.zip")
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			finalReq := req.Clone(req.Context())
+			finalReq.URL = legacyFinal
+			return &http.Response{
+				StatusCode: 200,
+				Body:       io.NopCloser(bytes.NewReader(zipData)),
+				Header:     make(http.Header),
+				Request:    finalReq,
+			}, nil
+		})
+		code, stdout, stderr := runTest(
+			[]string{"catalog", "install", "datapan-registry", "--url", "https://mirror.example.test/download.zip", "--allow-legacy-github-release", "--json"},
+			nil,
+			client,
+		)
+		if code != exitOK || stderr != "" {
+			t.Fatalf("install failed: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+		}
+		if !strings.Contains(stdout, `"legacy_source_warning"`) {
+			t.Fatalf("expected legacy_source_warning for redirected opt-in install: %s", stdout)
+		}
+		provenance, err := readRegistryInstallProvenance(defaultRegistryInstallProvenancePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if provenance.AssetURL != legacyFinal.String() {
+			t.Fatalf("expected redirected legacy asset URL in provenance, got %q", provenance.AssetURL)
+		}
+
+		noNet := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			t.Fatalf("status/doctor must detect legacy provenance without network call: %s", req.URL)
+			return nil, nil
+		})
+		for _, cmd := range []string{"status", "doctor"} {
+			code, out, errOut := runTest([]string{cmd, "--json"}, nil, noNet)
+			if code != exitOK || errOut != "" {
+				t.Fatalf("%s failed: code=%d out=%s err=%s", cmd, code, out, errOut)
+			}
+			var payload struct {
+				RegistryRelease registryReleaseStatus `json:"registry_release"`
+			}
+			if err := json.Unmarshal([]byte(out), &payload); err != nil {
+				t.Fatalf("decode %s JSON: %v\n%s", cmd, err, out)
+			}
+			rr := payload.RegistryRelease
+			if rr.Stale == nil || !*rr.Stale || rr.Current == nil || *rr.Current || !rr.LegacySource || rr.Reason != "legacy_github_release_source" {
+				t.Fatalf("%s did not flag redirected legacy provenance as stale: %#v", cmd, rr)
+			}
+		}
+	})
+
+	t.Run("release-url redirect to legacy github api propagates warning and stale provenance", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		legacyAPI, err := url.Parse(defaultDatapanRegistryGitHubReleaseAPI)
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.String() {
+			case "https://mirror.example.test/release.json":
+				finalReq := req.Clone(req.Context())
+				finalReq.URL = legacyAPI
+				return &http.Response{
+					StatusCode: 200,
+					Body: io.NopCloser(strings.NewReader(`{
+						"tag_name": "vcustom",
+						"assets": [{"name": "datapan-registry.zip", "browser_download_url": "https://mirror.example.test/asset.zip"}]
+					}`)),
+					Header:  make(http.Header),
+					Request: finalReq,
+				}, nil
+			case "https://mirror.example.test/asset.zip":
+				return &http.Response{
+					StatusCode: 200,
+					Body:       io.NopCloser(bytes.NewReader(zipData)),
+					Header:     make(http.Header),
+				}, nil
+			default:
+				t.Fatalf("unexpected URL: %s", req.URL)
+				return nil, nil
+			}
+		})
+		code, stdout, stderr := runTest(
+			[]string{"catalog", "install", "datapan-registry", "--release-url", "https://mirror.example.test/release.json", "--allow-legacy-github-release", "--json"},
+			nil,
+			client,
+		)
+		if code != exitOK || stderr != "" {
+			t.Fatalf("install failed: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+		}
+		if !strings.Contains(stdout, `"legacy_source_warning"`) {
+			t.Fatalf("expected legacy_source_warning for redirected release-url opt-in install: %s", stdout)
+		}
+		provenance, err := readRegistryInstallProvenance(defaultRegistryInstallProvenancePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if provenance.ReleaseAPIURL != defaultDatapanRegistryGitHubReleaseAPI {
+			t.Fatalf("expected redirected legacy ReleaseAPIURL in provenance, got %q", provenance.ReleaseAPIURL)
+		}
+
+		noNet := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			t.Fatalf("status/doctor must detect legacy provenance without querying mirror: %s", req.URL)
+			return nil, nil
+		})
+		for _, cmd := range []string{"status", "doctor"} {
+			code, out, errOut := runTest([]string{cmd, "--json"}, nil, noNet)
+			if code != exitOK || errOut != "" {
+				t.Fatalf("%s failed: code=%d out=%s err=%s", cmd, code, out, errOut)
+			}
+			var payload struct {
+				RegistryRelease registryReleaseStatus `json:"registry_release"`
+			}
+			if err := json.Unmarshal([]byte(out), &payload); err != nil {
+				t.Fatalf("decode %s JSON: %v\n%s", cmd, err, out)
+			}
+			rr := payload.RegistryRelease
+			if rr.Stale == nil || !*rr.Stale || rr.Current == nil || *rr.Current || !rr.LegacySource || rr.Reason != "legacy_github_release_source" {
+				t.Fatalf("%s reported redirected legacy release as current/non-legacy: %#v", cmd, rr)
+			}
+		}
+	})
+}
