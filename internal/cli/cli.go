@@ -1946,7 +1946,7 @@ func (a app) installDatapanRegistry(registryPath, assetURL, releaseURL string, a
 		}
 	}
 	var snapshot datapanRegistryZipSnapshot
-	nonStatPanCustomRelease := isNonStatPanGitHubReleaseURL(normalizedReleaseURL)
+	nonStatPanCustomRelease := requestedAssetURL == "" && isNonStatPanGitHubReleaseURL(normalizedReleaseURL)
 	if release.Distribution == "huggingface_dataset" {
 		registryData := release.RegistryData
 		if len(registryData) == 0 {
@@ -2150,6 +2150,7 @@ type registryInstallProvenance struct {
 	DatasetRevision              string   `json:"dataset_revision,omitempty"`
 	DatasetManifestURL           string   `json:"dataset_manifest_url,omitempty"`
 	DatasetManifestSHA256        string   `json:"dataset_manifest_sha256,omitempty"`
+	LegacySource                 bool     `json:"legacy_source,omitempty"`
 }
 
 func newRegistryInstallProvenance(install datapanRegistryInstall) registryInstallProvenance {
@@ -2191,6 +2192,7 @@ func newRegistryInstallProvenance(install datapanRegistryInstall) registryInstal
 		DatasetRevision:              install.DatasetRevision,
 		DatasetManifestURL:           install.DatasetManifestURL,
 		DatasetManifestSHA256:        install.DatasetManifestSHA256,
+		LegacySource:                 install.LegacySourceWarning != "",
 	}
 	if install.Release.ManifestPresent {
 		provenance.ReleaseManifestPath = defaultReleaseManifestPath
@@ -2859,16 +2861,26 @@ func isLegacyDatapanRegistryReleaseTag(tag string) bool {
 }
 
 func isLegacyDatapanRegistryProvenance(p registryInstallProvenance) bool {
+	if p.LegacySource {
+		return true
+	}
 	if isExplicitStatPanGitHubReleaseURL(p.ReleaseAPIURL) ||
 		isExplicitStatPanGitHubReleaseURL(p.AssetURL) ||
 		isExplicitStatPanGitHubReleaseURL(p.ShardsAssetURL) {
 		return true
 	}
-	if isNonStatPanGitHubReleaseURL(p.ReleaseAPIURL) || isNonStatPanGitHubReleaseURL(p.AssetURL) {
+	if isLegacyDatapanRegistryGitHubReleaseURL(p.ReleaseAPIURL) {
+		return true
+	}
+	if p.PinMode == "direct_url" {
+		return isLegacyDatapanRegistryGitHubReleaseURL(p.AssetURL) ||
+			isLegacyDatapanRegistryGitHubReleaseURL(p.ShardsAssetURL) ||
+			isLegacyDatapanRegistryReleaseTag(p.ReleaseTag)
+	}
+	if isNonStatPanGitHubReleaseURL(p.ReleaseAPIURL) {
 		return false
 	}
-	return isLegacyDatapanRegistryGitHubReleaseURL(p.ReleaseAPIURL) ||
-		isLegacyDatapanRegistryGitHubReleaseURL(p.AssetURL) ||
+	return isLegacyDatapanRegistryGitHubReleaseURL(p.AssetURL) ||
 		isLegacyDatapanRegistryGitHubReleaseURL(p.ShardsAssetURL) ||
 		isLegacyDatapanRegistryReleaseTag(p.ReleaseTag)
 }

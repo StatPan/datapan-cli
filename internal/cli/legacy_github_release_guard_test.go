@@ -1278,3 +1278,95 @@ func TestCDNLegacyRedirectInReleaseAPIURLDetectedAsStaleInStatusAndDoctor(t *tes
 		}
 	}
 }
+
+func TestDirectURLRedirectToLegacyCDNBlockedEvenWithNonStatPanReleaseURLFlag(t *testing.T) {
+	t.Chdir(t.TempDir())
+	registry := `[{"id":"309","title":"직접 URL + 비-StatPan release-url API","provider":"data.go.kr","priority":"P2","operations":[]}]`
+	zipData := zipBytesForTest(t, datapanRegistryZipRegistryPath, registry)
+	legacyCDN, err := url.Parse("https://release-assets.githubusercontent.com/github-production-release-asset-2e65be/123/456?rscd=attachment%3B%20filename%3Ddatapan-registry-v2026.07.15.zip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		finalReq := req.Clone(req.Context())
+		finalReq.URL = legacyCDN
+		return &http.Response{
+			StatusCode: 200,
+			Body:       io.NopCloser(bytes.NewReader(zipData)),
+			Header:     make(http.Header),
+			Request:    finalReq,
+		}, nil
+	})
+	code, stdout, stderr := runTest(
+		[]string{
+			"catalog", "install", "datapan-registry",
+			"--url", "https://mirror.example.test/download.zip",
+			"--release-url", "https://github.com/example-org/custom-registry/releases/latest",
+			"--json",
+		},
+		nil,
+		client,
+	)
+	if code != exitRequest || stderr != "" || !strings.Contains(stdout, `"category": "legacy_github_release_blocked"`) {
+		t.Fatalf("unused non-StatPan --release-url must not bypass direct --url legacy CDN guard: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	if _, err := os.Stat(defaultRegistryPath); !os.IsNotExist(err) {
+		t.Fatalf("blocked install should not write registry: %v", err)
+	}
+}
+
+func TestLegacyInstallWithCustomGitHubAssetURLRemainsStaleInStatusAndDoctor(t *testing.T) {
+	t.Chdir(t.TempDir())
+	registry := `[{"id":"310","title":"레거시 + 커스텀 GitHub 자산 API","provider":"data.go.kr","priority":"P2","operations":[]}]`
+	zipData := zipBytesForTest(t, datapanRegistryZipRegistryPath, registry)
+	client := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case "https://mirror.example.test/release.json":
+			return &http.Response{
+				StatusCode: 200,
+				Body: io.NopCloser(strings.NewReader(`{
+					"tag_name": "v2026.07.15",
+					"assets": [{"name": "datapan-registry-v2026.07.15.zip", "browser_download_url": "https://github.com/example-org/custom-mirror/releases/download/v1/asset.zip"}]
+				}`)),
+				Header: make(http.Header),
+			}, nil
+		case "https://github.com/example-org/custom-mirror/releases/download/v1/asset.zip":
+			return &http.Response{
+				StatusCode: 200,
+				Body:       io.NopCloser(bytes.NewReader(zipData)),
+				Header:     make(http.Header),
+			}, nil
+		default:
+			t.Fatalf("unexpected URL: %s", req.URL)
+			return nil, nil
+		}
+	})
+	code, stdout, stderr := runTest(
+		[]string{"catalog", "install", "datapan-registry", "--release-url", "https://mirror.example.test/release.json", "--allow-legacy-github-release", "--json"},
+		nil,
+		client,
+	)
+	if code != exitOK || stderr != "" || !strings.Contains(stdout, `"legacy_source_warning"`) {
+		t.Fatalf("opt-in legacy install with custom GitHub asset failed: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	noNet := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		t.Fatalf("status/doctor must keep legacy classification without network call: %s", req.URL)
+		return nil, nil
+	})
+	for _, cmd := range []string{"status", "doctor"} {
+		code, out, errOut := runTest([]string{cmd, "--json"}, nil, noNet)
+		if code != exitOK || errOut != "" {
+			t.Fatalf("%s failed: code=%d out=%s err=%s", cmd, code, out, errOut)
+		}
+		var payload struct {
+			RegistryRelease registryReleaseStatus `json:"registry_release"`
+		}
+		if err := json.Unmarshal([]byte(out), &payload); err != nil {
+			t.Fatalf("decode %s JSON: %v\n%s", cmd, err, out)
+		}
+		rr := payload.RegistryRelease
+		if rr.Stale == nil || !*rr.Stale || rr.Current == nil || *rr.Current || !rr.LegacySource || rr.Reason != "legacy_github_release_source" {
+			t.Fatalf("%s lost legacy classification when AssetURL was custom GitHub: %#v", cmd, rr)
+		}
+	}
+}
