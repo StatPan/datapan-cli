@@ -470,3 +470,80 @@ func TestRegistryUnstableParent(t *testing.T) {
 		})
 	}
 }
+
+func TestRegistryDefaultFileAncestor(t *testing.T) {
+	t.Chdir(t.TempDir())
+	target := filepath.Join(defaultRegistryPath, "nested.json")
+	code, _ := runRegistryMutation("catalog", "import", "data-go-kr", "--output", target, "--pages", "1", "--per-page", "1")
+	if code == exitOK || pathExists(defaultRegistryPath) {
+		t.Fatalf("nested output accepted: %d", code)
+	}
+	if err := installRegistrySample("next"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRegistrySharedWriter(t *testing.T) {
+	if dir := os.Getenv("TEST_SHARED_WRITER_DIR"); dir != "" {
+		if cwd, err := os.Getwd(); err != nil || cwd != dir {
+			t.Fatal("unexpected working directory")
+		}
+		target := filepath.Join(dir, "..", "shared.json")
+		registryInstallRename = func(from, to string) error {
+			if sameFilePath(to, target) {
+				os.Exit(86)
+			}
+			return os.Rename(from, to)
+		}
+		t.Fatal(commitRegistryInstall(target, []byte("partial"), defaultReleaseDir, nil, defaultRegistryInstallProvenancePath, nil))
+	}
+	root := t.TempDir()
+	first := filepath.Join(root, "first")
+	second := filepath.Join(root, "second")
+	for _, dir := range []string{first, second} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	target := filepath.Join(root, "shared.json")
+	if err := os.WriteFile(target, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	write := func() int {
+		code, _ := runRegistryMutation("catalog", "import", "data-go-kr", "--output", target, "--pages", "1", "--per-page", "1")
+		return code
+	}
+	t.Chdir(first)
+	held, err := beginRegistryWrite(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(second)
+	code := write()
+	held.Close()
+	if code == exitOK {
+		t.Error("second writer entered during live write")
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestRegistrySharedWriter$")
+	cmd.Dir = first
+	cmd.Env = append(os.Environ(), "TEST_SHARED_WRITER_DIR="+first)
+	if out, err := cmd.CombinedOutput(); err == nil {
+		t.Fatal("child did not interrupt")
+	} else if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 86 {
+		t.Fatalf("child: %v %s", err, out)
+	}
+	if write() == exitOK {
+		t.Error("second writer entered before rollback")
+	}
+	t.Chdir(first)
+	if recovered, err := recoverRegistryInstallTransaction(defaultRegistryInstallTransactionPath); err != nil || !recovered {
+		t.Fatalf("recovery: %v %v", recovered, err)
+	}
+	if b, err := os.ReadFile(target); err != nil || string(b) != "old" {
+		t.Fatalf("rollback: %s %v", b, err)
+	}
+	t.Chdir(second)
+	if write() != exitOK {
+		t.Fatal("write blocked after recovery")
+	}
+}

@@ -3946,6 +3946,9 @@ func commitRegistryInstall(registryPath string, registryData []byte, releaseDir 
 			return rollbackRegistryInstallTargets(targets, fmt.Errorf("inspect %s: %w", target.Target, err))
 		}
 	}
+	if err := lock.output.reserve(); err != nil {
+		return rollbackRegistryInstallTargets(targets, fmt.Errorf("reserve Registry output: %w", err))
+	}
 	if err := owner.journal(defaultRegistryInstallTransactionPath, targets); err != nil {
 		return rollbackRegistryInstallTargets(targets, fmt.Errorf("write install transaction: %w", err))
 	}
@@ -4078,9 +4081,11 @@ func recoverRegistryLocked(lock *os.File, path string) (bool, error) {
 	}
 	// A legacy custom Registry target may predate the reserved lock path.
 	// Reject conflicts before restoring even the first backup.
-	if err := checkRegistryOutput(lock, transaction.Targets[1].Target); err != nil {
+	output, err := lockRegistryOutput(lock, transaction.Targets[1].Target)
+	if err != nil {
 		return false, err
 	}
+	defer output.Close()
 	var recoveryErrors []string
 	for idx := len(transaction.Targets) - 1; idx >= 0; idx-- {
 		target := transaction.Targets[idx]
