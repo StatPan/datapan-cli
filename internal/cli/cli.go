@@ -3892,7 +3892,7 @@ func commitRegistryInstall(registryPath string, registryData []byte, releaseDir 
 	if err := checkRegistryLockTarget(lock, registryPath); err != nil {
 		return err
 	}
-	if _, err := recoverRegistryLocked(defaultRegistryInstallTransactionPath); err != nil {
+	if _, err := recoverRegistryLocked(lock, defaultRegistryInstallTransactionPath); err != nil {
 		return err
 	}
 	var owner stageOwner
@@ -4036,10 +4036,10 @@ func recoverRegistryInstallTransaction(path string) (bool, error) {
 		return false, err
 	}
 	defer lock.Close()
-	return recoverRegistryLocked(path)
+	return recoverRegistryLocked(lock, path)
 }
 
-func recoverRegistryLocked(path string) (bool, error) {
+func recoverRegistryLocked(lock *os.File, path string) (bool, error) {
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
 		return false, nil
@@ -4071,6 +4071,11 @@ func recoverRegistryLocked(path string) (bool, error) {
 		if err := validateRegistryInstallTransactionTarget(target); err != nil {
 			return false, err
 		}
+	}
+	// A legacy custom Registry target may predate the reserved lock path.
+	// Reject conflicts before restoring even the first backup.
+	if err := checkRegistryLockTarget(lock, transaction.Targets[1].Target); err != nil {
+		return false, err
 	}
 	var recoveryErrors []string
 	for idx := len(transaction.Targets) - 1; idx >= 0; idx-- {

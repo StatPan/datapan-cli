@@ -178,3 +178,43 @@ func TestRegistryInstallLockTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestLegacyJournalLockConflict(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := installRegistrySample("old"); err != nil {
+		t.Fatal(err)
+	}
+	const path = ".datapan/registry-install.lock"
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var targets []*registryInstallTarget
+	for _, name := range []string{defaultReleaseDir, path, defaultRegistryInstallProvenancePath} {
+		prefix := filepath.Join(filepath.Dir(name), "."+filepath.Base(name))
+		targets = append(targets, &registryInstallTarget{Target: name, Staged: prefix + ".stage-old", Backup: prefix + ".backup-old", HadTarget: true})
+	}
+	for _, target := range targets[1:] {
+		if err := os.WriteFile(target.Backup, []byte("backup"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeRegistryInstallTransaction(defaultRegistryInstallTransactionPath, targets); err != nil {
+		t.Fatal(err)
+	}
+	for _, attempt := range []func() error{
+		func() error {
+			_, err := recoverRegistryInstallTransaction(defaultRegistryInstallTransactionPath)
+			return err
+		},
+		func() error { return installRegistrySample("new") },
+	} {
+		if err := attempt(); err == nil || !strings.Contains(err.Error(), "conflicts with the installation lock") {
+			t.Fatalf("recovery: %v", err)
+		}
+		after, err := os.Stat(path)
+		if err != nil || !os.SameFile(before, after) || !pathExists(defaultRegistryInstallTransactionPath) || !pathExists(targets[1].Backup) || !pathExists(targets[2].Backup) {
+			t.Fatal("recovery changed lock, journal or backups")
+		}
+	}
+}

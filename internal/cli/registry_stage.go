@@ -42,6 +42,9 @@ func checkRegistryLockTarget(lock *os.File, target string) error {
 	if err != nil {
 		return err
 	}
+	if info.IsDir() {
+		return fmt.Errorf("Registry output must not be a directory")
+	}
 	held, err := lock.Stat()
 	if err != nil {
 		return err
