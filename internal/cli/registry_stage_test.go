@@ -1,0 +1,180 @@
+package cli
+
+import (
+	"bufio"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+func installRegistrySample(value string) error {
+	return commitRegistryInstall(defaultRegistryPath, []byte(value), defaultReleaseDir, map[string][]byte{"data": []byte(value)}, defaultRegistryInstallProvenancePath, []byte(value))
+}
+
+func TestStageCrash(t *testing.T) {
+	if phase := os.Getenv("TEST_STAGE_CRASH_CHILD"); phase == "pre" || phase == "mid" {
+		if dir, err := os.Getwd(); err != nil || dir != os.Getenv("TEST_STAGE_CRASH_DIR") {
+			t.Fatal("unexpected child working directory")
+		}
+		pause := func() { fmt.Println("READY"); time.Sleep(30 * time.Second); os.Exit(11) }
+		if phase == "mid" {
+			registryInstallRename = func(a, b string) error {
+				if sameFilePath(b, defaultRegistryPath) && strings.Contains(a, ".stage-") {
+					pause()
+				}
+				return os.Rename(a, b)
+			}
+			t.Fatal(installRegistrySample("bad"))
+		}
+		lock, err := lockRegistryInstall()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Close()
+		o, err := startStageOwner()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{defaultRegistryPath, defaultRegistryInstallProvenancePath, defaultRegistryInstallTransactionPath} {
+			if _, err := o.file(name, []byte("partial"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := o.directory(defaultReleaseDir, map[string][]byte{"partial": []byte("bad")}); err != nil {
+			t.Fatal(err)
+		}
+		pause()
+		return
+	}
+	for _, phase := range []string{"pre", "mid"} {
+		t.Run(phase, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			if err := installRegistrySample("old"); err != nil {
+				t.Fatal(err)
+			}
+			check := func(want string) {
+				t.Helper()
+				for _, name := range []string{defaultRegistryPath, defaultRegistryInstallProvenancePath, filepath.Join(defaultReleaseDir, "data")} {
+					if b, e := os.ReadFile(name); e != nil || string(b) != want {
+						t.Fatalf("%s: %s %v", name, b, e)
+					}
+				}
+			}
+			cmd := exec.Command(os.Args[0], "-test.run=^TestStageCrash$")
+			dir, err := os.Getwd()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd.Env = append(os.Environ(), "TEST_STAGE_CRASH_CHILD="+phase, "TEST_STAGE_CRASH_DIR="+dir)
+			pipe, err := cmd.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer cmd.Process.Kill()
+			line, err := bufio.NewReader(pipe).ReadString('\n')
+			if err != nil || strings.TrimSpace(line) != "READY" {
+				t.Fatalf("child: %q %v", line, err)
+			}
+			count := func() int {
+				paths, err := filepath.Glob(".datapan/.*.stage-v1-*")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return len(paths)
+			}
+			n := count()
+			if (phase == "pre" && n != 4) || (phase == "mid" && n != 2) {
+				t.Fatalf("stages=%d", n)
+			}
+			if err := installRegistrySample("concurrent"); err == nil || !strings.Contains(err.Error(), "cannot lock Registry installation") || count() != n {
+				t.Fatal("concurrent commit not blocked")
+			}
+			if phase == "mid" {
+				if _, err := recoverRegistryInstallTransaction(defaultRegistryInstallTransactionPath); err == nil {
+					t.Fatal("concurrent recovery")
+				}
+			}
+			if err := cmd.Process.Kill(); err != nil {
+				t.Fatal(err)
+			}
+			if cmd.Wait() == nil {
+				t.Fatal("child exited normally")
+			}
+			recovered, err := recoverRegistryInstallTransaction(defaultRegistryInstallTransactionPath)
+			if err != nil || recovered != (phase == "mid") {
+				t.Fatalf("recovery %v %v", recovered, err)
+			}
+			check("old")
+			for i := 0; i < 2; i++ {
+				if err := installRegistrySample("new"); err != nil {
+					t.Fatal(err)
+				}
+				check("new")
+				if count() != 0 {
+					t.Fatal("orphan remains")
+				}
+			}
+			t.Logf("%d active stages protected; recovered=%v; after retry=%d", n, recovered, count())
+		})
+	}
+}
+
+func TestStageGCGuard(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := installRegistrySample("old"); err != nil {
+		t.Fatal(err)
+	}
+	o, err := startStageOwner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := ".datapan/.release.stage-123456"
+	unknown := stageOwner(strings.Repeat("A", 26)).path(defaultRegistryPath)
+	owned := o.path(defaultRegistryPath)
+	for _, path := range []string{legacy, unknown, owned, defaultRegistryInstallTransactionPath} {
+		if err := os.WriteFile(path, []byte("hold"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if installRegistrySample("bad") == nil || !pathExists(owned) {
+		t.Fatal("did not preserve on journal error")
+	}
+	if err := os.Remove(defaultRegistryInstallTransactionPath); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink("release", o.path(defaultReleaseDir)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := installRegistrySample("new"); err != nil {
+		t.Fatal(err)
+	}
+	if pathExists(owned) || !pathExists(legacy) || !pathExists(unknown) {
+		t.Fatal("wrong GC scope")
+	}
+	if runtime.GOOS != "windows" {
+		if _, err := os.Readlink(o.path(defaultReleaseDir)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestRegistryInstallLockTarget(t *testing.T) {
+	t.Chdir(t.TempDir())
+	err := commitRegistryInstall(".datapan/registry-install.lock", []byte("bad"), defaultReleaseDir, nil, defaultRegistryInstallProvenancePath, nil)
+	if err == nil || !strings.Contains(err.Error(), "conflicts with the installation lock") {
+		t.Fatalf("lock target: %v", err)
+	}
+	if err := installRegistrySample("ok"); err != nil {
+		t.Fatal(err)
+	}
+}

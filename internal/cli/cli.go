@@ -3884,16 +3884,38 @@ type registryInstallTransactionTarget struct {
 }
 
 func commitRegistryInstall(registryPath string, registryData []byte, releaseDir string, releaseFiles map[string][]byte, provenancePath string, provenanceData []byte) error {
-	registryTarget, err := stageRegistryInstallFile(registryPath, registryData, 0o600)
+	lock, err := lockRegistryInstall()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := checkRegistryLockTarget(lock, registryPath); err != nil {
+		return err
+	}
+	if _, err := recoverRegistryLocked(defaultRegistryInstallTransactionPath); err != nil {
+		return err
+	}
+	var owner stageOwner
+	if sameFilePath(registryPath, defaultRegistryPath) && sameFilePath(releaseDir, defaultReleaseDir) && sameFilePath(provenancePath, defaultRegistryInstallProvenancePath) {
+		if err := collectRegistryStages(); err != nil {
+			return err
+		}
+		owner, err = startStageOwner()
+		if err != nil {
+			return err
+		}
+		defer owner.finish()
+	}
+	registryTarget, err := owner.file(registryPath, registryData, 0o600)
 	if err != nil {
 		return fmt.Errorf("stage registry: %w", err)
 	}
-	releaseTarget, err := stageRegistryInstallDirectory(releaseDir, releaseFiles)
+	releaseTarget, err := owner.directory(releaseDir, releaseFiles)
 	if err != nil {
 		_ = os.Remove(registryTarget.Staged)
 		return fmt.Errorf("stage release evidence: %w", err)
 	}
-	provenanceTarget, err := stageRegistryInstallFile(provenancePath, provenanceData, 0o600)
+	provenanceTarget, err := owner.file(provenancePath, provenanceData, 0o600)
 	if err != nil {
 		_ = os.Remove(registryTarget.Staged)
 		_ = os.RemoveAll(releaseTarget.Staged)
@@ -3920,7 +3942,7 @@ func commitRegistryInstall(registryPath string, registryData []byte, releaseDir 
 			return rollbackRegistryInstallTargets(targets, fmt.Errorf("inspect %s: %w", target.Target, err))
 		}
 	}
-	if err := writeRegistryInstallTransaction(defaultRegistryInstallTransactionPath, targets); err != nil {
+	if err := owner.journal(defaultRegistryInstallTransactionPath, targets); err != nil {
 		return rollbackRegistryInstallTargets(targets, fmt.Errorf("write install transaction: %w", err))
 	}
 	for _, target := range targets {
@@ -3973,6 +3995,10 @@ func rollbackRegistryInstallWithJournal(targets []*registryInstallTarget, cause 
 }
 
 func writeRegistryInstallTransaction(path string, targets []*registryInstallTarget) error {
+	return stageOwner("").journal(path, targets)
+}
+
+func (owner stageOwner) journal(path string, targets []*registryInstallTarget) error {
 	transaction := registryInstallTransaction{
 		SchemaVersion: "datapan.registry-install-transaction.v1",
 		CreatedAt:     time.Now().UTC().Format(time.RFC3339Nano),
@@ -3987,7 +4013,7 @@ func writeRegistryInstallTransaction(path string, targets []*registryInstallTarg
 	if err != nil {
 		return err
 	}
-	staged, err := stageRegistryInstallFile(path, data, 0o600)
+	staged, err := owner.file(path, data, 0o600)
 	if err != nil {
 		return err
 	}
@@ -4000,10 +4026,31 @@ func writeRegistryInstallTransaction(path string, targets []*registryInstallTarg
 }
 
 func recoverRegistryInstallTransaction(path string) (bool, error) {
-	data, err := os.ReadFile(path)
+	if _, err := os.Lstat(path); os.IsNotExist(err) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	lock, err := lockRegistryInstall()
+	if err != nil {
+		return false, err
+	}
+	defer lock.Close()
+	return recoverRegistryLocked(path)
+}
+
+func recoverRegistryLocked(path string) (bool, error) {
+	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
 		return false, nil
 	}
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("Registry install journal must be a regular file")
+	}
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return false, err
 	}
@@ -4096,11 +4143,21 @@ func syncParentDirectory(path string) {
 }
 
 func stageRegistryInstallFile(target string, data []byte, mode os.FileMode) (registryInstallTarget, error) {
+	return stageOwner("").file(target, data, mode)
+}
+
+func (owner stageOwner) file(target string, data []byte, mode os.FileMode) (registryInstallTarget, error) {
 	dir := filepath.Dir(filepath.Clean(target))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return registryInstallTarget{}, err
 	}
-	file, err := os.CreateTemp(dir, "."+filepath.Base(target)+".stage-*")
+	var file *os.File
+	var err error
+	if owner == "" {
+		file, err = os.CreateTemp(dir, "."+filepath.Base(target)+".stage-*")
+	} else {
+		file, err = os.OpenFile(owner.path(target), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	}
 	if err != nil {
 		return registryInstallTarget{}, err
 	}
@@ -4129,11 +4186,22 @@ func stageRegistryInstallFile(target string, data []byte, mode os.FileMode) (reg
 }
 
 func stageRegistryInstallDirectory(target string, files map[string][]byte) (registryInstallTarget, error) {
+	return stageOwner("").directory(target, files)
+}
+
+func (owner stageOwner) directory(target string, files map[string][]byte) (registryInstallTarget, error) {
 	parent := filepath.Dir(filepath.Clean(target))
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return registryInstallTarget{}, err
 	}
-	staged, err := os.MkdirTemp(parent, "."+filepath.Base(target)+".stage-*")
+	var staged string
+	var err error
+	if owner == "" {
+		staged, err = os.MkdirTemp(parent, "."+filepath.Base(target)+".stage-*")
+	} else {
+		staged = owner.path(target)
+		err = os.Mkdir(staged, 0700)
+	}
 	if err != nil {
 		return registryInstallTarget{}, err
 	}
