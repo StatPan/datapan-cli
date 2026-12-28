@@ -370,3 +370,47 @@ func TestRegistryUpdateLock(t *testing.T) {
 		t.Fatalf("unexpected backups: %v %v", backups, err)
 	}
 }
+
+func TestRegistryEnrichLock(t *testing.T) {
+	t.Chdir(t.TempDir())
+	registry := `[{"id":"15005231","title":"Fixture","provider":"data.go.kr","operations":[],"source":{"system":"data.go.kr","raw":{"api_type":"LINK","list_id":"15005231","list_title":"Fixture"}}}]`
+	if err := installRegistrySample(registry); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	client := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		called = true
+		if err := installRegistrySample("new"); err == nil || !strings.Contains(err.Error(), "cannot lock Registry installation") {
+			t.Errorf("install during enrichment: %v", err)
+		}
+		body := `<a href="https://data.gg.go.kr/portal/data/service/selectServicePage.do?page=1&amp;infId=ABC&amp;infSeq=3" onclick="fn_LinkApiRequest('uddi:test')">link</a>`
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+	})
+	code, out, stderr := runTest([]string{"catalog", "enrich", "link-details", "--json"}, nil, client)
+	if !called || code != exitOK {
+		t.Fatalf("enrich called=%v: %d %s %s", called, code, out, stderr)
+	}
+	if err := installRegistrySample("after"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRegistryInstallDestinationConflict(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := commitRegistryInstall(defaultRegistryInstallProvenancePath, []byte("custom"), defaultReleaseDir, nil, defaultRegistryInstallProvenancePath, []byte("new")); err == nil || pathExists(defaultReleaseDir) || pathExists(defaultRegistryInstallProvenancePath) {
+		t.Fatalf("fresh conflicting installation: %v", err)
+	}
+	if err := installRegistrySample("old"); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{defaultRegistryInstallProvenancePath, defaultReleaseDir, filepath.Join(defaultReleaseDir, "data")} {
+		if err := commitRegistryInstall(target, []byte("custom"), defaultReleaseDir, nil, defaultRegistryInstallProvenancePath, []byte("new")); err == nil {
+			t.Errorf("accepted conflicting destination %s", target)
+		}
+		for _, path := range []string{defaultRegistryPath, defaultRegistryInstallProvenancePath, filepath.Join(defaultReleaseDir, "data")} {
+			if data, err := os.ReadFile(path); err != nil || string(data) != "old" {
+				t.Fatalf("changed %s: %q %v", path, data, err)
+			}
+		}
+	}
+}

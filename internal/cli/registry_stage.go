@@ -171,7 +171,12 @@ func checkRegistryStagePath(target string) error {
 			if isRegistryStageName(name) {
 				return fmt.Errorf("reserved Registry staging path: %s", target)
 			}
-			if strings.EqualFold(strings.TrimRight(name, ". "), filepath.Base(defaultRegistryInstallTransactionPath)) {
+			// Installation replaces the entire release tree and its provenance.
+			name = strings.TrimRight(name, ". ")
+			if strings.EqualFold(name, filepath.Base(defaultReleaseDir)) || strings.EqualFold(name, filepath.Base(defaultRegistryInstallProvenancePath)) {
+				return fmt.Errorf("Registry output conflicts with installation evidence: %s", target)
+			}
+			if strings.EqualFold(name, filepath.Base(defaultRegistryInstallTransactionPath)) {
 				return fmt.Errorf("Registry output conflicts with the installation journal")
 			}
 			break

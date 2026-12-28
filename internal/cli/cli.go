@@ -1541,7 +1541,7 @@ func (a app) catalogUpdate(args []string, jsonOut bool) int {
 	if apply {
 		lock, err := beginRegistryWrite(registryPath)
 		if err != nil {
-			return a.catalogUpdateWriteFailure(jsonOut, err)
+			return a.catalogWriteFailure(jsonOut, err)
 		}
 		defer lock.Close()
 	}
@@ -1613,11 +1613,11 @@ func (a app) catalogUpdate(args []string, jsonOut bool) int {
 		if oldExists && backup {
 			backupPath = registryPath + ".bak." + time.Now().UTC().Format("20060102T150405Z")
 			if err := backupRegistryExclusive(registryPath, backupPath); err != nil {
-				return a.catalogUpdateWriteFailure(jsonOut, err)
+				return a.catalogWriteFailure(jsonOut, err)
 			}
 		}
 		if err := writeRegistryAtomicLocked(registryPath, specs); err != nil {
-			return a.catalogUpdateWriteFailure(jsonOut, err)
+			return a.catalogWriteFailure(jsonOut, err)
 		}
 		applied = true
 	}
@@ -1686,6 +1686,14 @@ func (a app) catalogEnrich(args []string, jsonOut bool) int {
 	if jsonOut && output == "-" {
 		return a.fail(exitUsage, "use --output PATH with --json; --output - writes the registry JSON to stdout")
 	}
+	// Keep the source snapshot stable through enrichment and replacement.
+	if output != "-" {
+		lock, err := beginRegistryWrite(output)
+		if err != nil {
+			return a.catalogWriteFailure(jsonOut, err)
+		}
+		defer lock.Close()
+	}
 	reg, err := datago.LoadRegistry(registryPath)
 	if err != nil {
 		if jsonOut {
@@ -1717,18 +1725,13 @@ func (a app) catalogEnrich(args []string, jsonOut bool) int {
 		return a.fail(exitRequest, "%v", err)
 	}
 	specs := enriched.Specs()
-	if err := writeRegistryOutput(output, specs, a.stdout); err != nil {
-		if jsonOut {
-			if code := a.writeJSON(map[string]any{
-				"ok":      false,
-				"error":   "request_failed",
-				"message": err.Error(),
-			}); code != exitOK {
-				return code
-			}
-			return exitRequest
-		}
-		return a.fail(exitRequest, "%v", err)
+	if output == "-" {
+		err = datago.EncodeRegistry(a.stdout, specs)
+	} else {
+		err = writeRegistryAtomicLocked(output, specs)
+	}
+	if err != nil {
+		return a.catalogWriteFailure(jsonOut, err)
 	}
 	payload := map[string]any{
 		"ok":                     true,
@@ -1751,7 +1754,7 @@ func (a app) catalogEnrich(args []string, jsonOut bool) int {
 	return exitOK
 }
 
-func (a app) catalogUpdateWriteFailure(jsonOut bool, err error) int {
+func (a app) catalogWriteFailure(jsonOut bool, err error) int {
 	if jsonOut {
 		if code := a.writeJSON(map[string]any{
 			"ok":      false,
