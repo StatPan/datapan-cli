@@ -1865,3 +1865,70 @@ func TestMirroredNonStatPanGitHubReleaseWithDatedTagRemainsAllowedAndCurrent(t *
 		}
 	})
 }
+
+func TestHuggingFaceEndpointReturningLegacyTagWithCustomAssetURLPreservesLegacyWarningAndOfflineStatus(t *testing.T) {
+	t.Chdir(t.TempDir())
+	registry := `[{"id":"316","title":"HF 레거시 태그 커스텀 자산 API","provider":"data.go.kr","priority":"P2","operations":[]}]`
+	zipData := zipBytesForTest(t, datapanRegistryZipRegistryPath, registry)
+	const customAssetURL = "https://github.com/example-org/custom-mirror/releases/download/v1/asset.zip"
+	client := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case defaultDatapanRegistryReleaseAPI:
+			return &http.Response{
+				StatusCode: 200,
+				Body: io.NopCloser(strings.NewReader(fmt.Sprintf(`{
+					"tag_name": "v2026.07.15",
+					"assets": [{"name": "datapan-registry-v2026.07.15.zip", "browser_download_url": %q}]
+				}`, customAssetURL))),
+				Header: make(http.Header),
+			}, nil
+		case customAssetURL:
+			return &http.Response{
+				StatusCode: 200,
+				Body:       io.NopCloser(bytes.NewReader(zipData)),
+				Header:     make(http.Header),
+			}, nil
+		default:
+			t.Fatalf("unexpected URL: %s", req.URL)
+			return nil, nil
+		}
+	})
+
+	// Default install must block.
+	code, stdout, stderr := runTest([]string{"catalog", "install", "datapan-registry", "--json"}, nil, client)
+	if code != exitRequest || stderr != "" || !strings.Contains(stdout, `"category": "legacy_github_release_blocked"`) {
+		t.Fatalf("expected HF endpoint returning legacy v2026.07.15 with custom asset URL to be blocked: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+	}
+
+	// Explicit opt-in install must succeed AND emit legacy_source_warning.
+	code, stdout, stderr = runTest([]string{"catalog", "install", "datapan-registry", "--allow-legacy-github-release", "--json"}, nil, client)
+	if code != exitOK || stderr != "" || !strings.Contains(stdout, `"legacy_source_warning"`) {
+		t.Fatalf("expected opt-in install to succeed with legacy_source_warning: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+	}
+
+	// Offline status and doctor must report stale/legacy with zero network calls.
+	networkCalls := 0
+	offlineClient := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		networkCalls++
+		return nil, fmt.Errorf("unexpected offline network call to %s", req.URL)
+	})
+	for _, cmd := range []string{"status", "doctor"} {
+		code, out, errOut := runTest([]string{cmd, "--json"}, nil, offlineClient)
+		if code != exitOK || errOut != "" {
+			t.Fatalf("%s failed: code=%d out=%s err=%s", cmd, code, out, errOut)
+		}
+		var payload struct {
+			RegistryRelease registryReleaseStatus `json:"registry_release"`
+		}
+		if err := json.Unmarshal([]byte(out), &payload); err != nil {
+			t.Fatalf("decode %s JSON: %v", cmd, err)
+		}
+		rr := payload.RegistryRelease
+		if rr.Stale == nil || !*rr.Stale || rr.Current == nil || *rr.Current || !rr.LegacySource || rr.Reason != "legacy_github_release_source" {
+			t.Fatalf("%s failed offline legacy provenance classification: %#v", cmd, rr)
+		}
+	}
+	if networkCalls != 0 {
+		t.Fatalf("expected 0 offline network calls, got %d", networkCalls)
+	}
+}

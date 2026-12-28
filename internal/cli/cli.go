@@ -1923,16 +1923,18 @@ func (a app) installDatapanRegistry(registryPath, assetURL, releaseURL string, a
 		if err != nil {
 			return datapanRegistryInstall{}, err
 		}
-		if release.LegacySourceURL != "" {
+		if release.LegacySource || release.LegacySourceURL != "" {
 			if !allowLegacyGitHubRelease {
-				return datapanRegistryInstall{}, legacyDatapanRegistryGitHubReleaseError(release.LegacySourceURL)
+				return datapanRegistryInstall{}, legacyDatapanRegistryGitHubReleaseError(firstNonEmpty(release.LegacySourceURL, release.ZipAssetURL, release.TagName, normalizedReleaseURL))
 			}
 			legacySource = true
-			if !isLegacyDatapanRegistryGitHubReleaseURL(normalizedReleaseURL) {
+			if release.LegacySourceURL != "" && !isLegacyDatapanRegistryGitHubReleaseURL(normalizedReleaseURL) {
 				normalizedReleaseURL = normalizeGitHubReleaseURL(release.LegacySourceURL)
 			}
 		}
 		isNonStatPanMetadata := release.LegacySourceURL == "" &&
+			!release.LegacySource &&
+			!isHuggingFaceDatasetAPI(normalizedReleaseURL) &&
 			!isLegacyDatapanRegistryGitHubReleaseURL(normalizedReleaseURL) &&
 			(isNonStatPanGitHubReleaseURL(normalizedReleaseURL) ||
 				isNonStatPanGitHubReleaseURL(release.ResolvedReleaseURL) ||
@@ -1958,6 +1960,8 @@ func (a app) installDatapanRegistry(registryPath, assetURL, releaseURL string, a
 	var snapshot datapanRegistryZipSnapshot
 	nonStatPanCustomRelease := requestedAssetURL == "" &&
 		release.LegacySourceURL == "" &&
+		!release.LegacySource &&
+		!isHuggingFaceDatasetAPI(normalizedReleaseURL) &&
 		!isLegacyDatapanRegistryGitHubReleaseURL(normalizedReleaseURL) &&
 		(isNonStatPanGitHubReleaseURL(normalizedReleaseURL) ||
 			isNonStatPanGitHubReleaseURL(release.ResolvedReleaseURL) ||
@@ -2357,6 +2361,7 @@ type datapanRegistryRelease struct {
 	ZipAssetURL            string
 	ShardsAssetURL         string
 	ResolvedReleaseURL     string
+	LegacySource           bool
 	LegacySourceURL        string
 	NonStatPanGitHubSource bool
 	Distribution           string
@@ -2446,10 +2451,12 @@ func (a app) fetchDatapanRegistryReleaseWithOptions(releaseURL string, allowLega
 	if isNonStatPanSource {
 		isLegacyAssetURL = isExplicitStatPanGitHubReleaseURL
 	}
-	if !allowLegacyGitHubRelease && (out.LegacySourceURL != "" ||
+	isLegacyRelease := out.LegacySourceURL != "" ||
 		(isLegacyDatapanRegistryReleaseTag(out.TagName) && !isNonStatPanSource) ||
 		isLegacyAssetURL(out.ZipAssetURL) ||
-		isLegacyAssetURL(out.ShardsAssetURL)) {
+		isLegacyAssetURL(out.ShardsAssetURL)
+	out.LegacySource = isLegacyRelease
+	if !allowLegacyGitHubRelease && isLegacyRelease {
 		return datapanRegistryRelease{}, legacyDatapanRegistryGitHubReleaseError(firstNonEmpty(out.LegacySourceURL, out.ZipAssetURL, out.TagName, releaseURL))
 	}
 	return out, nil
@@ -2457,7 +2464,9 @@ func (a app) fetchDatapanRegistryReleaseWithOptions(releaseURL string, allowLega
 
 func isHuggingFaceDatasetAPI(raw string) bool {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	return err == nil && strings.EqualFold(u.Host, "huggingface.co") && strings.HasPrefix(strings.Trim(u.Path, "/"), "api/datasets/")
+	return err == nil &&
+		strings.TrimRight(strings.ToLower(u.Hostname()), ".") == "huggingface.co" &&
+		strings.HasPrefix(strings.Trim(u.Path, "/"), "api/datasets/")
 }
 
 type huggingFaceRegistryManifest struct {
@@ -2517,10 +2526,12 @@ func (a app) fetchHuggingFaceRegistryRelease(apiURL string, allowLegacyGitHubRel
 			if legacyMetaURL := legacySourceURLFromMetadata(false, metaURLs...); legacyMetaURL != "" {
 				out.LegacySourceURL = firstNonEmpty(out.LegacySourceURL, legacyMetaURL)
 			}
-			if !allowLegacyGitHubRelease && (out.LegacySourceURL != "" ||
+			isLegacyPayload := out.LegacySourceURL != "" ||
 				isLegacyDatapanRegistryReleaseTag(out.TagName) ||
 				isLegacyDatapanRegistryGitHubReleaseURL(out.ZipAssetURL) ||
-				isLegacyDatapanRegistryGitHubReleaseURL(out.ShardsAssetURL)) {
+				isLegacyDatapanRegistryGitHubReleaseURL(out.ShardsAssetURL)
+			out.LegacySource = isLegacyPayload
+			if !allowLegacyGitHubRelease && isLegacyPayload {
 				return datapanRegistryRelease{}, legacyDatapanRegistryGitHubReleaseError(firstNonEmpty(out.LegacySourceURL, out.ZipAssetURL, out.TagName, apiURL))
 			}
 			return out, nil
@@ -3004,6 +3015,11 @@ func isLegacyDatapanRegistryProvenance(p registryInstallProvenance) bool {
 	}
 	if isLegacyDatapanRegistryGitHubReleaseURL(p.ReleaseAPIURL) {
 		return true
+	}
+	if isHuggingFaceDatasetAPI(p.ReleaseAPIURL) {
+		return isLegacyDatapanRegistryReleaseTag(p.ReleaseTag) ||
+			isLegacyDatapanRegistryGitHubReleaseURL(p.AssetURL) ||
+			isLegacyDatapanRegistryGitHubReleaseURL(p.ShardsAssetURL)
 	}
 	if p.PinMode == "direct_url" {
 		if isNonStatPanGitHubReleaseURL(p.AssetURL) {
