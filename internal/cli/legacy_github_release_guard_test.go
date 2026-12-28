@@ -15,6 +15,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 func TestCatalogInstallAndInitNeverFallbackToGitHubOnHuggingFaceFailure(t *testing.T) {
@@ -1368,5 +1370,147 @@ func TestLegacyInstallWithCustomGitHubAssetURLRemainsStaleInStatusAndDoctor(t *t
 		if rr.Stale == nil || !*rr.Stale || rr.Current == nil || *rr.Current || !rr.LegacySource || rr.Reason != "legacy_github_release_source" {
 			t.Fatalf("%s lost legacy classification when AssetURL was custom GitHub: %#v", cmd, rr)
 		}
+	}
+}
+
+func TestLegacyDatapanRegistrySnapshotZipOnGitHubCDNBlockedAndOptInValidatesProvenanceSchema(t *testing.T) {
+	schemaPath, err := filepath.Abs(filepath.Join("..", "..", "schemas", "datapan.registry-install.v1.schema.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	compiler := jsonschema.NewCompiler()
+	schema, err := compiler.Compile(schemaPath)
+	if err != nil {
+		t.Fatalf("compile registry-install schema: %v", err)
+	}
+
+	registry := `[{"id":"311","title":"공식 스냅샷 파일명 API","provider":"data.go.kr","priority":"P2","operations":[]}]`
+	zipData := zipBytesForTest(t, datapanRegistryZipRegistryPath, registry)
+	cdnSnapshotURL, err := url.Parse("https://release-assets.githubusercontent.com/github-production-release-asset-2e65be/123/456?rscd=attachment%3B%20filename%3Ddatapan-registry-snapshot.zip&sig=SECRET_SIG")
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeClient := func() HTTPClient {
+		return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			finalReq := req.Clone(req.Context())
+			finalReq.URL = cdnSnapshotURL
+			return &http.Response{
+				StatusCode: 200,
+				Body:       io.NopCloser(bytes.NewReader(zipData)),
+				Header:     make(http.Header),
+				Request:    finalReq,
+			}, nil
+		})
+	}
+
+	t.Run("default blocks datapan-registry-snapshot.zip on GitHub CDN", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		code, stdout, stderr := runTest(
+			[]string{"catalog", "install", "datapan-registry", "--url", "https://mirror.example.test/download.zip", "--json"},
+			nil,
+			makeClient(),
+		)
+		if code != exitRequest || stderr != "" || !strings.Contains(stdout, `"category": "legacy_github_release_blocked"`) {
+			t.Fatalf("expected datapan-registry-snapshot.zip on CDN to be blocked: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+		}
+	})
+
+	t.Run("opt-in provenance validates strictly against datapan.registry-install.v1 schema", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		code, stdout, stderr := runTest(
+			[]string{"catalog", "install", "datapan-registry", "--url", "https://mirror.example.test/download.zip", "--allow-legacy-github-release", "--json"},
+			nil,
+			makeClient(),
+		)
+		if code != exitOK || stderr != "" || !strings.Contains(stdout, `"legacy_source_warning"`) {
+			t.Fatalf("opt-in snapshot.zip install failed: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+		}
+		rawProv, err := os.ReadFile(defaultRegistryInstallProvenancePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc any
+		if err := json.Unmarshal(rawProv, &doc); err != nil {
+			t.Fatalf("decode provenance: %v", err)
+		}
+		if err := schema.Validate(doc); err != nil {
+			t.Fatalf("provenance violates datapan.registry-install.v1.schema.json: %v\n%s", err, string(rawProv))
+		}
+		noNet := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			t.Fatalf("status must detect legacy snapshot.zip provenance without network: %s", req.URL)
+			return nil, nil
+		})
+		code, statusOut, statusErr := runTest([]string{"status", "--json"}, nil, noNet)
+		if code != exitOK || statusErr != "" {
+			t.Fatalf("status failed: code=%d stdout=%s stderr=%s", code, statusOut, statusErr)
+		}
+		var payload struct {
+			RegistryRelease registryReleaseStatus `json:"registry_release"`
+		}
+		if err := json.Unmarshal([]byte(statusOut), &payload); err != nil {
+			t.Fatalf("decode status JSON: %v", err)
+		}
+		rr := payload.RegistryRelease
+		if rr.Stale == nil || !*rr.Stale || rr.Current == nil || *rr.Current || !rr.LegacySource || rr.Reason != "legacy_github_release_source" {
+			t.Fatalf("status did not detect legacy snapshot.zip provenance: %#v", rr)
+		}
+	})
+}
+
+func TestRedirectedNonStatPanGitHubReleaseWithDatedTagRemainsAllowed(t *testing.T) {
+	t.Chdir(t.TempDir())
+	registry := `[{"id":"312","title":"리다이렉트 비-StatPan 날짜 태그 API","provider":"data.go.kr","priority":"P2","operations":[]}]`
+	zipData := zipBytesForTest(t, datapanRegistryZipRegistryPath, registry)
+	nonStatPanAPI, err := url.Parse("https://api.github.com/repos/example-org/custom-registry/releases/latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case "https://mirror.example.test/latest",
+			"https://api.github.com/repos/example-org/custom-registry/releases/latest":
+			finalReq := req.Clone(req.Context())
+			finalReq.URL = nonStatPanAPI
+			return &http.Response{
+				StatusCode: 200,
+				Body: io.NopCloser(strings.NewReader(`{
+					"tag_name": "v2026.07.01",
+					"assets": [{"name": "custom-registry-v2026.07.01.zip", "browser_download_url": "https://example.test/custom-redirected.zip"}]
+				}`)),
+				Header:  make(http.Header),
+				Request: finalReq,
+			}, nil
+		case "https://example.test/custom-redirected.zip":
+			return &http.Response{
+				StatusCode: 200,
+				Body:       io.NopCloser(bytes.NewReader(zipData)),
+				Header:     make(http.Header),
+			}, nil
+		default:
+			t.Fatalf("unexpected URL: %s", req.URL)
+			return nil, nil
+		}
+	})
+	code, stdout, stderr := runTest(
+		[]string{"catalog", "install", "datapan-registry", "--release-url", "https://mirror.example.test/latest", "--json"},
+		nil,
+		client,
+	)
+	if code != exitOK || stderr != "" || strings.Contains(stdout, "legacy_source_warning") {
+		t.Fatalf("redirected non-StatPan GitHub release with dated tag must succeed cleanly: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	code, statusOut, statusErr := runTest([]string{"status", "--json"}, nil, client)
+	if code != exitOK || statusErr != "" {
+		t.Fatalf("status failed for redirected non-StatPan release: code=%d stdout=%s stderr=%s", code, statusOut, statusErr)
+	}
+	var payload struct {
+		RegistryRelease registryReleaseStatus `json:"registry_release"`
+	}
+	if err := json.Unmarshal([]byte(statusOut), &payload); err != nil {
+		t.Fatalf("decode status JSON: %v", err)
+	}
+	rr := payload.RegistryRelease
+	if rr.LegacySource || rr.Current == nil || !*rr.Current || rr.Stale == nil || *rr.Stale {
+		t.Fatalf("redirected non-StatPan GitHub release should report current without legacy_source: %#v", rr)
 	}
 }
