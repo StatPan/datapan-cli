@@ -1935,9 +1935,13 @@ func (a app) installDatapanRegistry(registryPath, assetURL, releaseURL string, a
 			normalizedReleaseURL = sanitizeLegacyReleaseURL(normalizeGitHubReleaseURL(release.ResolvedReleaseURL))
 		}
 		isNonStatPanMetadata := isNonStatPanGitHubReleaseURL(normalizedReleaseURL) || isNonStatPanGitHubReleaseURL(release.ResolvedReleaseURL)
+		isLegacyAssetURL := isLegacyDatapanRegistryGitHubReleaseURL
+		if isNonStatPanMetadata {
+			isLegacyAssetURL = isExplicitStatPanGitHubReleaseURL
+		}
 		if (isLegacyDatapanRegistryReleaseTag(release.TagName) && !isNonStatPanMetadata) ||
-			isLegacyDatapanRegistryGitHubReleaseURL(release.ZipAssetURL) ||
-			isLegacyDatapanRegistryGitHubReleaseURL(release.ShardsAssetURL) {
+			isLegacyAssetURL(release.ZipAssetURL) ||
+			isLegacyAssetURL(release.ShardsAssetURL) {
 			if !allowLegacyGitHubRelease {
 				return datapanRegistryInstall{}, legacyDatapanRegistryGitHubReleaseError(firstNonEmpty(release.ZipAssetURL, release.TagName, normalizedReleaseURL))
 			}
@@ -2401,9 +2405,13 @@ func (a app) fetchDatapanRegistryReleaseWithOptions(releaseURL string, allowLega
 		}
 	}
 	isNonStatPanSource := isNonStatPanGitHubReleaseURL(releaseURL) || isNonStatPanGitHubReleaseURL(download.FinalURL)
+	isLegacyAssetURL := isLegacyDatapanRegistryGitHubReleaseURL
+	if isNonStatPanSource {
+		isLegacyAssetURL = isExplicitStatPanGitHubReleaseURL
+	}
 	if !allowLegacyGitHubRelease && ((isLegacyDatapanRegistryReleaseTag(out.TagName) && !isNonStatPanSource) ||
-		isLegacyDatapanRegistryGitHubReleaseURL(out.ZipAssetURL) ||
-		isLegacyDatapanRegistryGitHubReleaseURL(out.ShardsAssetURL)) {
+		isLegacyAssetURL(out.ZipAssetURL) ||
+		isLegacyAssetURL(out.ShardsAssetURL)) {
 		return datapanRegistryRelease{}, legacyDatapanRegistryGitHubReleaseError(firstNonEmpty(out.ZipAssetURL, out.TagName, releaseURL))
 	}
 	return out, nil

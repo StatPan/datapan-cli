@@ -1514,3 +1514,55 @@ func TestRedirectedNonStatPanGitHubReleaseWithDatedTagRemainsAllowed(t *testing.
 		t.Fatalf("redirected non-StatPan GitHub release should report current without legacy_source: %#v", rr)
 	}
 }
+
+func TestNonStatPanGitHubReleaseWithDirectCDNSnapshotZipAssetRemainsAllowed(t *testing.T) {
+	t.Chdir(t.TempDir())
+	registry := `[{"id":"313","title":"비-StatPan 직접 CDN 스냅샷 API","provider":"data.go.kr","priority":"P2","operations":[]}]`
+	zipData := zipBytesForTest(t, datapanRegistryZipRegistryPath, registry)
+	cdnAssetURL := "https://release-assets.githubusercontent.com/github-production-release-asset-2e65be/999999/12345?rscd=attachment%3B%20filename%3Ddatapan-registry-snapshot.zip"
+	client := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case "https://api.github.com/repos/example-org/custom-registry/releases/tags/v2026.07.01",
+			"https://api.github.com/repos/example-org/custom-registry/releases/latest":
+			return &http.Response{
+				StatusCode: 200,
+				Body: io.NopCloser(strings.NewReader(fmt.Sprintf(`{
+					"tag_name": "v2026.07.01",
+					"assets": [{"name": "datapan-registry-snapshot.zip", "browser_download_url": %q}]
+				}`, cdnAssetURL))),
+				Header: make(http.Header),
+			}, nil
+		case cdnAssetURL:
+			return &http.Response{
+				StatusCode: 200,
+				Body:       io.NopCloser(bytes.NewReader(zipData)),
+				Header:     make(http.Header),
+			}, nil
+		default:
+			t.Fatalf("unexpected URL: %s", req.URL)
+			return nil, nil
+		}
+	})
+	code, stdout, stderr := runTest(
+		[]string{"catalog", "install", "datapan-registry", "--release-url", "https://github.com/example-org/custom-registry/releases/tag/v2026.07.01", "--json"},
+		nil,
+		client,
+	)
+	if code != exitOK || stderr != "" || strings.Contains(stdout, "legacy_source_warning") {
+		t.Fatalf("non-StatPan GitHub release with direct CDN datapan-registry-snapshot.zip must succeed: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	code, statusOut, statusErr := runTest([]string{"status", "--json"}, nil, client)
+	if code != exitOK || statusErr != "" {
+		t.Fatalf("status failed for non-StatPan direct CDN asset release: code=%d stdout=%s stderr=%s", code, statusOut, statusErr)
+	}
+	var payload struct {
+		RegistryRelease registryReleaseStatus `json:"registry_release"`
+	}
+	if err := json.Unmarshal([]byte(statusOut), &payload); err != nil {
+		t.Fatalf("decode status JSON: %v", err)
+	}
+	rr := payload.RegistryRelease
+	if rr.LegacySource || rr.Current == nil || !*rr.Current || rr.Stale == nil || *rr.Stale {
+		t.Fatalf("non-StatPan GitHub release with direct CDN asset should report current without legacy_source: %#v", rr)
+	}
+}
