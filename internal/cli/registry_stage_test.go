@@ -414,3 +414,59 @@ func TestRegistryInstallDestinationConflict(t *testing.T) {
 		}
 	}
 }
+
+func TestRegistryUnstableParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires symlinks")
+	}
+	for _, kind := range []string{"stage", "release", "chained"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			if err := installRegistrySample("old"); err != nil {
+				t.Fatal(err)
+			}
+			parent := defaultReleaseDir
+			if kind == "stage" {
+				owner, err := startStageOwner()
+				if err != nil {
+					t.Fatal(err)
+				}
+				parent = owner.path(defaultReleaseDir)
+				if err := os.Mkdir(parent, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			external := t.TempDir()
+			alias := filepath.Join(parent, "alias")
+			if err := os.Symlink(external, alias); err != nil {
+				t.Fatal(err)
+			}
+			if kind == "chained" {
+				if err := os.Symlink(alias, "shortcut"); err != nil {
+					t.Fatal(err)
+				}
+				alias = "shortcut"
+			}
+			output := filepath.Join(alias, "registry.json")
+			code, out := runRegistryMutation("catalog", "import", "data-go-kr", "--output", output, "--pages", "1", "--per-page", "1")
+			if code != exitRequest || pathExists(output) {
+				t.Errorf("unstable import: %d %.80s", code, out)
+			}
+			renamed := false
+			original := registryInstallRename
+			defer func() { registryInstallRename = original }()
+			registryInstallRename = func(from, to string) error { renamed = true; return os.ErrPermission }
+			err := commitRegistryInstall(output, []byte("new"), defaultReleaseDir, nil, defaultRegistryInstallProvenancePath, nil)
+			registryInstallRename = original
+			if err == nil || renamed || pathExists(defaultRegistryInstallTransactionPath) {
+				t.Fatalf("expected rejection before journal or backup: %v renamed=%t", err, renamed)
+			}
+			if recovered, err := recoverRegistryInstallTransaction(defaultRegistryInstallTransactionPath); err != nil || recovered {
+				t.Fatalf("unexpected recovery: %t %v", recovered, err)
+			}
+			if err := installRegistrySample("retry"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

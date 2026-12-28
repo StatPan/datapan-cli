@@ -129,7 +129,7 @@ func registryDestination(target string) (string, error) {
 		}
 		resolved, err := filepath.EvalSymlinks(dir)
 		if os.IsNotExist(err) {
-			target = strings.TrimRightFunc(dir, func(r rune) bool { return r == '/' || r == filepath.Separator })
+			target = trimRegistrySeparators(dir)
 			if target == "" || target == dir {
 				return "", err
 			}
@@ -146,13 +146,12 @@ func registryDestination(target string) (string, error) {
 }
 
 func checkRegistryStagePath(target string) error {
-	path, err := registryDestination(target)
+	destination, err := registryDestination(target)
 	if err != nil {
 		return err
 	}
 	// Installation stages and backups use a cleaned parent. Do not let
 	// a symlink followed by .. split staging and publication across directories.
-	destination := path
 	cleaned, err := registryDestination(filepath.Clean(target))
 	if err != nil {
 		return err
@@ -161,30 +160,83 @@ func checkRegistryStagePath(target string) error {
 	if err != nil {
 		return err
 	}
-	for parent := filepath.Dir(path); parent != path; parent = filepath.Dir(path) {
-		info, err := os.Stat(parent)
-		if err != nil && !os.IsNotExist(err) {
-			return err
-		}
-		if err == nil && os.SameFile(info, root) {
-			name := filepath.Base(path)
-			if isRegistryStageName(name) {
-				return fmt.Errorf("reserved Registry staging path: %s", target)
-			}
-			// Installation replaces the entire release tree and its provenance.
-			name = strings.TrimRight(name, ". ")
-			if strings.EqualFold(name, filepath.Base(defaultReleaseDir)) || strings.EqualFold(name, filepath.Base(defaultRegistryInstallProvenancePath)) {
-				return fmt.Errorf("Registry output conflicts with installation evidence: %s", target)
-			}
-			if strings.EqualFold(name, filepath.Base(defaultRegistryInstallTransactionPath)) {
-				return fmt.Errorf("Registry output conflicts with the installation journal")
-			}
-			break
-		}
-		path = parent
+	// Check both spellings as well as the final location: a symlink inside
+	// a reclaimed directory can point out of it and disappear on the next install.
+	if err := checkRegistryRoutes(root, target, filepath.Clean(target), destination); err != nil {
+		return err
 	}
 	if cleaned != destination {
 		return fmt.Errorf("ambiguous Registry output path: %s", target)
+	}
+	return nil
+}
+
+// Walk uncleaned prefixes, including intermediate link targets. EvalSymlinks
+// alone loses the directories traversed before a link or .. component.
+func checkRegistryRoutes(root os.FileInfo, pending ...string) error {
+	links := 0
+	seen := make(map[string]bool)
+	for len(pending) > 0 {
+		path := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		for path != "" && !seen[path] {
+			seen[path] = true
+			dir, name := filepath.Split(path)
+			if name == "" {
+				break
+			}
+			parent := dir
+			if parent == "" {
+				parent = "."
+			}
+			info, err := os.Stat(parent)
+			if err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			if err == nil && os.SameFile(info, root) {
+				if err := checkRegistryComponent(name, path); err != nil {
+					return err
+				}
+			}
+			entry, err := os.Lstat(path)
+			if err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			if err == nil && entry.Mode()&os.ModeSymlink != 0 {
+				links++
+				if links > 255 {
+					return fmt.Errorf("too many symbolic links in Registry output path")
+				}
+				link, err := os.Readlink(path)
+				if err != nil {
+					return err
+				}
+				if !filepath.IsAbs(link) {
+					link = dir + link
+				}
+				pending = append(pending, trimRegistrySeparators(link))
+			}
+			path = trimRegistrySeparators(dir)
+		}
+	}
+	return nil
+}
+
+func trimRegistrySeparators(path string) string {
+	return strings.TrimRightFunc(path, func(r rune) bool { return r == '/' || r == filepath.Separator })
+}
+
+func checkRegistryComponent(name, target string) error {
+	if isRegistryStageName(name) {
+		return fmt.Errorf("reserved Registry staging path: %s", target)
+	}
+	// Installation replaces the entire release tree and its provenance.
+	name = strings.TrimRight(name, ". ")
+	if strings.EqualFold(name, filepath.Base(defaultReleaseDir)) || strings.EqualFold(name, filepath.Base(defaultRegistryInstallProvenancePath)) {
+		return fmt.Errorf("Registry output conflicts with installation evidence: %s", target)
+	}
+	if strings.EqualFold(name, filepath.Base(defaultRegistryInstallTransactionPath)) {
+		return fmt.Errorf("Registry output conflicts with the installation journal")
 	}
 	return nil
 }
