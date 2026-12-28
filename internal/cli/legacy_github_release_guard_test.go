@@ -1208,3 +1208,73 @@ func TestNonStatPanCustomGitHubReleaseRedirectingToCDNWithSameFilenameRemainsAll
 		t.Fatalf("non-StatPan custom GitHub release should report current without legacy_source: %#v", rr)
 	}
 }
+
+func TestCDNLegacyRedirectInReleaseAPIURLDetectedAsStaleInStatusAndDoctor(t *testing.T) {
+	t.Chdir(t.TempDir())
+	registry := `[{"id":"308","title":"CDN ReleaseAPIURL 리다이렉트 API","provider":"data.go.kr","priority":"P2","operations":[]}]`
+	zipData := zipBytesForTest(t, datapanRegistryZipRegistryPath, registry)
+	cdnReleaseMeta, err := url.Parse("https://release-assets.githubusercontent.com/github-production-release-asset-2e65be/123/789?rscd=attachment%3B%20filename%3Ddatapan-registry-v2026.07.15.json&sig=SECRET_SAS")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case "https://mirror.example.test/release.json":
+			finalReq := req.Clone(req.Context())
+			finalReq.URL = cdnReleaseMeta
+			return &http.Response{
+				StatusCode: 200,
+				Body: io.NopCloser(strings.NewReader(`{
+					"tag_name": "vcustom",
+					"assets": [{"name": "custom-mirror.zip", "browser_download_url": "https://mirror.example.test/asset.zip"}]
+				}`)),
+				Header:  make(http.Header),
+				Request: finalReq,
+			}, nil
+		case "https://mirror.example.test/asset.zip":
+			return &http.Response{
+				StatusCode: 200,
+				Body:       io.NopCloser(bytes.NewReader(zipData)),
+				Header:     make(http.Header),
+			}, nil
+		default:
+			t.Fatalf("unexpected URL: %s", req.URL)
+			return nil, nil
+		}
+	})
+	code, stdout, stderr := runTest(
+		[]string{"catalog", "install", "datapan-registry", "--release-url", "https://mirror.example.test/release.json", "--allow-legacy-github-release", "--json"},
+		nil,
+		client,
+	)
+	if code != exitOK || stderr != "" || !strings.Contains(stdout, `"legacy_source_warning"`) {
+		t.Fatalf("opt-in CDN release-url redirect failed: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	provenance, err := readRegistryInstallProvenance(defaultRegistryInstallProvenancePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !isLegacyDatapanRegistryGitHubReleaseURL(provenance.ReleaseAPIURL) || strings.Contains(provenance.ReleaseAPIURL, "SECRET_SAS") {
+		t.Fatalf("expected sanitized legacy CDN ReleaseAPIURL in provenance, got %q", provenance.ReleaseAPIURL)
+	}
+	noNet := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		t.Fatalf("status/doctor must detect legacy CDN ReleaseAPIURL without network call: %s", req.URL)
+		return nil, nil
+	})
+	for _, cmd := range []string{"status", "doctor"} {
+		code, out, errOut := runTest([]string{cmd, "--json"}, nil, noNet)
+		if code != exitOK || errOut != "" {
+			t.Fatalf("%s failed: code=%d out=%s err=%s", cmd, code, out, errOut)
+		}
+		var payload struct {
+			RegistryRelease registryReleaseStatus `json:"registry_release"`
+		}
+		if err := json.Unmarshal([]byte(out), &payload); err != nil {
+			t.Fatalf("decode %s JSON: %v\n%s", cmd, err, out)
+		}
+		rr := payload.RegistryRelease
+		if rr.Stale == nil || !*rr.Stale || rr.Current == nil || *rr.Current || !rr.LegacySource || rr.Reason != "legacy_github_release_source" {
+			t.Fatalf("%s failed to detect CDN legacy ReleaseAPIURL provenance: %#v", cmd, rr)
+		}
+	}
+}

@@ -2867,7 +2867,8 @@ func isLegacyDatapanRegistryProvenance(p registryInstallProvenance) bool {
 	if isNonStatPanGitHubReleaseURL(p.ReleaseAPIURL) || isNonStatPanGitHubReleaseURL(p.AssetURL) {
 		return false
 	}
-	return isLegacyDatapanRegistryGitHubReleaseURL(p.AssetURL) ||
+	return isLegacyDatapanRegistryGitHubReleaseURL(p.ReleaseAPIURL) ||
+		isLegacyDatapanRegistryGitHubReleaseURL(p.AssetURL) ||
 		isLegacyDatapanRegistryGitHubReleaseURL(p.ShardsAssetURL) ||
 		isLegacyDatapanRegistryReleaseTag(p.ReleaseTag)
 }
