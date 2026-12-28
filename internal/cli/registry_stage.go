@@ -86,7 +86,10 @@ type registryOutputLock struct {
 }
 
 func lockRegistryOutput(project *os.File, target string) (*registryOutputLock, error) {
-	if err := checkRegistryOutput(project, target); err != nil {
+	return lockRegistryEntry(project, target, false)
+}
+func lockRegistryEntry(project *os.File, target string, preserveLink bool) (*registryOutputLock, error) {
+	if err := checkRegistryOutput(project, target, preserveLink); err != nil {
 		return nil, err
 	}
 	path, err := registryDestination(target)
@@ -102,7 +105,7 @@ func lockRegistryOutput(project *os.File, target string) (*registryOutputLock, e
 	}
 	// A competing writer may have turned the absent file into a directory
 	// between the initial validation and acquisition of its destination lock.
-	if err := checkRegistryOutput(project, target); err != nil {
+	if err := checkRegistryOutput(project, target, preserveLink); err != nil {
 		output.file.Close()
 		return nil, err
 	}
@@ -226,7 +229,7 @@ func (l *registryOutputLock) Close() {
 }
 
 // Check both new installations and legacy rollback destinations before writing.
-func checkRegistryOutput(lock *os.File, target string) error {
+func checkRegistryOutput(lock *os.File, target string, preserveLink bool) error {
 	if err := checkRegistryStagePath(target); err != nil {
 		return err
 	}
@@ -236,6 +239,9 @@ func checkRegistryOutput(lock *os.File, target string) error {
 	}
 	if err != nil {
 		return err
+	}
+	if preserveLink && info.Mode()&os.ModeSymlink != 0 {
+		return nil
 	}
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("Registry output must be a regular file")
@@ -408,7 +414,8 @@ func checkRegistryRoutes(root os.FileInfo, pending ...string) error {
 			if err != nil && !os.IsNotExist(err) {
 				return err
 			}
-			if err == nil && entry.Mode()&os.ModeSymlink != 0 {
+			// Writers reject final symlinks by Lstat; rollback may preserve one without following it.
+			if !destinations[path] && err == nil && entry.Mode()&os.ModeSymlink != 0 {
 				links++
 				if links > 255 {
 					return fmt.Errorf("too many symbolic links in Registry output path")

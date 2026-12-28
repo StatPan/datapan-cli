@@ -4097,7 +4097,11 @@ func recoverRegistryLocked(lock *os.File, path string) (bool, error) {
 	}
 	// A legacy custom Registry target may predate the reserved lock path.
 	// Reject conflicts before restoring even the first backup.
-	output, err := lockRegistryOutput(lock, transaction.Targets[1].Target)
+	registry := transaction.Targets[1]
+	// Legacy installs could start with a symlink. When no backup has moved,
+	// rollback leaves that entry untouched; never permit it for new writes.
+	preserveLink := registry.HadTarget && !pathExists(registry.Backup)
+	output, err := lockRegistryEntry(lock, registry.Target, preserveLink)
 	if err != nil {
 		return false, err
 	}
@@ -7258,11 +7262,18 @@ func (a app) catalogReleaseDraft(args []string, jsonOut bool) int {
 	if registryPath == "" || len(args) != 0 {
 		return a.fail(exitUsage, "usage: datapan catalog release draft --registry PATH [--previous-registry PATH] [--output-dir DIR] [--verification PATH] [--provider-limit N] [--json]")
 	}
+	// A release draft owns its default evidence tree, unlike a standalone
+	// Registry writer. Serialize the entire draft before creating any files.
+	project, err := lockRecoveredProject()
+	if err != nil {
+		return a.releaseFailure(jsonOut, err)
+	}
+	defer project.Close()
 	reg, err := datago.LoadRegistry(registryPath)
 	if err != nil {
 		return a.catalogDiffFailure(jsonOut, "registry", registryPath, err)
 	}
-	return a.writeReleaseDraft(reg, registryPath, previousRegistryPath, outputDir, verificationPath, providerLimit, jsonOut)
+	return a.writeReleaseDraft(project, reg, registryPath, previousRegistryPath, outputDir, verificationPath, providerLimit, jsonOut)
 }
 
 func (a app) catalogReleaseVerify(args []string, jsonOut bool) int {
@@ -7395,7 +7406,7 @@ func (a app) catalogReleaseReadiness(args []string, jsonOut bool) int {
 	return exitOK
 }
 
-func (a app) writeReleaseDraft(reg datago.Registry, registryPath, previousRegistryPath, outputDir, verificationPath string, providerLimit int, jsonOut bool) int {
+func (a app) writeReleaseDraft(project *os.File, reg datago.Registry, registryPath, previousRegistryPath, outputDir, verificationPath string, providerLimit int, jsonOut bool) int {
 	generatedAt := time.Now().UTC().Format(time.RFC3339)
 	if sameFilePath(outputDir, defaultReleaseDir) {
 		// Lexical equality alone can redirect link/../release into installed evidence.
@@ -7413,13 +7424,6 @@ func (a app) writeReleaseDraft(reg datago.Registry, registryPath, previousRegist
 		outputDir = defaultReleaseDir
 	}
 	paths := releaseDraftPaths(outputDir)
-	// A release draft owns its default evidence tree, unlike a standalone
-	// Registry writer. Serialize the entire draft before creating any files.
-	project, err := lockRecoveredProject()
-	if err != nil {
-		return a.releaseFailure(jsonOut, err)
-	}
-	defer project.Close()
 	// Preflight every possible artifact, not just the Registry. Each missing
 	// ancestor (including reports/data-go-kr) can be a reserved file in a
 	// different project. No draft files are written until all locks are held.
@@ -15214,8 +15218,12 @@ func hasDatapanSchemaSet(root string) bool {
 }
 
 func joinPath(base, elem string) string {
-	base = strings.TrimRight(base, `/\`)
-	elem = strings.TrimLeft(elem, `/\`)
+	separators := "/"
+	if os.PathSeparator == '\\' {
+		separators = `/\`
+	}
+	base = strings.TrimRight(base, separators)
+	elem = strings.TrimLeft(elem, separators)
 	if base == "" {
 		return elem
 	}

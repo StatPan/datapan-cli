@@ -648,6 +648,11 @@ func TestRegistryDefaultDraft(t *testing.T) {
 		t.Fatal(err)
 	}
 	if runtime.GOOS != "windows" {
+		literal := "draft\\"
+		codeLiteral, _, _ := runTest([]string{"catalog", "release", "draft", "--registry", "input.json", "--output-dir", literal, "--json"}, nil, nil)
+		if codeLiteral != exitOK || !pathExists(filepath.Join(literal, "manifest.json")) || pathExists("draft") {
+			t.Fatal("literal draft directory changed")
+		}
 		outside := t.TempDir()
 		if err := os.Mkdir(filepath.Join(outside, "sub"), 0700); err != nil {
 			t.Fatal(err)
@@ -814,5 +819,36 @@ func TestRegistryLiteralSeparator(t *testing.T) {
 	code, _ := runRegistryMutation("catalog", "import", "data-go-kr", "--output", out, "--pages", "1", "--per-page", "1")
 	if code != exitOK || !pathExists(out) || pathExists(target) {
 		t.Fatalf("incorrect parent for literal backslash: %d", code)
+	}
+}
+
+func TestLegacyJournalSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires symlink privileges")
+	}
+	t.Chdir(t.TempDir())
+	if err := installRegistrySample("old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(defaultRegistryPath, "linked.json"); err != nil {
+		t.Fatal(err)
+	}
+	var targets []*registryInstallTarget
+	for _, name := range []string{defaultReleaseDir, "linked.json", defaultRegistryInstallProvenancePath} {
+		prefix := filepath.Join(filepath.Dir(name), "."+filepath.Base(name))
+		targets = append(targets, &registryInstallTarget{Target: name, Staged: prefix + ".stage-old", Backup: prefix + ".backup-old", HadTarget: true})
+	}
+	if err := writeRegistryInstallTransaction(defaultRegistryInstallTransactionPath, targets); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := recoverRegistryInstallTransaction(defaultRegistryInstallTransactionPath); !ok || err != nil {
+		t.Fatalf("legacy rollback: %v %v", ok, err)
+	}
+	if dst, err := os.Readlink("linked.json"); err != nil || dst != defaultRegistryPath {
+		t.Fatal("changed prior symlink")
+	}
+	if lock, err := beginRegistryWrite("linked.json"); err == nil {
+		lock.Close()
+		t.Fatal("new write permitted a symlink")
 	}
 }
