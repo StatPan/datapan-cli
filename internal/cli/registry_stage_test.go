@@ -535,6 +535,18 @@ func TestRegistrySharedWriter(t *testing.T) {
 	if write() == exitOK {
 		t.Error("second writer entered before rollback")
 	}
+	project, err := lockRegistryInstall()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("source.json", []byte("backup"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	err = backupRegistryExclusive(project, "source.json", target)
+	project.Close()
+	if err == nil || pathExists(target) {
+		t.Fatal("backup wrote into pending destination")
+	}
 	t.Chdir(first)
 	if recovered, err := recoverRegistryInstallTransaction(defaultRegistryInstallTransactionPath); err != nil || !recovered {
 		t.Fatalf("recovery: %v %v", recovered, err)
@@ -576,5 +588,75 @@ func TestRegistryOverlappingOutputs(t *testing.T) {
 	}
 	if data, err := os.ReadFile(nested); err != nil || !strings.Contains(string(data), "999") {
 		t.Fatalf("lost nested import: %v", err)
+	}
+}
+
+func TestRegistryReservationBoundary(t *testing.T) {
+	first, second := t.TempDir(), t.TempDir()
+	target := filepath.Join(t.TempDir(), "shared.json")
+	t.Chdir(first)
+	held, err := beginRegistryWrite(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if held.output.reserve() == nil || pathExists(held.output.pending) {
+		t.Fatal("reservation before journal")
+	}
+	// Simulate interruption after creating the container but before the owner.
+	if err := os.Mkdir(held.output.pending, 0700); err != nil {
+		t.Fatal(err)
+	}
+	held.Close()
+	if err := installRegistrySample("next"); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(second)
+	if err := commitRegistryInstall(target, []byte("new"), defaultReleaseDir, nil, defaultRegistryInstallProvenancePath, nil); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(filepath.Dir(target))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Name() != filepath.Base(target) && !strings.HasSuffix(e.Name(), ".lock") {
+			t.Fatalf("orphan %s", e.Name())
+		}
+	}
+}
+
+func TestRegistryDefaultDraft(t *testing.T) {
+	sources, err := datapanSchemaSources()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "schemas"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, src := range sources {
+		if err := copyFile(src, filepath.Join(root, "schemas", schemaFileName(src))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(root)
+	if err := os.WriteFile("input.json", []byte(`[{"id":"100","title":"Old","provider":"data.go.kr","operations":[]}]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	draft := func() int {
+		code, _, _ := runTest([]string{"catalog", "release", "draft", "--registry", "input.json", "--json"}, nil, nil)
+		return code
+	}
+	lock, err := lockRegistryInstall()
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := draft()
+	lock.Close()
+	if code == exitOK || pathExists(defaultReleaseDir) {
+		t.Fatal("draft bypassed lock")
+	}
+	if code := draft(); code != exitOK || !pathExists(defaultReleaseManifestPath) {
+		t.Fatalf("default draft: %d", code)
 	}
 }

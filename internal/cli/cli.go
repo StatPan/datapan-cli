@@ -1538,8 +1538,9 @@ func (a app) catalogUpdate(args []string, jsonOut bool) int {
 		}
 		return a.fail(exitAuth, "missing data.go.kr API key; set one of: %s\ndocs: %s", strings.Join(datago.KeyEnvNames, ", "), docsURL)
 	}
+	var lock *registryWrite
 	if apply {
-		lock, err := beginRegistryWrite(registryPath)
+		lock, err = beginRegistryWrite(registryPath)
 		if err != nil {
 			return a.catalogWriteFailure(jsonOut, err)
 		}
@@ -1612,7 +1613,7 @@ func (a app) catalogUpdate(args []string, jsonOut bool) int {
 	if apply {
 		if oldExists && backup {
 			backupPath = registryPath + ".bak." + time.Now().UTC().Format("20060102T150405Z")
-			if err := backupRegistryExclusive(registryPath, backupPath); err != nil {
+			if err := backupRegistryExclusive(lock.project, registryPath, backupPath); err != nil {
 				return a.catalogWriteFailure(jsonOut, err)
 			}
 		}
@@ -3949,11 +3950,13 @@ func commitRegistryInstall(registryPath string, registryData []byte, releaseDir 
 			return rollbackRegistryInstallTargets(targets, fmt.Errorf("inspect %s: %w", target.Target, err))
 		}
 	}
-	if err := lock.output.reserve(); err != nil {
-		return rollbackRegistryInstallTargets(targets, fmt.Errorf("reserve Registry output: %w", err))
-	}
 	if err := owner.journal(defaultRegistryInstallTransactionPath, targets); err != nil {
 		return rollbackRegistryInstallTargets(targets, fmt.Errorf("write install transaction: %w", err))
+	}
+	// Never publish a reservation without a recoverable journal. Until it
+	// exists no target has moved, and the live output lock excludes other writers.
+	if err := lock.output.reserve(); err != nil {
+		return rollbackRegistryInstallWithJournal(targets, fmt.Errorf("reserve Registry output: %w", err))
 	}
 	for _, target := range targets {
 		if target.HadTarget {
@@ -7401,7 +7404,30 @@ func (a app) catalogReleaseReadiness(args []string, jsonOut bool) int {
 
 func (a app) writeReleaseDraft(reg datago.Registry, registryPath, previousRegistryPath, outputDir, verificationPath string, providerLimit int, jsonOut bool) int {
 	generatedAt := time.Now().UTC().Format(time.RFC3339)
+	if sameFilePath(outputDir, defaultReleaseDir) {
+		outputDir = defaultReleaseDir
+	}
 	paths := releaseDraftPaths(outputDir)
+	// A release draft owns its default evidence tree, unlike a standalone
+	// Registry writer. Serialize the entire draft before creating any files.
+	project, err := lockRecoveredProject()
+	if err != nil {
+		return a.releaseFailure(jsonOut, err)
+	}
+	defer project.Close()
+	if outputDir == defaultReleaseDir {
+		for _, dir := range []string{defaultReleaseDir, paths.DataDir, paths.SchemaDir, paths.ProvenanceDir, paths.ReportsDir} {
+			if info, err := os.Lstat(dir); !os.IsNotExist(err) && (err != nil || !info.IsDir()) {
+				return a.releaseFailure(jsonOut, fmt.Errorf("unsafe release draft directory: %s", dir))
+			}
+		}
+	} else {
+		output, err := lockRegistryOutput(project, paths.RegistryPath)
+		if err != nil {
+			return a.releaseFailure(jsonOut, err)
+		}
+		defer output.Close()
+	}
 	for _, dir := range []string{paths.SchemaDir, paths.DataDir, paths.ReportsDir, paths.ProvenanceDir} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return a.releaseFailure(jsonOut, err)
@@ -7424,7 +7450,7 @@ func (a app) writeReleaseDraft(reg datago.Registry, registryPath, previousRegist
 		return a.releaseFailure(jsonOut, err)
 	}
 	specs := reg.Specs()
-	if err := writeRegistryAtomic(paths.RegistryPath, specs); err != nil {
+	if err := writeRegistryAtomicLocked(paths.RegistryPath, specs); err != nil {
 		return a.releaseFailure(jsonOut, err)
 	}
 	providerRegistry, err := providers.DefaultRegistry()
@@ -14949,7 +14975,12 @@ func writeRegistryOutput(path string, specs []datago.Spec, stdout io.Writer) err
 	return writeRegistryAtomic(path, specs)
 }
 
-func backupRegistryExclusive(src, dst string) error {
+func backupRegistryExclusive(project *os.File, src, dst string) error {
+	lock, err := lockRegistryOutput(project, dst)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	data, err := os.ReadFile(src)
 	if err != nil {
 		return err

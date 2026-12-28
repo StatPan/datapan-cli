@@ -39,13 +39,21 @@ func openRegistryLock(name string) (*os.File, error) {
 
 // Serialize every Registry mutation with recovery. Hold the returned lock through
 // the last rename, including any backup and rollback steps.
-func beginRegistryWrite(target string) (*registryWrite, error) {
+func lockRecoveredProject() (*os.File, error) {
 	lock, err := lockRegistryInstall()
 	if err != nil {
 		return nil, err
 	}
 	if _, err := recoverRegistryLocked(lock, defaultRegistryInstallTransactionPath); err != nil {
 		lock.Close()
+		return nil, err
+	}
+	return lock, nil
+}
+
+func beginRegistryWrite(target string) (*registryWrite, error) {
+	lock, err := lockRecoveredProject()
+	if err != nil {
 		return nil, err
 	}
 	output, err := lockRegistryOutput(lock, target)
@@ -147,7 +155,7 @@ func acquireOutputLock(path string) (*registryOutputLock, error) {
 	if err != nil {
 		return nil, err
 	}
-	l := &registryOutputLock{file: f, pending: base + ".pending", journal: journal, owner: fmt.Sprintf("datapan.registry-writer.v1:%x", sha256.Sum256([]byte(journal)))}
+	l := &registryOutputLock{file: f, pending: base + ".pending", journal: journal, owner: fmt.Sprintf("owner-%x", sha256.Sum256([]byte(journal)))}
 	if err := l.checkPending(); err != nil {
 		f.Close()
 		return nil, err
@@ -155,6 +163,8 @@ func acquireOutputLock(path string) (*registryOutputLock, error) {
 	return l, nil
 }
 
+// Publish ownership with one mkdir, never a partially written record. The
+// container may be empty if interrupted before publication or during cleanup.
 func (l *registryOutputLock) checkPending() error {
 	info, err := os.Lstat(l.pending)
 	if os.IsNotExist(err) {
@@ -163,14 +173,17 @@ func (l *registryOutputLock) checkPending() error {
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() || info.Size() != int64(len(l.owner)) {
+	if !info.IsDir() {
 		return fmt.Errorf("invalid Registry writer reservation")
 	}
-	data, err := os.ReadFile(l.pending)
+	entries, err := os.ReadDir(l.pending)
 	if err != nil {
 		return err
 	}
-	if string(data) != l.owner {
+	if len(entries) == 0 {
+		return nil
+	}
+	if len(entries) != 1 || !entries[0].IsDir() || entries[0].Name() != l.owner {
 		return fmt.Errorf("Registry output awaiting recovery in another working directory")
 	}
 	l.reserved = true
@@ -181,14 +194,17 @@ func (l *registryOutputLock) reserve() error {
 	if l.reserved {
 		return nil
 	}
-	staged, err := stageRegistryInstallFile(l.pending, []byte(l.owner), 0600)
-	if err != nil {
+	if info, err := os.Lstat(l.journal); err != nil || !info.Mode().IsRegular() {
+		return fmt.Errorf("Registry reservation requires an install journal")
+	}
+	if err := os.Mkdir(l.pending, 0700); err != nil && !os.IsExist(err) {
 		return err
 	}
-	defer os.Remove(staged.Staged)
-	if err := os.Rename(staged.Staged, l.pending); err != nil {
+	marker := filepath.Join(l.pending, l.owner)
+	if err := os.Mkdir(marker, 0700); err != nil {
 		return err
 	}
+	syncParentDirectory(marker)
 	syncParentDirectory(l.pending)
 	l.reserved = true
 	return nil
@@ -197,6 +213,7 @@ func (l *registryOutputLock) reserve() error {
 func (l *registryOutputLock) Close() {
 	if l.reserved {
 		if _, err := os.Lstat(l.journal); os.IsNotExist(err) {
+			_ = os.Remove(filepath.Join(l.pending, l.owner))
 			_ = os.Remove(l.pending)
 		}
 	}
