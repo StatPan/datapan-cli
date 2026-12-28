@@ -3950,13 +3950,21 @@ func commitRegistryInstall(registryPath string, registryData []byte, releaseDir 
 			return rollbackRegistryInstallTargets(targets, fmt.Errorf("inspect %s: %w", target.Target, err))
 		}
 	}
-	if err := owner.journal(defaultRegistryInstallTransactionPath, targets); err != nil {
-		return rollbackRegistryInstallTargets(targets, fmt.Errorf("write install transaction: %w", err))
+	// The reservation spans journal publication, every rollback attempt and
+	// journal removal. Its local cleanup intent survives a crash at either edge.
+	journalOwner := owner
+	if journalOwner == "" {
+		journalOwner, err = startStageOwner()
+		if err != nil {
+			return rollbackRegistryInstallTargets(targets, err)
+		}
+		defer journalOwner.finish()
 	}
-	// Never publish a reservation without a recoverable journal. Until it
-	// exists no target has moved, and the live output lock excludes other writers.
-	if err := lock.output.reserve(); err != nil {
-		return rollbackRegistryInstallWithJournal(targets, fmt.Errorf("reserve Registry output: %w", err))
+	if err := lock.output.reserve(journalOwner); err != nil {
+		return rollbackRegistryInstallTargets(targets, fmt.Errorf("reserve Registry output: %w", err))
+	}
+	if err := journalOwner.journal(defaultRegistryInstallTransactionPath, targets); err != nil {
+		return rollbackRegistryInstallTargets(targets, fmt.Errorf("write install transaction: %w", err))
 	}
 	for _, target := range targets {
 		if target.HadTarget {
@@ -4040,7 +4048,9 @@ func (owner stageOwner) journal(path string, targets []*registryInstallTarget) e
 
 func recoverRegistryInstallTransaction(path string) (bool, error) {
 	if _, err := os.Lstat(path); os.IsNotExist(err) {
-		return false, nil
+		if _, err := os.Lstat(reservationIntent); os.IsNotExist(err) {
+			return false, nil
+		}
 	} else if err != nil {
 		return false, err
 	}
@@ -4055,7 +4065,7 @@ func recoverRegistryInstallTransaction(path string) (bool, error) {
 func recoverRegistryLocked(lock *os.File, path string) (bool, error) {
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
-		return false, nil
+		return false, clearRegistryIntent(nil)
 	}
 	if err != nil {
 		return false, err
@@ -4230,23 +4240,6 @@ func (owner stageOwner) directory(target string, files map[string][]byte) (regis
 		return registryInstallTarget{}, err
 	}
 	return registryInstallTarget{Target: target, Staged: staged}, nil
-}
-
-func registryInstallBackupPath(target string) (string, error) {
-	parent := filepath.Dir(filepath.Clean(target))
-	file, err := os.CreateTemp(parent, "."+filepath.Base(target)+".backup-*")
-	if err != nil {
-		return "", err
-	}
-	path := file.Name()
-	if err := file.Close(); err != nil {
-		_ = os.Remove(path)
-		return "", err
-	}
-	if err := os.Remove(path); err != nil {
-		return "", err
-	}
-	return path, nil
 }
 
 func rollbackRegistryInstallTargets(targets []*registryInstallTarget, cause error) error {

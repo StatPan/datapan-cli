@@ -155,7 +155,7 @@ func acquireOutputLock(path string) (*registryOutputLock, error) {
 	if err != nil {
 		return nil, err
 	}
-	l := &registryOutputLock{file: f, pending: base + ".pending", journal: journal, owner: fmt.Sprintf("owner-%x", sha256.Sum256([]byte(journal)))}
+	l := &registryOutputLock{file: f, pending: base + ".pending", journal: journal, owner: reservationOwner(journal)}
 	if err := l.checkPending(); err != nil {
 		f.Close()
 		return nil, err
@@ -190,13 +190,19 @@ func (l *registryOutputLock) checkPending() error {
 	return nil
 }
 
-func (l *registryOutputLock) reserve() error {
+func (l *registryOutputLock) reserve(owner stageOwner) error {
 	if l.reserved {
 		return nil
 	}
-	if info, err := os.Lstat(l.journal); err != nil || !info.Mode().IsRegular() {
-		return fmt.Errorf("Registry reservation requires an install journal")
+	staged, err := owner.file(defaultRegistryInstallTransactionPath, []byte(l.pending), 0600)
+	if err != nil {
+		return err
 	}
+	defer os.Remove(staged.Staged)
+	if err := os.Rename(staged.Staged, reservationIntent); err != nil {
+		return err
+	}
+	syncParentDirectory(reservationIntent)
 	if err := os.Mkdir(l.pending, 0700); err != nil && !os.IsExist(err) {
 		return err
 	}
@@ -213,8 +219,7 @@ func (l *registryOutputLock) reserve() error {
 func (l *registryOutputLock) Close() {
 	if l.reserved {
 		if _, err := os.Lstat(l.journal); os.IsNotExist(err) {
-			_ = os.Remove(filepath.Join(l.pending, l.owner))
-			_ = os.Remove(l.pending)
+			_ = clearRegistryIntent(l)
 		}
 	}
 	l.file.Close()
@@ -369,6 +374,9 @@ func checkRegistryRoutes(root os.FileInfo, pending ...string) error {
 			if destinations[path] && strings.EqualFold(name, filepath.Dir(defaultRegistryPath)) {
 				return fmt.Errorf("Registry output cannot replace the installation directory")
 			}
+			if transactionScratchName.MatchString(strings.TrimRight(name, ". ")) {
+				return fmt.Errorf("reserved Registry staging path: %s", path)
+			}
 			if strings.HasPrefix(strings.ToLower(name), outputLockPrefix) {
 				return fmt.Errorf("reserved Registry writer path: %s", path)
 			}
@@ -491,4 +499,85 @@ func collectRegistryStages() error {
 		o.finish()
 	}
 	return nil
+}
+
+const reservationIntent = ".datapan/" + outputLockPrefix + "intent"
+
+var pendingName = regexp.MustCompile(`^\.datapan-write-v1-[a-f0-9]{64}\.pending$`)
+var transactionScratchName = regexp.MustCompile(`(?i)^\..+\.(stage|backup)-(v1-[a-z2-7]{26}|[0-9]+)$`)
+
+func reservationOwner(journal string) string {
+	return fmt.Sprintf("owner-%x", sha256.Sum256([]byte(journal)))
+}
+
+// The local intent outlives the shared reservation on both sides of the
+// rollback journal. Without a journal only the marker may be removed; never
+// infer a rollback from an intent alone. Hold the originating project lock.
+func clearRegistryIntent(held *registryOutputLock) error {
+	info, err := os.Lstat(reservationIntent)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() > 65536 {
+		return fmt.Errorf("invalid Registry reservation intent")
+	}
+	data, err := os.ReadFile(reservationIntent)
+	if err != nil {
+		return err
+	}
+	pending := string(data)
+	journal, err := registryDestination(defaultRegistryInstallTransactionPath)
+	if err != nil {
+		return err
+	}
+	if !filepath.IsAbs(pending) || filepath.Clean(pending) != pending || !pendingName.MatchString(filepath.Base(pending)) {
+		return fmt.Errorf("invalid Registry reservation path")
+	}
+	marker := filepath.Join(pending, reservationOwner(journal))
+	if info, err := os.Lstat(pending); err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("invalid Registry reservation directory")
+		}
+		if held == nil {
+			// Rejoin the per-output lock before touching the shared container.
+			f, err := openRegistryLock(strings.TrimSuffix(pending, ".pending") + ".lock")
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+		} else if held.pending != pending {
+			return fmt.Errorf("Registry reservation mismatch")
+		}
+		if info, err := os.Lstat(marker); err == nil {
+			if !info.IsDir() {
+				return fmt.Errorf("invalid Registry reservation marker")
+			}
+			if err := os.Remove(marker); err != nil {
+				return err
+			}
+			syncParentDirectory(marker)
+			_ = os.Remove(pending) // only an empty container
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.Remove(reservationIntent); err != nil {
+		return err
+	}
+	syncParentDirectory(reservationIntent)
+	return nil
+}
+
+// Generate a collision-resistant sibling without leaving a placeholder on crash.
+func registryInstallBackupPath(target string) (string, error) {
+	path := filepath.Join(filepath.Dir(target), "."+filepath.Base(target)+".backup-v1-"+rand.Text())
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		return "", fmt.Errorf("unavailable Registry backup path: %s", path)
+	}
+	return path, nil
 }

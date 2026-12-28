@@ -599,14 +599,18 @@ func TestRegistryReservationBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if held.output.reserve() == nil || pathExists(held.output.pending) {
-		t.Fatal("reservation before journal")
-	}
-	// Simulate interruption after creating the container but before the owner.
-	if err := os.Mkdir(held.output.pending, 0700); err != nil {
+	if err := held.output.reserve(""); err != nil {
 		t.Fatal(err)
 	}
-	held.Close()
+	// Simulate process death before journal publication or after its removal.
+	held.output.file.Close()
+	held.project.Close()
+	t.Chdir(second)
+	if other, err := beginRegistryWrite(target); err == nil {
+		other.Close()
+		t.Fatal("entered before cleanup")
+	}
+	t.Chdir(first)
 	if err := installRegistrySample("next"); err != nil {
 		t.Fatal(err)
 	}
@@ -658,5 +662,24 @@ func TestRegistryDefaultDraft(t *testing.T) {
 	}
 	if code := draft(); code != exitOK || !pathExists(defaultReleaseManifestPath) {
 		t.Fatalf("default draft: %d", code)
+	}
+}
+
+func TestRegistryBackupNamespace(t *testing.T) {
+	t.Chdir(t.TempDir())
+	backup, err := registryInstallBackupPath("shared.json")
+	if err != nil || pathExists(backup) {
+		t.Fatalf("backup placeholder: %v", err)
+	}
+	if err := os.WriteFile(backup, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{backup, filepath.Join(".release.backup-1234", "nested.json"), ".custom.stage-12345"} {
+		if code, _ := runRegistryMutation("catalog", "import", "data-go-kr", "--output", target, "--pages", "1", "--per-page", "1"); code == exitOK {
+			t.Fatalf("accepted %s", target)
+		}
+	}
+	if data, err := os.ReadFile(backup); err != nil || string(data) != "old" {
+		t.Fatal("backup overwritten")
 	}
 }
