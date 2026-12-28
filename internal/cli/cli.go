@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/csv"
 	"encoding/hex"
@@ -1538,6 +1539,14 @@ func (a app) catalogUpdate(args []string, jsonOut bool) int {
 		}
 		return a.fail(exitAuth, "missing data.go.kr API key; set one of: %s\ndocs: %s", strings.Join(datago.KeyEnvNames, ", "), docsURL)
 	}
+	var lock *registryWrite
+	if apply {
+		lock, err = beginStandaloneWrite(registryPath)
+		if err != nil {
+			return a.catalogWriteFailure(jsonOut, err)
+		}
+		defer lock.Close()
+	}
 	oldReg, oldExists, err := loadRegistryOrEmpty(registryPath)
 	if err != nil {
 		return a.catalogDiffFailure(jsonOut, "existing", registryPath, err)
@@ -1605,12 +1614,13 @@ func (a app) catalogUpdate(args []string, jsonOut bool) int {
 	if apply {
 		if oldExists && backup {
 			backupPath = registryPath + ".bak." + time.Now().UTC().Format("20060102T150405Z")
-			if err := copyFile(registryPath, backupPath); err != nil {
-				return a.catalogUpdateWriteFailure(jsonOut, err)
+			backupPath, err = backupRegistrySnapshot(lock.project, registryPath, backupPath)
+			if err != nil {
+				return a.catalogWriteFailure(jsonOut, err)
 			}
 		}
-		if err := writeRegistryAtomic(registryPath, specs); err != nil {
-			return a.catalogUpdateWriteFailure(jsonOut, err)
+		if err := writeRegistryAtomicLocked(registryPath, specs); err != nil {
+			return a.catalogWriteFailure(jsonOut, err)
 		}
 		applied = true
 	}
@@ -1679,6 +1689,17 @@ func (a app) catalogEnrich(args []string, jsonOut bool) int {
 	if jsonOut && output == "-" {
 		return a.fail(exitUsage, "use --output PATH with --json; --output - writes the registry JSON to stdout")
 	}
+	// Keep the source snapshot stable through enrichment and replacement.
+	if output == "" {
+		output = defaultRegistryPath
+	}
+	if output != "-" {
+		lock, err := beginStandaloneWrite(output)
+		if err != nil {
+			return a.catalogWriteFailure(jsonOut, err)
+		}
+		defer lock.Close()
+	}
 	reg, err := datago.LoadRegistry(registryPath)
 	if err != nil {
 		if jsonOut {
@@ -1710,18 +1731,13 @@ func (a app) catalogEnrich(args []string, jsonOut bool) int {
 		return a.fail(exitRequest, "%v", err)
 	}
 	specs := enriched.Specs()
-	if err := writeRegistryOutput(output, specs, a.stdout); err != nil {
-		if jsonOut {
-			if code := a.writeJSON(map[string]any{
-				"ok":      false,
-				"error":   "request_failed",
-				"message": err.Error(),
-			}); code != exitOK {
-				return code
-			}
-			return exitRequest
-		}
-		return a.fail(exitRequest, "%v", err)
+	if output == "-" {
+		err = datago.EncodeRegistry(a.stdout, specs)
+	} else {
+		err = writeRegistryAtomicLocked(output, specs)
+	}
+	if err != nil {
+		return a.catalogWriteFailure(jsonOut, err)
 	}
 	payload := map[string]any{
 		"ok":                     true,
@@ -1744,7 +1760,7 @@ func (a app) catalogEnrich(args []string, jsonOut bool) int {
 	return exitOK
 }
 
-func (a app) catalogUpdateWriteFailure(jsonOut bool, err error) int {
+func (a app) catalogWriteFailure(jsonOut bool, err error) int {
 	if jsonOut {
 		if code := a.writeJSON(map[string]any{
 			"ok":      false,
@@ -3884,16 +3900,32 @@ type registryInstallTransactionTarget struct {
 }
 
 func commitRegistryInstall(registryPath string, registryData []byte, releaseDir string, releaseFiles map[string][]byte, provenancePath string, provenanceData []byte) error {
-	registryTarget, err := stageRegistryInstallFile(registryPath, registryData, 0o600)
+	lock, err := beginRegistryWrite(registryPath)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	var owner stageOwner
+	if sameFilePath(registryPath, defaultRegistryPath) && sameFilePath(releaseDir, defaultReleaseDir) && sameFilePath(provenancePath, defaultRegistryInstallProvenancePath) {
+		if err := collectRegistryStages(); err != nil {
+			return err
+		}
+		owner, err = startStageOwner()
+		if err != nil {
+			return err
+		}
+		defer owner.finish()
+	}
+	registryTarget, err := owner.file(registryPath, registryData, 0o600)
 	if err != nil {
 		return fmt.Errorf("stage registry: %w", err)
 	}
-	releaseTarget, err := stageRegistryInstallDirectory(releaseDir, releaseFiles)
+	releaseTarget, err := owner.directory(releaseDir, releaseFiles)
 	if err != nil {
 		_ = os.Remove(registryTarget.Staged)
 		return fmt.Errorf("stage release evidence: %w", err)
 	}
-	provenanceTarget, err := stageRegistryInstallFile(provenancePath, provenanceData, 0o600)
+	provenanceTarget, err := owner.file(provenancePath, provenanceData, 0o600)
 	if err != nil {
 		_ = os.Remove(registryTarget.Staged)
 		_ = os.RemoveAll(releaseTarget.Staged)
@@ -3909,7 +3941,10 @@ func commitRegistryInstall(registryPath string, registryData []byte, releaseDir 
 	}()
 
 	for _, target := range targets {
-		if _, err := os.Lstat(target.Target); err == nil {
+		if info, err := os.Lstat(target.Target); err == nil {
+			if target == &registryTarget && !info.Mode().IsRegular() {
+				return rollbackRegistryInstallTargets(targets, fmt.Errorf("Registry output must be a regular file"))
+			}
 			backup, err := registryInstallBackupPath(target.Target)
 			if err != nil {
 				return rollbackRegistryInstallTargets(targets, fmt.Errorf("reserve backup for %s: %w", target.Target, err))
@@ -3920,7 +3955,20 @@ func commitRegistryInstall(registryPath string, registryData []byte, releaseDir 
 			return rollbackRegistryInstallTargets(targets, fmt.Errorf("inspect %s: %w", target.Target, err))
 		}
 	}
-	if err := writeRegistryInstallTransaction(defaultRegistryInstallTransactionPath, targets); err != nil {
+	// The reservation spans journal publication, every rollback attempt and
+	// journal removal. Its local cleanup intent survives a crash at either edge.
+	journalOwner := owner
+	if journalOwner == "" {
+		journalOwner, err = startStageOwner()
+		if err != nil {
+			return rollbackRegistryInstallTargets(targets, err)
+		}
+		defer journalOwner.finish()
+	}
+	if err := lock.output.reserve(journalOwner); err != nil {
+		return rollbackRegistryInstallTargets(targets, fmt.Errorf("reserve Registry output: %w", err))
+	}
+	if err := journalOwner.journal(defaultRegistryInstallTransactionPath, targets); err != nil {
 		return rollbackRegistryInstallTargets(targets, fmt.Errorf("write install transaction: %w", err))
 	}
 	for _, target := range targets {
@@ -3973,6 +4021,10 @@ func rollbackRegistryInstallWithJournal(targets []*registryInstallTarget, cause 
 }
 
 func writeRegistryInstallTransaction(path string, targets []*registryInstallTarget) error {
+	return stageOwner("").journal(path, targets)
+}
+
+func (owner stageOwner) journal(path string, targets []*registryInstallTarget) error {
 	transaction := registryInstallTransaction{
 		SchemaVersion: "datapan.registry-install-transaction.v1",
 		CreatedAt:     time.Now().UTC().Format(time.RFC3339Nano),
@@ -3987,7 +4039,7 @@ func writeRegistryInstallTransaction(path string, targets []*registryInstallTarg
 	if err != nil {
 		return err
 	}
-	staged, err := stageRegistryInstallFile(path, data, 0o600)
+	staged, err := owner.file(path, data, 0o600)
 	if err != nil {
 		return err
 	}
@@ -4000,10 +4052,33 @@ func writeRegistryInstallTransaction(path string, targets []*registryInstallTarg
 }
 
 func recoverRegistryInstallTransaction(path string) (bool, error) {
-	data, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return false, nil
+	if _, err := os.Lstat(path); os.IsNotExist(err) {
+		if _, err := os.Lstat(reservationIntent); os.IsNotExist(err) {
+			return false, nil
+		}
+	} else if err != nil {
+		return false, err
 	}
+	lock, err := lockRegistryInstall()
+	if err != nil {
+		return false, err
+	}
+	defer lock.Close()
+	return recoverRegistryLocked(lock, path)
+}
+
+func recoverRegistryLocked(lock *os.File, path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return false, clearRegistryIntent(nil)
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("Registry install journal must be a regular file")
+	}
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return false, err
 	}
@@ -4025,6 +4100,21 @@ func recoverRegistryInstallTransaction(path string) (bool, error) {
 			return false, err
 		}
 	}
+	// A legacy custom Registry target may predate the reserved lock path.
+	// Reject conflicts before restoring even the first backup.
+	registry := transaction.Targets[1]
+	// Legacy installs accepted non-regular entries. Leave them untouched
+	// only if rollback will not replace the original entry.
+	_, backupErr := os.Lstat(registry.Backup)
+	if registry.HadTarget && backupErr != nil && !os.IsNotExist(backupErr) {
+		return false, backupErr
+	}
+	preserveExisting := registry.HadTarget && os.IsNotExist(backupErr)
+	output, err := lockRegistryEntry(lock, registry.Target, preserveExisting)
+	if err != nil {
+		return false, err
+	}
+	defer output.Close()
 	var recoveryErrors []string
 	for idx := len(transaction.Targets) - 1; idx >= 0; idx-- {
 		target := transaction.Targets[idx]
@@ -4096,11 +4186,21 @@ func syncParentDirectory(path string) {
 }
 
 func stageRegistryInstallFile(target string, data []byte, mode os.FileMode) (registryInstallTarget, error) {
+	return stageOwner("").file(target, data, mode)
+}
+
+func (owner stageOwner) file(target string, data []byte, mode os.FileMode) (registryInstallTarget, error) {
 	dir := filepath.Dir(filepath.Clean(target))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return registryInstallTarget{}, err
 	}
-	file, err := os.CreateTemp(dir, "."+filepath.Base(target)+".stage-*")
+	var file *os.File
+	var err error
+	if owner == "" {
+		file, err = os.CreateTemp(dir, "."+filepath.Base(target)+".stage-*")
+	} else {
+		file, err = os.OpenFile(owner.path(target), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	}
 	if err != nil {
 		return registryInstallTarget{}, err
 	}
@@ -4129,11 +4229,22 @@ func stageRegistryInstallFile(target string, data []byte, mode os.FileMode) (reg
 }
 
 func stageRegistryInstallDirectory(target string, files map[string][]byte) (registryInstallTarget, error) {
+	return stageOwner("").directory(target, files)
+}
+
+func (owner stageOwner) directory(target string, files map[string][]byte) (registryInstallTarget, error) {
 	parent := filepath.Dir(filepath.Clean(target))
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return registryInstallTarget{}, err
 	}
-	staged, err := os.MkdirTemp(parent, "."+filepath.Base(target)+".stage-*")
+	var staged string
+	var err error
+	if owner == "" {
+		staged, err = os.MkdirTemp(parent, "."+filepath.Base(target)+".stage-*")
+	} else {
+		staged = owner.path(target)
+		err = os.Mkdir(staged, 0700)
+	}
 	if err != nil {
 		return registryInstallTarget{}, err
 	}
@@ -4142,23 +4253,6 @@ func stageRegistryInstallDirectory(target string, files map[string][]byte) (regi
 		return registryInstallTarget{}, err
 	}
 	return registryInstallTarget{Target: target, Staged: staged}, nil
-}
-
-func registryInstallBackupPath(target string) (string, error) {
-	parent := filepath.Dir(filepath.Clean(target))
-	file, err := os.CreateTemp(parent, "."+filepath.Base(target)+".backup-*")
-	if err != nil {
-		return "", err
-	}
-	path := file.Name()
-	if err := file.Close(); err != nil {
-		_ = os.Remove(path)
-		return "", err
-	}
-	if err := os.Remove(path); err != nil {
-		return "", err
-	}
-	return path, nil
 }
 
 func rollbackRegistryInstallTargets(targets []*registryInstallTarget, cause error) error {
@@ -7177,11 +7271,16 @@ func (a app) catalogReleaseDraft(args []string, jsonOut bool) int {
 	if registryPath == "" || len(args) != 0 {
 		return a.fail(exitUsage, "usage: datapan catalog release draft --registry PATH [--previous-registry PATH] [--output-dir DIR] [--verification PATH] [--provider-limit N] [--json]")
 	}
-	reg, err := datago.LoadRegistry(registryPath)
+	// A release draft owns its default evidence tree, unlike a standalone
+	// Registry writer. Serialize the entire draft before creating any files.
+	project, err := lockRecoveredProject(!sameFilePath(outputDir, defaultReleaseDir))
 	if err != nil {
-		return a.catalogDiffFailure(jsonOut, "registry", registryPath, err)
+		return a.releaseFailure(jsonOut, err)
 	}
-	return a.writeReleaseDraft(reg, registryPath, previousRegistryPath, outputDir, verificationPath, providerLimit, jsonOut)
+	if project != nil {
+		defer project.Close()
+	}
+	return a.writeReleaseDraft(project, registryPath, previousRegistryPath, outputDir, verificationPath, providerLimit, jsonOut)
 }
 
 func (a app) catalogReleaseVerify(args []string, jsonOut bool) int {
@@ -7314,13 +7413,49 @@ func (a app) catalogReleaseReadiness(args []string, jsonOut bool) int {
 	return exitOK
 }
 
-func (a app) writeReleaseDraft(reg datago.Registry, registryPath, previousRegistryPath, outputDir, verificationPath string, providerLimit int, jsonOut bool) int {
+func (a app) writeReleaseDraft(project *os.File, registryPath, previousRegistryPath, outputDir, verificationPath string, providerLimit int, jsonOut bool) int {
 	generatedAt := time.Now().UTC().Format(time.RFC3339)
-	paths := releaseDraftPaths(outputDir)
-	for _, dir := range []string{paths.SchemaDir, paths.DataDir, paths.ReportsDir, paths.ProvenanceDir} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+	if sameFilePath(outputDir, defaultReleaseDir) {
+		// Lexical equality alone can redirect link/../release into installed evidence.
+		requested, err := registryDestination(joinPath(outputDir, "manifest.json"))
+		if err != nil {
 			return a.releaseFailure(jsonOut, err)
 		}
+		expected, err := registryDestination(defaultReleaseManifestPath)
+		if err != nil {
+			return a.releaseFailure(jsonOut, err)
+		}
+		if requested != expected {
+			return a.releaseFailure(jsonOut, fmt.Errorf("ambiguous release draft directory: %s", outputDir))
+		}
+		outputDir = defaultReleaseDir
+	}
+	paths := releaseDraftPaths(outputDir)
+	// Preflight every possible artifact, not just the Registry. Each missing
+	// ancestor (including reports/data-go-kr) can be a reserved file in a
+	// different project. No draft files are written until all locks are held.
+	artifacts := releaseManifestArtifacts(paths, true, true, true)
+	artifacts = append(artifacts, releaseManifestArtifact{Path: "manifest.json"})
+	for _, artifact := range artifacts {
+		target := joinPath(outputDir, artifact.Path)
+		if outputDir == defaultReleaseDir {
+			// The project lock already protects the entire reserved release tree.
+			if err := checkDefaultDraftTarget(target); err != nil {
+				return a.releaseFailure(jsonOut, err)
+			}
+			continue
+		}
+		output, err := lockRegistryOutput(project, target)
+		if err != nil {
+			return a.releaseFailure(jsonOut, err)
+		}
+		defer output.Close()
+	}
+	// The input can be the shared draft Registry itself. Take the snapshot
+	// only after acquiring every destination lock, even across projects.
+	reg, err := datago.LoadRegistry(registryPath)
+	if err != nil {
+		return a.catalogDiffFailure(jsonOut, "registry", registryPath, err)
 	}
 	schemaSources, err := datapanSchemaSources()
 	if err != nil {
@@ -7339,7 +7474,7 @@ func (a app) writeReleaseDraft(reg datago.Registry, registryPath, previousRegist
 		return a.releaseFailure(jsonOut, err)
 	}
 	specs := reg.Specs()
-	if err := writeRegistryAtomic(paths.RegistryPath, specs); err != nil {
+	if err := writeRegistryAtomicLocked(paths.RegistryPath, specs); err != nil {
 		return a.releaseFailure(jsonOut, err)
 	}
 	providerRegistry, err := providers.DefaultRegistry()
@@ -14861,30 +14996,58 @@ func writeRegistryOutput(path string, specs []datago.Spec, stdout io.Writer) err
 	if path == "-" {
 		return datago.EncodeRegistry(stdout, specs)
 	}
-	if path == "" {
-		path = defaultRegistryPath
+	return writeRegistryAtomic(path, specs)
+}
+
+// Keep the traditional timestamp for the first backup in a second. Never
+// truncate an earlier snapshot when a second update lands in the same tick.
+func backupRegistrySnapshot(project *os.File, src, dst string) (string, error) {
+	err := backupRegistryExclusive(project, src, dst)
+	if os.IsExist(err) {
+		dst += "." + rand.Text()
+		err = backupRegistryExclusive(project, src, dst)
 	}
-	if dir := strings.TrimSpace(filepathDir(path)); dir != "" {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
-		}
-	}
-	f, err := os.Create(path)
+	return dst, err
+}
+
+func backupRegistryExclusive(project *os.File, src, dst string) error {
+	lock, err := lockRegistryOutput(project, dst)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	return datago.EncodeRegistry(f, specs)
+	defer lock.Close()
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(dst)
+	}
+	return err
 }
 
 func writeRegistryAtomic(path string, specs []datago.Spec) error {
 	if path == "" {
 		path = defaultRegistryPath
 	}
-	dir := filepathDir(path)
-	if strings.TrimSpace(dir) == "" {
-		dir = "."
+	lock, err := beginStandaloneWrite(path)
+	if err != nil {
+		return err
 	}
+	defer lock.Close()
+	return writeRegistryAtomicLocked(path, specs)
+}
+
+func writeRegistryAtomicLocked(path string, specs []datago.Spec) error {
+	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -14901,15 +15064,8 @@ func writeRegistryAtomic(path string, specs []datago.Spec) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		if removeErr := os.Remove(path); removeErr != nil && !os.IsNotExist(removeErr) {
-			return err
-		}
-		if retryErr := os.Rename(tmpPath, path); retryErr != nil {
-			return retryErr
-		}
-	}
-	return nil
+	// A failed replacement must not unlink the previous Registry.
+	return os.Rename(tmpPath, path)
 }
 
 func copyFile(src, dst string) error {
@@ -14917,7 +15073,7 @@ func copyFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	if dir := strings.TrimSpace(filepathDir(dst)); dir != "" {
+	if dir, _ := filepath.Split(dst); dir != "" {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
@@ -14930,7 +15086,7 @@ func writeOutput(path string, data []byte, stdout io.Writer) error {
 		_, err := stdout.Write(data)
 		return err
 	}
-	if dir := strings.TrimSpace(filepathDir(path)); dir != "" {
+	if dir, _ := filepath.Split(path); dir != "" {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
@@ -15086,8 +15242,12 @@ func hasDatapanSchemaSet(root string) bool {
 }
 
 func joinPath(base, elem string) string {
-	base = strings.TrimRight(base, `/\`)
-	elem = strings.TrimLeft(elem, `/\`)
+	separators := "/"
+	if os.PathSeparator == '\\' {
+		separators = `/\`
+	}
+	base = strings.TrimRight(base, separators)
+	elem = strings.TrimLeft(elem, separators)
 	if base == "" {
 		return elem
 	}
