@@ -218,3 +218,54 @@ func TestLegacyJournalLockConflict(t *testing.T) {
 		}
 	}
 }
+
+func TestCustomRegistryStageCollision(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := installRegistrySample("old"); err != nil {
+		t.Fatal(err)
+	}
+	o, err := startStageOwner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	abandoned := o.path(defaultRegistryPath)
+	if err := os.WriteFile(abandoned, []byte("abandoned"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	release := o.path(defaultReleaseDir)
+	if err := os.Mkdir(release, 0700); err != nil {
+		t.Fatal(err)
+	}
+	custom := func(path string) error {
+		return commitRegistryInstall(path, []byte("custom"), defaultReleaseDir, nil, defaultRegistryInstallProvenancePath, []byte("custom"))
+	}
+	paths := []string{abandoned, o.path(defaultRegistryInstallProvenancePath), o.path(defaultRegistryInstallTransactionPath), filepath.Join(release, "nested", "custom"), o.marker(), filepath.Join(o.marker(), "custom")}
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(release, "alias"); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, filepath.Join("alias", "nested", "custom"))
+	}
+	for _, p := range paths {
+		if err := custom(p); err == nil || !strings.Contains(err.Error(), "reserved Registry staging path") {
+			t.Fatalf("custom install %s: %v", p, err)
+		}
+	}
+	if b, err := os.ReadFile(abandoned); err != nil || string(b) != "abandoned" {
+		t.Fatalf("stage overwritten: %q %v", b, err)
+	}
+	// A similar but non-reserved path is valid and must survive the next GC.
+	safe := abandoned + ".custom"
+	if err := custom(safe); err != nil {
+		t.Fatal(err)
+	}
+	if err := installRegistrySample("next"); err != nil {
+		t.Fatal(err)
+	}
+	if pathExists(abandoned) || pathExists(o.marker()) {
+		t.Fatal("abandoned stage not collected")
+	}
+	if b, err := os.ReadFile(safe); err != nil || string(b) != "custom" {
+		t.Fatalf("custom output lost: %q %v", b, err)
+	}
+}

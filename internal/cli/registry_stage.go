@@ -33,8 +33,11 @@ func lockRegistryInstall() (*os.File, error) {
 	return f, nil
 }
 
-// A custom --registry path must never rename the inode holding our lock.
-func checkRegistryLockTarget(lock *os.File, target string) error {
+// Check both new installations and legacy rollback destinations before writing.
+func checkRegistryOutput(lock *os.File, target string) error {
+	if err := checkRegistryStagePath(target); err != nil {
+		return err
+	}
 	info, err := os.Stat(target)
 	if os.IsNotExist(err) {
 		return nil
@@ -92,6 +95,65 @@ func (o stageOwner) finish() {
 
 var registryStageTargets = [...]string{defaultRegistryPath, defaultReleaseDir, defaultRegistryInstallProvenancePath, defaultRegistryInstallTransactionPath}
 
+// A custom output must not inherit an abandoned transaction's ownership. Check
+// the first component under the install root, including a missing stage or a
+// descendant reached through a symlink to an existing staging directory.
+func checkRegistryStagePath(target string) error {
+	root, err := os.Stat(filepath.Dir(defaultRegistryInstallTransactionPath))
+	if err != nil {
+		return err
+	}
+	path, err := filepath.Abs(target)
+	if err != nil {
+		return err
+	}
+	for {
+		parent := filepath.Dir(path)
+		if parent == path {
+			return nil
+		}
+		resolved, err := filepath.EvalSymlinks(parent)
+		if os.IsNotExist(err) {
+			path = parent
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		info, err := os.Stat(resolved)
+		if err != nil {
+			return err
+		}
+		if os.SameFile(info, root) {
+			if isRegistryStageName(filepath.Base(path)) {
+				return fmt.Errorf("reserved Registry staging path: %s", target)
+			}
+			return nil
+		}
+		path = resolved
+	}
+}
+
+// Reserve only the exact versioned names. Match conservatively on filesystems
+// that fold case or ignore trailing spaces and dots.
+func isRegistryStageName(name string) bool {
+	name = strings.TrimRight(name, ". ")
+	_, token, ok := strings.Cut(strings.ToUpper(name), "-V1-")
+	if !ok || !ownerPattern.MatchString(token) {
+		return false
+	}
+	o := stageOwner(token)
+	if strings.EqualFold(name, filepath.Base(o.marker())) {
+		return true
+	}
+	for _, candidate := range registryStageTargets {
+		if strings.EqualFold(name, filepath.Base(o.path(candidate))) {
+			return true
+		}
+	}
+	return false
+}
+
 // Call only with the install lock held, after recovering the journal. Never infer
 // ownership from age, a PID or a .stage-* suffix. Old installers have no marker.
 func collectRegistryStages() error {
@@ -127,7 +189,6 @@ func collectRegistryStages() error {
 			} else if target != defaultReleaseDir && info.Mode().IsRegular() {
 				err = os.Remove(name)
 			} else {
-
 				continue
 			}
 			if err != nil {
