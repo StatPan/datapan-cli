@@ -939,8 +939,16 @@ registry, and writes it to `PATH` without calling data.go.kr. Hugging Face
 Registry requests are always anonymous because the Dataset is public; the CLI
 does not read `HF_TOKEN` or attach an Authorization header. Use `--url URL`
 to install from an explicit legacy release zip and skip metadata lookup. Use
-`--release-url URL` to point at a compatible Hugging Face Dataset API or legacy
-GitHub Release endpoint. JSON output reports `ok`, `provider`,
+`--release-url URL` to point at a compatible Hugging Face Dataset API or custom
+GitHub Release endpoint. Legacy `StatPan/datapan-registry` GitHub Releases
+(frozen at `v2026.07.15`) are blocked by default with
+`legacy_github_release_blocked`; omit `--release-url` to use canonical Hugging
+Face (`StatPan/datapan-registry`) or pass `--allow-legacy-github-release` only
+when explicitly overriding the guard. Existing `.datapan/registry-install.json`
+provenance pointing to legacy `StatPan/datapan-registry` GitHub Releases or
+`v2026.06.*` / `v2026.07.*` tags is reported as stale (`legacy_github_release_source`) with a
+migration warning in `status` and `doctor` rather than checking the frozen
+GitHub Release. JSON output reports `ok`, `provider`,
 `registry`, `url`, `bytes`, `specs`, `installed`, `release_tag`, `release_url`,
 `pin_mode`, `distribution`, `dataset_id`, `dataset_revision`, `provenance`, and
 `release` when those fields are available. The
