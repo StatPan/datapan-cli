@@ -12,8 +12,19 @@ import (
 
 // The stable lock file must not be unlinked on unlock. OS locks expire on process death.
 func lockRegistryInstall() (*os.File, error) {
+	return lockRegistryProject(false)
+}
+
+func lockRegistryProject(allowAbsent bool) (*os.File, error) {
 	dir := filepath.Dir(defaultRegistryInstallTransactionPath)
 	if err := os.MkdirAll(dir, 0755); err != nil {
+		// Standalone outputs can use destination locks alone from a read-only
+		// cwd without a project. Never bypass a lock or recovery error.
+		if allowAbsent {
+			if _, statErr := os.Lstat(dir); os.IsNotExist(statErr) {
+				return nil, nil
+			}
+		}
 		return nil, err
 	}
 	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
@@ -39,9 +50,9 @@ func openRegistryLock(name string) (*os.File, error) {
 
 // Serialize every Registry mutation with recovery. Hold the returned lock through
 // the last rename, including any backup and rollback steps.
-func lockRecoveredProject() (*os.File, error) {
-	lock, err := lockRegistryInstall()
-	if err != nil {
+func lockRecoveredProject(allowAbsent bool) (*os.File, error) {
+	lock, err := lockRegistryProject(allowAbsent)
+	if err != nil || lock == nil {
 		return nil, err
 	}
 	if _, err := recoverRegistryLocked(lock, defaultRegistryInstallTransactionPath); err != nil {
@@ -52,13 +63,23 @@ func lockRecoveredProject() (*os.File, error) {
 }
 
 func beginRegistryWrite(target string) (*registryWrite, error) {
-	lock, err := lockRecoveredProject()
+	return beginProjectWrite(target, false)
+}
+
+func beginStandaloneWrite(target string) (*registryWrite, error) {
+	return beginProjectWrite(target, true)
+}
+
+func beginProjectWrite(target string, allowAbsent bool) (*registryWrite, error) {
+	lock, err := lockRecoveredProject(allowAbsent)
 	if err != nil {
 		return nil, err
 	}
 	output, err := lockRegistryOutput(lock, target)
 	if err != nil {
-		lock.Close()
+		if lock != nil {
+			lock.Close()
+		}
 		return nil, err
 	}
 	return &registryWrite{lock, output}, nil
@@ -71,7 +92,9 @@ type registryWrite struct {
 
 func (w *registryWrite) Close() {
 	w.output.Close()
-	w.project.Close()
+	if w.project != nil {
+		w.project.Close()
+	}
 }
 
 // A project lock cannot serialize two working directories sharing an output.
@@ -88,8 +111,8 @@ type registryOutputLock struct {
 func lockRegistryOutput(project *os.File, target string) (*registryOutputLock, error) {
 	return lockRegistryEntry(project, target, false)
 }
-func lockRegistryEntry(project *os.File, target string, preserveLink bool) (*registryOutputLock, error) {
-	if err := checkRegistryOutput(project, target, preserveLink); err != nil {
+func lockRegistryEntry(project *os.File, target string, preserveExisting bool) (*registryOutputLock, error) {
+	if err := checkRegistryOutput(project, target, preserveExisting); err != nil {
 		return nil, err
 	}
 	path, err := registryDestination(target)
@@ -105,7 +128,11 @@ func lockRegistryEntry(project *os.File, target string, preserveLink bool) (*reg
 	}
 	// A competing writer may have turned the absent file into a directory
 	// between the initial validation and acquisition of its destination lock.
-	if err := checkRegistryOutput(project, target, preserveLink); err != nil {
+	if project == nil && output.reserved {
+		output.file.Close()
+		return nil, fmt.Errorf("Registry output awaiting recovery")
+	}
+	if err := checkRegistryOutput(project, target, preserveExisting); err != nil {
 		output.file.Close()
 		return nil, err
 	}
@@ -229,8 +256,8 @@ func (l *registryOutputLock) Close() {
 }
 
 // Check both new installations and legacy rollback destinations before writing.
-func checkRegistryOutput(lock *os.File, target string, preserveLink bool) error {
-	if err := checkRegistryStagePath(target); err != nil {
+func checkRegistryOutput(lock *os.File, target string, preserveExisting bool) error {
+	if err := checkRegistryStagePath(target, lock == nil); err != nil {
 		return err
 	}
 	info, err := os.Lstat(target)
@@ -240,11 +267,14 @@ func checkRegistryOutput(lock *os.File, target string, preserveLink bool) error 
 	if err != nil {
 		return err
 	}
-	if preserveLink && info.Mode()&os.ModeSymlink != 0 {
+	if preserveExisting && !info.Mode().IsRegular() {
 		return nil
 	}
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("Registry output must be a regular file")
+	}
+	if lock == nil {
+		return nil
 	}
 	held, err := lock.Stat()
 	if err != nil {
@@ -337,7 +367,7 @@ func registryDestination(target string) (string, error) {
 	}
 }
 
-func checkRegistryStagePath(target string) error {
+func checkRegistryStagePath(target string, standalone bool) error {
 	destination, err := registryDestination(target)
 	if err != nil {
 		return err
@@ -348,8 +378,11 @@ func checkRegistryStagePath(target string) error {
 	if err != nil {
 		return err
 	}
-	root, err := os.Stat(filepath.Dir(defaultRegistryInstallTransactionPath))
-	if err != nil {
+	root, err := os.Lstat(filepath.Dir(defaultRegistryInstallTransactionPath))
+	if standalone && !os.IsNotExist(err) {
+		return fmt.Errorf("cannot verify absent Registry project")
+	}
+	if !standalone && err != nil {
 		return err
 	}
 	// Check both spellings as well as the final location: a symlink inside
@@ -399,7 +432,7 @@ func checkRegistryRoutes(root os.FileInfo, pending ...string) error {
 				return fmt.Errorf("reserved Registry writer path: %s", path)
 			}
 			// A custom Registry can be addressed from a different project.
-			if (err == nil && os.SameFile(info, root)) || strings.EqualFold(filepath.Base(filepath.Clean(parent)), filepath.Dir(defaultRegistryPath)) {
+			if (root != nil && err == nil && os.SameFile(info, root)) || strings.EqualFold(filepath.Base(filepath.Clean(parent)), filepath.Dir(defaultRegistryPath)) {
 				if strings.EqualFold(strings.TrimRight(name, ". "), "registry-install.lock") {
 					return fmt.Errorf("Registry output conflicts with the installation lock")
 				}

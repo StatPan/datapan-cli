@@ -907,3 +907,75 @@ func TestRegistryBackupCollision(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacyJournalDirectory(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := installRegistrySample("old"); err != nil {
+		t.Fatal(err)
+	}
+	const target = "custom.json"
+	if err := os.Mkdir(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	child := filepath.Join(target, "original")
+	if err := os.WriteFile(child, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var targets []*registryInstallTarget
+	for _, name := range []string{defaultReleaseDir, target, defaultRegistryInstallProvenancePath} {
+		prefix := filepath.Join(filepath.Dir(name), "."+filepath.Base(name))
+		targets = append(targets, &registryInstallTarget{Target: name, Staged: prefix + ".stage-1234", Backup: prefix + ".backup-1234", HadTarget: true})
+	}
+	if err := writeRegistryInstallTransaction(defaultRegistryInstallTransactionPath, targets); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(defaultReleaseDir, targets[0].Backup); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := recoverRegistryInstallTransaction(defaultRegistryInstallTransactionPath); err != nil || !ok || pathExists(defaultRegistryInstallTransactionPath) {
+		t.Fatalf("legacy recovery: %t %v", ok, err)
+	}
+	if lock, err := beginRegistryWrite(target); err == nil {
+		lock.Close()
+		t.Fatal("directory writable as file")
+	}
+	for _, name := range []string{child, filepath.Join(defaultReleaseDir, "data")} {
+		if data, err := os.ReadFile(name); err != nil || string(data) != "old" {
+			t.Fatalf("%s: %q %v", name, data, err)
+		}
+	}
+}
+
+func TestRegistryReadOnlyCWD(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires Unix directory permissions")
+	}
+	cwd := t.TempDir()
+	target := filepath.Join(t.TempDir(), "shared.json")
+	t.Chdir(t.TempDir())
+	held, err := beginRegistryWrite(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(cwd)
+	if err := os.Chmod(cwd, 0555); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(cwd, 0700)
+	run := func() (int, string) {
+		return runRegistryMutation("catalog", "import", "data-go-kr", "--output", target, "--pages", "1", "--per-page", "1")
+	}
+	code, msg := run()
+	held.Close()
+	if code == exitOK || !strings.Contains(msg, "cannot lock Registry installation") {
+		t.Errorf("shared lock: %d %s", code, msg)
+	}
+	for range 2 {
+		if code, msg := run(); code != exitOK {
+			t.Fatalf("import: %d %s", code, msg)
+		}
+		if data, err := os.ReadFile(target); err != nil || !strings.Contains(string(data), "999") {
+			t.Fatalf("missing import: %v", err)
+		}
+	}
+}

@@ -1541,7 +1541,7 @@ func (a app) catalogUpdate(args []string, jsonOut bool) int {
 	}
 	var lock *registryWrite
 	if apply {
-		lock, err = beginRegistryWrite(registryPath)
+		lock, err = beginStandaloneWrite(registryPath)
 		if err != nil {
 			return a.catalogWriteFailure(jsonOut, err)
 		}
@@ -1694,7 +1694,7 @@ func (a app) catalogEnrich(args []string, jsonOut bool) int {
 		output = defaultRegistryPath
 	}
 	if output != "-" {
-		lock, err := beginRegistryWrite(output)
+		lock, err := beginStandaloneWrite(output)
 		if err != nil {
 			return a.catalogWriteFailure(jsonOut, err)
 		}
@@ -4103,10 +4103,14 @@ func recoverRegistryLocked(lock *os.File, path string) (bool, error) {
 	// A legacy custom Registry target may predate the reserved lock path.
 	// Reject conflicts before restoring even the first backup.
 	registry := transaction.Targets[1]
-	// Legacy installs could start with a symlink. When no backup has moved,
-	// rollback leaves that entry untouched; never permit it for new writes.
-	preserveLink := registry.HadTarget && !pathExists(registry.Backup)
-	output, err := lockRegistryEntry(lock, registry.Target, preserveLink)
+	// Legacy installs accepted non-regular entries. Leave them untouched
+	// only if rollback will not replace the original entry.
+	_, backupErr := os.Lstat(registry.Backup)
+	if registry.HadTarget && backupErr != nil && !os.IsNotExist(backupErr) {
+		return false, backupErr
+	}
+	preserveExisting := registry.HadTarget && os.IsNotExist(backupErr)
+	output, err := lockRegistryEntry(lock, registry.Target, preserveExisting)
 	if err != nil {
 		return false, err
 	}
@@ -7269,11 +7273,13 @@ func (a app) catalogReleaseDraft(args []string, jsonOut bool) int {
 	}
 	// A release draft owns its default evidence tree, unlike a standalone
 	// Registry writer. Serialize the entire draft before creating any files.
-	project, err := lockRecoveredProject()
+	project, err := lockRecoveredProject(!sameFilePath(outputDir, defaultReleaseDir))
 	if err != nil {
 		return a.releaseFailure(jsonOut, err)
 	}
-	defer project.Close()
+	if project != nil {
+		defer project.Close()
+	}
 	return a.writeReleaseDraft(project, registryPath, previousRegistryPath, outputDir, verificationPath, providerLimit, jsonOut)
 }
 
@@ -15032,7 +15038,7 @@ func writeRegistryAtomic(path string, specs []datago.Spec) error {
 	if path == "" {
 		path = defaultRegistryPath
 	}
-	lock, err := beginRegistryWrite(path)
+	lock, err := beginStandaloneWrite(path)
 	if err != nil {
 		return err
 	}
