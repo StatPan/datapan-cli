@@ -2379,9 +2379,15 @@ func (a app) fetchDatapanRegistryReleaseWithOptions(releaseURL string, allowLega
 		return datapanRegistryRelease{}, err
 	}
 	var payload struct {
-		TagName string `json:"tag_name"`
-		Assets  []struct {
+		TagName    string `json:"tag_name"`
+		URL        string `json:"url"`
+		HTMLURL    string `json:"html_url"`
+		AssetsURL  string `json:"assets_url"`
+		TarballURL string `json:"tarball_url"`
+		ZipballURL string `json:"zipball_url"`
+		Assets     []struct {
 			Name               string `json:"name"`
+			URL                string `json:"url"`
 			BrowserDownloadURL string `json:"browser_download_url"`
 		} `json:"assets"`
 	}
@@ -2394,7 +2400,9 @@ func (a app) fetchDatapanRegistryReleaseWithOptions(releaseURL string, allowLega
 		ResolvedReleaseURL: download.FinalURL,
 		LegacySourceURL:    download.LegacyURL,
 	}
+	metaURLs := []string{payload.URL, payload.HTMLURL, payload.AssetsURL, payload.TarballURL, payload.ZipballURL}
 	for _, asset := range payload.Assets {
+		metaURLs = append(metaURLs, asset.URL, asset.BrowserDownloadURL)
 		name := strings.ToLower(strings.TrimSpace(asset.Name))
 		downloadURL := strings.TrimSpace(asset.BrowserDownloadURL)
 		if strings.HasSuffix(name, datapanRegistryZipAssetSuffix) && downloadURL != "" && out.ZipAssetURL == "" {
@@ -2405,14 +2413,18 @@ func (a app) fetchDatapanRegistryReleaseWithOptions(releaseURL string, allowLega
 		}
 	}
 	isNonStatPanSource := isNonStatPanGitHubReleaseURL(releaseURL) || isNonStatPanGitHubReleaseURL(download.FinalURL)
+	if legacyMetaURL := legacySourceURLFromMetadata(isNonStatPanSource, metaURLs...); legacyMetaURL != "" {
+		out.LegacySourceURL = firstNonEmpty(out.LegacySourceURL, legacyMetaURL)
+	}
 	isLegacyAssetURL := isLegacyDatapanRegistryGitHubReleaseURL
 	if isNonStatPanSource {
 		isLegacyAssetURL = isExplicitStatPanGitHubReleaseURL
 	}
-	if !allowLegacyGitHubRelease && ((isLegacyDatapanRegistryReleaseTag(out.TagName) && !isNonStatPanSource) ||
+	if !allowLegacyGitHubRelease && (out.LegacySourceURL != "" ||
+		(isLegacyDatapanRegistryReleaseTag(out.TagName) && !isNonStatPanSource) ||
 		isLegacyAssetURL(out.ZipAssetURL) ||
 		isLegacyAssetURL(out.ShardsAssetURL)) {
-		return datapanRegistryRelease{}, legacyDatapanRegistryGitHubReleaseError(firstNonEmpty(out.ZipAssetURL, out.TagName, releaseURL))
+		return datapanRegistryRelease{}, legacyDatapanRegistryGitHubReleaseError(firstNonEmpty(out.LegacySourceURL, out.ZipAssetURL, out.TagName, releaseURL))
 	}
 	return out, nil
 }
@@ -2451,15 +2463,23 @@ func (a app) fetchHuggingFaceRegistryRelease(apiURL string, allowLegacyGitHubRel
 	// silent substitution of frozen StatPan/datapan-registry GitHub Releases.
 	if metadata.SHA == "" {
 		var legacy struct {
-			TagName string `json:"tag_name"`
-			Assets  []struct {
-				Name string `json:"name"`
-				URL  string `json:"browser_download_url"`
+			TagName    string `json:"tag_name"`
+			URL        string `json:"url"`
+			HTMLURL    string `json:"html_url"`
+			AssetsURL  string `json:"assets_url"`
+			TarballURL string `json:"tarball_url"`
+			ZipballURL string `json:"zipball_url"`
+			Assets     []struct {
+				Name     string `json:"name"`
+				AssetURL string `json:"url"`
+				URL      string `json:"browser_download_url"`
 			} `json:"assets"`
 		}
 		if json.Unmarshal(data, &legacy) == nil && legacy.TagName != "" {
 			out := datapanRegistryRelease{TagName: legacy.TagName, Distribution: "github_release", LegacySourceURL: download.LegacyURL}
+			metaURLs := []string{legacy.URL, legacy.HTMLURL, legacy.AssetsURL, legacy.TarballURL, legacy.ZipballURL}
 			for _, asset := range legacy.Assets {
+				metaURLs = append(metaURLs, asset.AssetURL, asset.URL)
 				name := strings.ToLower(strings.TrimSpace(asset.Name))
 				if strings.HasSuffix(name, datapanRegistryZipAssetSuffix) && out.ZipAssetURL == "" {
 					out.ZipAssetURL = strings.TrimSpace(asset.URL)
@@ -2468,10 +2488,14 @@ func (a app) fetchHuggingFaceRegistryRelease(apiURL string, allowLegacyGitHubRel
 					out.ShardsAssetURL = strings.TrimSpace(asset.URL)
 				}
 			}
-			if !allowLegacyGitHubRelease && (isLegacyDatapanRegistryReleaseTag(out.TagName) ||
+			if legacyMetaURL := legacySourceURLFromMetadata(false, metaURLs...); legacyMetaURL != "" {
+				out.LegacySourceURL = firstNonEmpty(out.LegacySourceURL, legacyMetaURL)
+			}
+			if !allowLegacyGitHubRelease && (out.LegacySourceURL != "" ||
+				isLegacyDatapanRegistryReleaseTag(out.TagName) ||
 				isLegacyDatapanRegistryGitHubReleaseURL(out.ZipAssetURL) ||
 				isLegacyDatapanRegistryGitHubReleaseURL(out.ShardsAssetURL)) {
-				return datapanRegistryRelease{}, legacyDatapanRegistryGitHubReleaseError(firstNonEmpty(out.ZipAssetURL, out.TagName, apiURL))
+				return datapanRegistryRelease{}, legacyDatapanRegistryGitHubReleaseError(firstNonEmpty(out.LegacySourceURL, out.ZipAssetURL, out.TagName, apiURL))
 			}
 			return out, nil
 		}
@@ -2765,6 +2789,22 @@ func matchGitHubUserContentAsset(u *url.URL, cleanedPath string, predicate func(
 		}
 	}
 	return false
+}
+
+func legacySourceURLFromMetadata(isNonStatPanSource bool, urls ...string) string {
+	for _, raw := range urls {
+		if isExplicitStatPanGitHubReleaseURL(raw) {
+			return sanitizeLegacyReleaseURL(normalizeGitHubReleaseURL(raw))
+		}
+	}
+	if !isNonStatPanSource {
+		for _, raw := range urls {
+			if isLegacyDatapanRegistryGitHubReleaseURL(raw) {
+				return sanitizeLegacyReleaseURL(normalizeGitHubReleaseURL(raw))
+			}
+		}
+	}
+	return ""
 }
 
 func isExplicitStatPanGitHubReleaseURL(raw string) bool {

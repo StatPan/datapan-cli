@@ -1566,3 +1566,92 @@ func TestNonStatPanGitHubReleaseWithDirectCDNSnapshotZipAssetRemainsAllowed(t *t
 		t.Fatalf("non-StatPan GitHub release with direct CDN asset should report current without legacy_source: %#v", rr)
 	}
 }
+
+func TestLegacyMetadataIdentityURLAndHTMLURLBlockedAndOptInPreservesProvenance(t *testing.T) {
+	registry := `[{"id":"314","title":"메타데이터 출처 식별 API","provider":"data.go.kr","priority":"P2","operations":[]}]`
+	zipData := zipBytesForTest(t, datapanRegistryZipRegistryPath, registry)
+
+	makeClient := func(assetDownloaded *bool) HTTPClient {
+		return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.String() {
+			case "https://mirror.example.test/release.json":
+				return &http.Response{
+					StatusCode: 200,
+					Body: io.NopCloser(strings.NewReader(`{
+						"url": "https://api.github.com/repos/StatPan/datapan-registry/releases/123456",
+						"html_url": "https://github.com/StatPan/datapan-registry/releases/tag/vcustom",
+						"tag_name": "vcustom",
+						"assets": [{"name": "custom-mirror.zip", "browser_download_url": "https://mirror.example.test/asset.zip"}]
+					}`)),
+					Header: make(http.Header),
+				}, nil
+			case "https://mirror.example.test/asset.zip":
+				*assetDownloaded = true
+				return &http.Response{
+					StatusCode: 200,
+					Body:       io.NopCloser(bytes.NewReader(zipData)),
+					Header:     make(http.Header),
+				}, nil
+			default:
+				t.Fatalf("unexpected URL: %s", req.URL)
+				return nil, nil
+			}
+		})
+	}
+
+	t.Run("default blocks legacy metadata identity before downloading asset", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		assetDownloaded := false
+		code, stdout, stderr := runTest(
+			[]string{"catalog", "install", "datapan-registry", "--release-url", "https://mirror.example.test/release.json", "--json"},
+			nil,
+			makeClient(&assetDownloaded),
+		)
+		if code != exitRequest || stderr != "" || !strings.Contains(stdout, `"category": "legacy_github_release_blocked"`) {
+			t.Fatalf("expected legacy metadata identity to fail closed: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+		}
+		if assetDownloaded {
+			t.Fatal("asset must not be downloaded when release metadata identifies StatPan/datapan-registry")
+		}
+	})
+
+	t.Run("opt-in emits warning, persists legacy identity in provenance, and status/doctor flag stale", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		assetDownloaded := false
+		code, stdout, stderr := runTest(
+			[]string{"catalog", "install", "datapan-registry", "--release-url", "https://mirror.example.test/release.json", "--allow-legacy-github-release", "--json"},
+			nil,
+			makeClient(&assetDownloaded),
+		)
+		if code != exitOK || stderr != "" || !assetDownloaded || !strings.Contains(stdout, `"legacy_source_warning"`) {
+			t.Fatalf("opt-in install failed: code=%d assetDownloaded=%t stdout=%s stderr=%s", code, assetDownloaded, stdout, stderr)
+		}
+		provenance, err := readRegistryInstallProvenance(defaultRegistryInstallProvenancePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !isExplicitStatPanGitHubReleaseURL(provenance.ReleaseAPIURL) {
+			t.Fatalf("expected legacy metadata URL recorded in provenance.ReleaseAPIURL, got %q", provenance.ReleaseAPIURL)
+		}
+		noNet := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			t.Fatalf("status/doctor must flag legacy metadata provenance without network call: %s", req.URL)
+			return nil, nil
+		})
+		for _, cmd := range []string{"status", "doctor"} {
+			code, out, errOut := runTest([]string{cmd, "--json"}, nil, noNet)
+			if code != exitOK || errOut != "" {
+				t.Fatalf("%s failed: code=%d out=%s err=%s", cmd, code, out, errOut)
+			}
+			var payload struct {
+				RegistryRelease registryReleaseStatus `json:"registry_release"`
+			}
+			if err := json.Unmarshal([]byte(out), &payload); err != nil {
+				t.Fatalf("decode %s JSON: %v", cmd, err)
+			}
+			rr := payload.RegistryRelease
+			if rr.Stale == nil || !*rr.Stale || rr.Current == nil || *rr.Current || !rr.LegacySource || rr.Reason != "legacy_github_release_source" {
+				t.Fatalf("%s failed to flag legacy metadata provenance as stale: %#v", cmd, rr)
+			}
+		}
+	})
+}
