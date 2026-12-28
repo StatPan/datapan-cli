@@ -7269,11 +7269,7 @@ func (a app) catalogReleaseDraft(args []string, jsonOut bool) int {
 		return a.releaseFailure(jsonOut, err)
 	}
 	defer project.Close()
-	reg, err := datago.LoadRegistry(registryPath)
-	if err != nil {
-		return a.catalogDiffFailure(jsonOut, "registry", registryPath, err)
-	}
-	return a.writeReleaseDraft(project, reg, registryPath, previousRegistryPath, outputDir, verificationPath, providerLimit, jsonOut)
+	return a.writeReleaseDraft(project, registryPath, previousRegistryPath, outputDir, verificationPath, providerLimit, jsonOut)
 }
 
 func (a app) catalogReleaseVerify(args []string, jsonOut bool) int {
@@ -7406,7 +7402,7 @@ func (a app) catalogReleaseReadiness(args []string, jsonOut bool) int {
 	return exitOK
 }
 
-func (a app) writeReleaseDraft(project *os.File, reg datago.Registry, registryPath, previousRegistryPath, outputDir, verificationPath string, providerLimit int, jsonOut bool) int {
+func (a app) writeReleaseDraft(project *os.File, registryPath, previousRegistryPath, outputDir, verificationPath string, providerLimit int, jsonOut bool) int {
 	generatedAt := time.Now().UTC().Format(time.RFC3339)
 	if sameFilePath(outputDir, defaultReleaseDir) {
 		// Lexical equality alone can redirect link/../release into installed evidence.
@@ -7443,6 +7439,12 @@ func (a app) writeReleaseDraft(project *os.File, reg datago.Registry, registryPa
 			return a.releaseFailure(jsonOut, err)
 		}
 		defer output.Close()
+	}
+	// The input can be the shared draft Registry itself. Take the snapshot
+	// only after acquiring every destination lock, even across projects.
+	reg, err := datago.LoadRegistry(registryPath)
+	if err != nil {
+		return a.catalogDiffFailure(jsonOut, "registry", registryPath, err)
 	}
 	schemaSources, err := datapanSchemaSources()
 	if err != nil {

@@ -852,3 +852,22 @@ func TestLegacyJournalSymlink(t *testing.T) {
 		t.Fatal("new write permitted a symlink")
 	}
 }
+
+func TestRegistryDraftSnapshot(t *testing.T) {
+	root := t.TempDir()
+	first := t.TempDir()
+	t.Chdir(first)
+	shared := releaseDraftPaths(root).RegistryPath
+	held, err := beginRegistryWrite(shared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	defer t.Chdir(first)
+	t.Chdir(t.TempDir())
+	// A missing input would fail to load if the draft read it before locking.
+	code, out, _ := runTest([]string{"catalog", "release", "draft", "--registry", shared, "--output-dir", root, "--json"}, nil, nil)
+	if code == exitOK || !strings.Contains(out, "cannot lock Registry installation") {
+		t.Fatalf("expected contention before source read: %d %s", code, out)
+	}
+}
