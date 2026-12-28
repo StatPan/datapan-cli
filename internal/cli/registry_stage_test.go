@@ -390,6 +390,14 @@ func TestRegistryEnrichLock(t *testing.T) {
 	if !called || code != exitOK {
 		t.Fatalf("enrich called=%v: %d %s %s", called, code, out, stderr)
 	}
+	if err := installRegistrySample(registry); err != nil {
+		t.Fatal(err)
+	}
+	called = false
+	code, out, stderr = runTest([]string{"catalog", "enrich", "link-details", "--output=", "--json"}, nil, client)
+	if !called || code != exitOK {
+		t.Fatalf("empty output: %d %s %s", code, out, stderr)
+	}
 	if err := installRegistrySample("after"); err != nil {
 		t.Fatal(err)
 	}
@@ -869,5 +877,33 @@ func TestRegistryDraftSnapshot(t *testing.T) {
 	code, out, _ := runTest([]string{"catalog", "release", "draft", "--registry", shared, "--output-dir", root, "--json"}, nil, nil)
 	if code == exitOK || !strings.Contains(out, "cannot lock Registry installation") {
 		t.Fatalf("expected contention before source read: %d %s", code, out)
+	}
+}
+
+func TestRegistryBackupCollision(t *testing.T) {
+	t.Chdir(t.TempDir())
+	lock, err := beginRegistryWrite("source.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	paths := map[string]string{}
+	for _, value := range []string{"first", "second"} {
+		if err := os.WriteFile("source.json", []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+		name, err := backupRegistrySnapshot(lock.project, "source.json", "source.json.bak.20261228T110000Z")
+		if err != nil {
+			t.Fatal(err)
+		}
+		paths[name] = value
+	}
+	if len(paths) != 2 {
+		t.Fatal("backup reused")
+	}
+	for name, want := range paths {
+		if data, err := os.ReadFile(name); err != nil || string(data) != want {
+			t.Fatalf("backup %s: %v", name, err)
+		}
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/csv"
 	"encoding/hex"
@@ -1613,7 +1614,8 @@ func (a app) catalogUpdate(args []string, jsonOut bool) int {
 	if apply {
 		if oldExists && backup {
 			backupPath = registryPath + ".bak." + time.Now().UTC().Format("20060102T150405Z")
-			if err := backupRegistryExclusive(lock.project, registryPath, backupPath); err != nil {
+			backupPath, err = backupRegistrySnapshot(lock.project, registryPath, backupPath)
+			if err != nil {
 				return a.catalogWriteFailure(jsonOut, err)
 			}
 		}
@@ -1688,6 +1690,9 @@ func (a app) catalogEnrich(args []string, jsonOut bool) int {
 		return a.fail(exitUsage, "use --output PATH with --json; --output - writes the registry JSON to stdout")
 	}
 	// Keep the source snapshot stable through enrichment and replacement.
+	if output == "" {
+		output = defaultRegistryPath
+	}
 	if output != "-" {
 		lock, err := beginRegistryWrite(output)
 		if err != nil {
@@ -14986,6 +14991,17 @@ func writeRegistryOutput(path string, specs []datago.Spec, stdout io.Writer) err
 		return datago.EncodeRegistry(stdout, specs)
 	}
 	return writeRegistryAtomic(path, specs)
+}
+
+// Keep the traditional timestamp for the first backup in a second. Never
+// truncate an earlier snapshot when a second update lands in the same tick.
+func backupRegistrySnapshot(project *os.File, src, dst string) (string, error) {
+	err := backupRegistryExclusive(project, src, dst)
+	if os.IsExist(err) {
+		dst += "." + rand.Text()
+		err = backupRegistryExclusive(project, src, dst)
+	}
+	return dst, err
 }
 
 func backupRegistryExclusive(project *os.File, src, dst string) error {
