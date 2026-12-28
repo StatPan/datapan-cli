@@ -1893,6 +1893,7 @@ func (a app) installDatapanRegistry(registryPath, assetURL, releaseURL string, a
 			return datapanRegistryInstall{}, legacyDatapanRegistryGitHubReleaseError(normalizedReleaseURL)
 		}
 		legacySource = true
+		normalizedReleaseURL = sanitizeLegacyReleaseURL(normalizedReleaseURL)
 	}
 	var release datapanRegistryRelease
 	if requestedAssetURL != "" {
@@ -1918,7 +1919,7 @@ func (a app) installDatapanRegistry(registryPath, assetURL, releaseURL string, a
 				normalizedReleaseURL = normalizeGitHubReleaseURL(release.LegacySourceURL)
 			}
 		}
-		if isLegacyDatapanRegistryReleaseTag(release.TagName) ||
+		if (isLegacyDatapanRegistryReleaseTag(release.TagName) && !isNonStatPanGitHubReleaseURL(normalizedReleaseURL)) ||
 			isLegacyDatapanRegistryGitHubReleaseURL(release.ZipAssetURL) ||
 			isLegacyDatapanRegistryGitHubReleaseURL(release.ShardsAssetURL) {
 			if !allowLegacyGitHubRelease {
@@ -2376,7 +2377,7 @@ func (a app) fetchDatapanRegistryReleaseWithOptions(releaseURL string, allowLega
 			out.ShardsAssetURL = asset.BrowserDownloadURL
 		}
 	}
-	if !allowLegacyGitHubRelease && (isLegacyDatapanRegistryReleaseTag(out.TagName) ||
+	if !allowLegacyGitHubRelease && ((isLegacyDatapanRegistryReleaseTag(out.TagName) && !isNonStatPanGitHubReleaseURL(releaseURL)) ||
 		isLegacyDatapanRegistryGitHubReleaseURL(out.ZipAssetURL) ||
 		isLegacyDatapanRegistryGitHubReleaseURL(out.ShardsAssetURL)) {
 		return datapanRegistryRelease{}, legacyDatapanRegistryGitHubReleaseError(firstNonEmpty(out.ZipAssetURL, out.TagName, releaseURL))
@@ -2760,23 +2761,81 @@ func isLegacyDatapanRegistryGitHubReleaseURL(raw string) bool {
 	}
 }
 
+func isNonStatPanGitHubReleaseURL(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || isLegacyDatapanRegistryGitHubReleaseURL(raw) {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
+	cleanedPath := strings.Trim(path.Clean("/"+u.Path), "/")
+	parts := strings.Split(cleanedPath, "/")
+	switch host {
+	case "api.github.com":
+		return len(parts) >= 4 && strings.EqualFold(parts[0], "repos") && strings.EqualFold(parts[3], "releases")
+	case "github.com", "www.github.com":
+		return len(parts) >= 3 && strings.EqualFold(parts[2], "releases")
+	default:
+		return false
+	}
+}
+
+func sanitizeLegacyReleaseURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return raw
+	}
+	u.User = nil
+	u.Fragment = ""
+	host := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
+	switch host {
+	case "objects.githubusercontent.com", "release-assets.githubusercontent.com":
+		safe := url.Values{}
+		for key, values := range u.Query() {
+			switch strings.ToLower(key) {
+			case "response-content-disposition", "filename":
+				for _, value := range values {
+					safe.Add(key, value)
+				}
+			}
+		}
+		u.RawQuery = safe.Encode()
+	default:
+		u.RawQuery = ""
+	}
+	return u.String()
+}
+
 func isLegacyDatapanRegistryReleaseTag(tag string) bool {
 	lower := strings.ToLower(strings.TrimSpace(tag))
 	return strings.HasPrefix(lower, "v2026.07.") || strings.HasPrefix(lower, "v2026.06.")
 }
 
 func isLegacyDatapanRegistryProvenance(p registryInstallProvenance) bool {
-	return isLegacyDatapanRegistryGitHubReleaseURL(p.ReleaseAPIURL) ||
+	if isLegacyDatapanRegistryGitHubReleaseURL(p.ReleaseAPIURL) ||
 		isLegacyDatapanRegistryGitHubReleaseURL(p.AssetURL) ||
-		isLegacyDatapanRegistryGitHubReleaseURL(p.ShardsAssetURL) ||
-		isLegacyDatapanRegistryReleaseTag(p.ReleaseTag)
+		isLegacyDatapanRegistryGitHubReleaseURL(p.ShardsAssetURL) {
+		return true
+	}
+	if isLegacyDatapanRegistryReleaseTag(p.ReleaseTag) && !isNonStatPanGitHubReleaseURL(p.ReleaseAPIURL) {
+		return true
+	}
+	return false
 }
 
 func legacyDatapanRegistryGitHubReleaseError(target string) error {
+	safeTarget := sanitizeLegacyReleaseURL(target)
 	return registryDistributionError{
 		Category: "legacy_github_release_blocked",
 		Action:   "omit --release-url/--url to install the canonical Hugging Face Dataset (StatPan/datapan-registry), or pass --allow-legacy-github-release only if you explicitly require the frozen legacy GitHub Release",
-		Err:      fmt.Errorf("legacy StatPan/datapan-registry GitHub Release %q is blocked by default: %s; omit --release-url/--url to use Hugging Face or pass --allow-legacy-github-release to override", target, legacyDatapanRegistryGitHubReleaseWarning),
+		Err:      fmt.Errorf("legacy StatPan/datapan-registry GitHub Release %q is blocked by default: %s; omit --release-url/--url to use Hugging Face or pass --allow-legacy-github-release to override", safeTarget, legacyDatapanRegistryGitHubReleaseWarning),
 	}
 }
 
@@ -2812,7 +2871,7 @@ func (a app) downloadBytesDetailed(rawURL string, maximumBytes int64, allowLegac
 		if !allowLegacyGitHubRelease {
 			return downloadedBytes{}, legacyDatapanRegistryGitHubReleaseError(rawURL)
 		}
-		legacyURL = rawURL
+		legacyURL = sanitizeLegacyReleaseURL(rawURL)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -2825,7 +2884,7 @@ func (a app) downloadBytesDetailed(rawURL string, maximumBytes int64, allowLegac
 	a.addGitHubAPIHeaders(req)
 	client := registryDownloadHTTPClient(a.http, allowLegacyGitHubRelease, func(target string) {
 		if legacyURL == "" {
-			legacyURL = target
+			legacyURL = sanitizeLegacyReleaseURL(target)
 		}
 	})
 	resp, err := client.Do(req)
@@ -2852,7 +2911,7 @@ func (a app) downloadBytesDetailed(rawURL string, maximumBytes int64, allowLegac
 				return downloadedBytes{}, legacyDatapanRegistryGitHubReleaseError(finalURL)
 			}
 			if legacyURL == "" {
-				legacyURL = finalURL
+				legacyURL = sanitizeLegacyReleaseURL(finalURL)
 			}
 		}
 	}

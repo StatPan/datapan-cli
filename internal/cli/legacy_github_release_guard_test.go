@@ -780,8 +780,8 @@ func TestOptInRedirectToLegacySourcePropagatesWarningAndProvenanceToStatusAndDoc
 		if err != nil {
 			t.Fatal(err)
 		}
-		if provenance.AssetURL != legacyFinal.String() {
-			t.Fatalf("expected redirected legacy asset URL in provenance, got %q", provenance.AssetURL)
+		if provenance.AssetURL != sanitizeLegacyReleaseURL(legacyFinal.String()) {
+			t.Fatalf("expected sanitized redirected legacy asset URL in provenance, got %q", provenance.AssetURL)
 		}
 
 		noNet := roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -970,4 +970,123 @@ func TestOptInRedirectToLegacySourcePropagatesWarningAndProvenanceToStatusAndDoc
 			}
 		}
 	})
+}
+
+func TestSignedLegacyRedirectURLCredentialsRedactedInErrorsAndProvenance(t *testing.T) {
+	registry := `[{"id":"304","title":"서명 URL 리다이렉트 API","provider":"data.go.kr","priority":"P2","operations":[]}]`
+	zipData := zipBytesForTest(t, datapanRegistryZipRegistryPath, registry)
+	const secretSig = "SUPER_SECRET_PRESIGNED_SIGNATURE_TOKEN_98765"
+	signedLegacyURL := "https://objects.githubusercontent.com/github-production-release-asset-2e65be/123/456?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=" + secretSig + "&X-Amz-Security-Token=SECRET_SESSION&response-content-disposition=attachment%3B%20filename%3Ddatapan-registry-v2026.07.15.zip"
+	parsedSigned, err := url.Parse(signedLegacyURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeClient := func() HTTPClient {
+		return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			finalReq := req.Clone(req.Context())
+			finalReq.URL = parsedSigned
+			return &http.Response{
+				StatusCode: 200,
+				Body:       io.NopCloser(bytes.NewReader(zipData)),
+				Header:     make(http.Header),
+				Request:    finalReq,
+			}, nil
+		})
+	}
+
+	t.Run("blocked error redacts presigned query credentials", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		code, stdout, stderr := runTest(
+			[]string{"catalog", "install", "datapan-registry", "--url", "https://mirror.example.test/download.zip", "--json"},
+			nil,
+			makeClient(),
+		)
+		if code != exitRequest || stderr != "" || !strings.Contains(stdout, `"category": "legacy_github_release_blocked"`) {
+			t.Fatalf("expected legacy_github_release_blocked: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+		}
+		if strings.Contains(stdout, secretSig) || strings.Contains(stdout, "SECRET_SESSION") || strings.Contains(stdout, "X-Amz-Signature") {
+			t.Fatalf("blocked error leaked signed URL query credentials: %s", stdout)
+		}
+	})
+
+	t.Run("opt-in provenance redacts presigned query credentials while remaining legacy-detectable", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		code, stdout, stderr := runTest(
+			[]string{"catalog", "install", "datapan-registry", "--url", "https://mirror.example.test/download.zip", "--allow-legacy-github-release", "--json"},
+			nil,
+			makeClient(),
+		)
+		if code != exitOK || stderr != "" {
+			t.Fatalf("opt-in install failed: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+		}
+		if strings.Contains(stdout, secretSig) || strings.Contains(stdout, "SECRET_SESSION") || strings.Contains(stdout, "X-Amz-Signature") {
+			t.Fatalf("opt-in JSON output leaked signed URL query credentials: %s", stdout)
+		}
+		rawProv, err := os.ReadFile(defaultRegistryInstallProvenancePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(rawProv), secretSig) || strings.Contains(string(rawProv), "SECRET_SESSION") || strings.Contains(string(rawProv), "X-Amz-Signature") {
+			t.Fatalf("provenance file leaked signed URL query credentials: %s", string(rawProv))
+		}
+		provenance, err := readRegistryInstallProvenance(defaultRegistryInstallProvenancePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !isLegacyDatapanRegistryProvenance(provenance) {
+			t.Fatalf("sanitized provenance must remain recognized as legacy: %#v", provenance)
+		}
+	})
+}
+
+func TestNonStatPanCustomGitHubReleaseWithDatedV202607TagRemainsAllowed(t *testing.T) {
+	t.Chdir(t.TempDir())
+	registry := `[{"id":"305","title":"외부 저장소 날짜 태그 API","provider":"data.go.kr","priority":"P2","operations":[]}]`
+	zipData := zipBytesForTest(t, datapanRegistryZipRegistryPath, registry)
+	client := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case "https://api.github.com/repos/example-org/custom-registry/releases/tags/v2026.07.01",
+			"https://api.github.com/repos/example-org/custom-registry/releases/latest":
+			return &http.Response{
+				StatusCode: 200,
+				Body: io.NopCloser(strings.NewReader(`{
+					"tag_name": "v2026.07.01",
+					"assets": [{"name": "custom-registry-v2026.07.01.zip", "browser_download_url": "https://example.test/custom-20260701.zip"}]
+				}`)),
+				Header: make(http.Header),
+			}, nil
+		case "https://example.test/custom-20260701.zip":
+			return &http.Response{
+				StatusCode: 200,
+				Body:       io.NopCloser(bytes.NewReader(zipData)),
+				Header:     make(http.Header),
+			}, nil
+		default:
+			t.Fatalf("unexpected URL: %s", req.URL)
+			return nil, nil
+		}
+	})
+	code, stdout, stderr := runTest(
+		[]string{"catalog", "install", "datapan-registry", "--release-url", "https://github.com/example-org/custom-registry/releases/tag/v2026.07.01", "--json"},
+		nil,
+		client,
+	)
+	if code != exitOK || stderr != "" || strings.Contains(stdout, "legacy_source_warning") {
+		t.Fatalf("non-StatPan custom GitHub release tagged v2026.07.01 should succeed without warning: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	code, statusOut, statusErr := runTest([]string{"status", "--json"}, nil, client)
+	if code != exitOK || statusErr != "" {
+		t.Fatalf("status failed for non-StatPan v2026.07.01 release: code=%d stdout=%s stderr=%s", code, statusOut, statusErr)
+	}
+	var payload struct {
+		RegistryRelease registryReleaseStatus `json:"registry_release"`
+	}
+	if err := json.Unmarshal([]byte(statusOut), &payload); err != nil {
+		t.Fatalf("decode status JSON: %v\n%s", err, statusOut)
+	}
+	rr := payload.RegistryRelease
+	if rr.LegacySource || rr.Current == nil || !*rr.Current || rr.Stale == nil || *rr.Stale {
+		t.Fatalf("non-StatPan custom GitHub release v2026.07.01 should report current without legacy_source: %#v", rr)
+	}
 }
