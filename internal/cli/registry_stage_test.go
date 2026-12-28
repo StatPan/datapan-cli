@@ -683,3 +683,58 @@ func TestRegistryBackupNamespace(t *testing.T) {
 		t.Fatal("backup overwritten")
 	}
 }
+
+func TestRegistryDraftReservation(t *testing.T) {
+	first, second := t.TempDir(), t.TempDir()
+	for _, name := range []string{"schemas", "reports", "provenance", "reports/data-go-kr", "manifest.json", "reports/catalog-audit.json"} {
+		root := t.TempDir()
+		target := filepath.Join(root, name)
+		t.Chdir(first)
+		held, err := beginRegistryWrite(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := held.output.reserve(""); err != nil {
+			t.Fatal(err)
+		}
+		held.output.file.Close()
+		held.project.Close()
+		t.Chdir(second)
+		if err := os.WriteFile("input.json", []byte(`[{"id":"100","title":"Old","provider":"data.go.kr","operations":[]}]`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		code, out, _ := runTest([]string{"catalog", "release", "draft", "--registry", "input.json", "--output-dir", root, "--json"}, nil, nil)
+		if code == exitOK || !strings.Contains(out, "awaiting recovery") || pathExists(target) {
+			t.Fatalf("draft conflict %s: %d %s", name, code, out)
+		}
+		t.Chdir(first)
+		if err := installRegistrySample("next"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestRegistryEmptyReservation(t *testing.T) {
+	t.Chdir(t.TempDir())
+	held, err := beginRegistryWrite(filepath.Join(t.TempDir(), "shared.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := held.output.reserve(""); err != nil {
+		t.Fatal(err)
+	}
+	pending := held.output.pending
+	if err := os.Remove(filepath.Join(pending, held.output.owner)); err != nil {
+		t.Fatal(err)
+	}
+	held.output.file.Close()
+	held.project.Close()
+	for range 2 {
+		if err := installRegistrySample("next"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if pathExists(pending) || pathExists(reservationIntent) {
+		t.Fatal("empty reservation survived")
+	}
+}

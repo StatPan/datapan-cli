@@ -559,9 +559,20 @@ func clearRegistryIntent(held *registryOutputLock) error {
 				return err
 			}
 			syncParentDirectory(marker)
-			_ = os.Remove(pending) // only an empty container
+
 		} else if !os.IsNotExist(err) {
 			return err
+		}
+		// A crash can leave the container empty on either side of marker removal.
+		entries, err := os.ReadDir(pending)
+		if err != nil {
+			return err
+		}
+		if len(entries) == 0 {
+			if err := os.Remove(pending); err != nil {
+				return err
+			}
+			syncParentDirectory(pending)
 		}
 	} else if !os.IsNotExist(err) {
 		return err
@@ -580,4 +591,21 @@ func registryInstallBackupPath(target string) (string, error) {
 		return "", fmt.Errorf("unavailable Registry backup path: %s", path)
 	}
 	return path, nil
+}
+
+// Default drafts may write installation evidence, but must not follow a
+// redirection out of the tree protected by the current project lock.
+func checkDefaultDraftTarget(target string) error {
+	for dir := filepath.Dir(target); dir != filepath.Dir(defaultReleaseDir); dir = filepath.Dir(dir) {
+		if dir == filepath.Dir(dir) {
+			return fmt.Errorf("invalid release draft path: %s", target)
+		}
+		if info, err := os.Lstat(dir); !os.IsNotExist(err) && (err != nil || !info.IsDir()) {
+			return fmt.Errorf("unsafe release draft directory: %s", dir)
+		}
+	}
+	if info, err := os.Lstat(target); !os.IsNotExist(err) && (err != nil || !info.Mode().IsRegular()) {
+		return fmt.Errorf("unsafe release draft file: %s", target)
+	}
+	return nil
 }

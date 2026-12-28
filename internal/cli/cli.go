@@ -7408,23 +7408,25 @@ func (a app) writeReleaseDraft(reg datago.Registry, registryPath, previousRegist
 		return a.releaseFailure(jsonOut, err)
 	}
 	defer project.Close()
-	if outputDir == defaultReleaseDir {
-		for _, dir := range []string{defaultReleaseDir, paths.DataDir, paths.SchemaDir, paths.ProvenanceDir, paths.ReportsDir} {
-			if info, err := os.Lstat(dir); !os.IsNotExist(err) && (err != nil || !info.IsDir()) {
-				return a.releaseFailure(jsonOut, fmt.Errorf("unsafe release draft directory: %s", dir))
+	// Preflight every possible artifact, not just the Registry. Each missing
+	// ancestor (including reports/data-go-kr) can be a reserved file in a
+	// different project. No draft files are written until all locks are held.
+	artifacts := releaseManifestArtifacts(paths, true, true, true)
+	artifacts = append(artifacts, releaseManifestArtifact{Path: "manifest.json"})
+	for _, artifact := range artifacts {
+		target := joinPath(outputDir, artifact.Path)
+		if outputDir == defaultReleaseDir {
+			// The project lock already protects the entire reserved release tree.
+			if err := checkDefaultDraftTarget(target); err != nil {
+				return a.releaseFailure(jsonOut, err)
 			}
+			continue
 		}
-	} else {
-		output, err := lockRegistryOutput(project, paths.RegistryPath)
+		output, err := lockRegistryOutput(project, target)
 		if err != nil {
 			return a.releaseFailure(jsonOut, err)
 		}
 		defer output.Close()
-	}
-	for _, dir := range []string{paths.SchemaDir, paths.DataDir, paths.ReportsDir, paths.ProvenanceDir} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return a.releaseFailure(jsonOut, err)
-		}
 	}
 	schemaSources, err := datapanSchemaSources()
 	if err != nil {
