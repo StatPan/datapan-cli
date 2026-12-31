@@ -358,6 +358,9 @@ func Run(args []string, stdout, stderr io.Writer, env Env, httpClient HTTPClient
 		}
 		return a.catalogRotationVerify(rotationArgs[2:], jsonOut)
 	}
+	if len(args) > 0 && args[0] == "fetch" {
+		return selectEdition(args[1:], stdout, stderr)
+	}
 	if len(args) > 0 && args[0] == "health" {
 		a := app{stdout: stdout, stderr: stderr, env: env, http: httpClient}
 		return a.healthStaticObserve(args[1:])
