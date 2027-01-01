@@ -2426,14 +2426,15 @@ func TestCatalogCoverageJSONIncludesVerificationEvidence(t *testing.T) {
 	for _, want := range []string{
 		`"ok": true`,
 		`"operations": 3`,
-		`"callable_operations": 3`,
-		`"callable_operation_percent": 100`,
+		// The HTTP-only adapter remains registered but is not callable.
+		`"callable_operations": 2`,
+		`"callable_operation_percent": 66.7`,
 		`"registered_adapter_operations": 1`,
 		`"missing_adapter_operations": 1`,
 		`"external_adapter_coverage_percent": 50`,
 		`"goals":`,
 		`"callable_operation_percent_target": 99`,
-		`"callable_operation_percent_met": true`,
+		`"callable_operation_percent_met": false`,
 		`"external_adapter_coverage_percent_target": 98`,
 		`"external_adapter_coverage_percent_met": false`,
 		`"evidence_operation_percent_target": 10`,

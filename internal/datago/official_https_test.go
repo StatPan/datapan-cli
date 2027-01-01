@@ -28,7 +28,8 @@ func TestOfficialOperationRequiresExactCatalogIdentity(t *testing.T) {
 		for _, other := range []endpointIdentity{{"other", id.operation, id.source}, {id.dataset, "other", id.source}, {id.dataset, id.operation, id.source + "/other"}} {
 			s := Spec{ID: other.dataset, Operations: []Operation{{Name: other.operation, Endpoint: other.source}}}
 			got, ok := s.CallOperation(other.operation)
-			if got.Endpoint != other.source || ok != (other.source != "") {
+			source, err := url.Parse(other.source)
+			if got.Endpoint != other.source || ok != (err == nil && source.Scheme == "https" && source.Hostname() != "") {
 				t.Fatalf("substituted unreviewed identity: %v", other)
 			}
 		}

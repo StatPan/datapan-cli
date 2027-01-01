@@ -154,7 +154,7 @@ func VerificationCandidatesWithFilters(reg Registry, ref string, operation strin
 			if operation != "" && op.Name != operation {
 				continue
 			}
-			op = OfficialOperation(spec, op)
+			op, _ = ResolveCallOperation(spec, op)
 			candidate := VerificationCandidate{
 				Spec:            spec,
 				Operation:       op,

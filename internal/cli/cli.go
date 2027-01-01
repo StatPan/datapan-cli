@@ -1007,7 +1007,8 @@ func bestTryOperation(spec datago.Spec, operationName string, requireReady bool)
 	best := datago.Operation{}
 	bestRank := tryOperationRank{NotReady: 1 << 20, MissingParams: 1 << 20, ActionPenalty: 1 << 20, RequestParams: 1 << 20, RouteRank: 1 << 20}
 	for _, op := range spec.Operations {
-		if strings.TrimSpace(op.Endpoint) == "" {
+		op, allowed := datago.ResolveCallOperation(spec, op)
+		if !allowed {
 			continue
 		}
 		route := operationCallRoute(spec, op)
@@ -5447,7 +5448,7 @@ func studioDatasetCards(specs []datago.Spec) []map[string]any {
 
 func specHasCallableOperation(spec datago.Spec) bool {
 	for _, op := range spec.Operations {
-		if strings.TrimSpace(op.Endpoint) != "" {
+		if _, allowed := datago.ResolveCallOperation(spec, op); allowed {
 			return true
 		}
 	}
@@ -5469,8 +5470,8 @@ type operationSupportMetadata struct {
 }
 
 func operationSupport(spec datago.Spec, op datago.Operation) operationSupportMetadata {
-	op = datago.OfficialOperation(spec, op)
-	if op.Endpoint != "" && !httpsEndpoint(op.Endpoint) {
+	op, allowed := datago.ResolveCallOperation(spec, op)
+	if op.Endpoint != "" && !allowed {
 		return operationSupportMetadata{Status: "unsupported", Action: "use_external_provider", Reason: errKeyHTTPS.Error()}
 	}
 	class := datago.OperationDependencyClass(spec, op)
@@ -5531,7 +5532,7 @@ func specCallRoute(spec datago.Spec) callRouteMetadata {
 	var firstEndpointRoute callRouteMetadata
 	var firstReadyRoute callRouteMetadata
 	for _, op := range spec.Operations {
-		if strings.TrimSpace(op.Endpoint) != "" {
+		if op, allowed := datago.ResolveCallOperation(spec, op); allowed {
 			route := operationCallRoute(spec, op)
 			if route.Ready && route.Route == "data_go_kr_gateway" {
 				return route
@@ -5559,8 +5560,8 @@ func specCallRoute(spec datago.Spec) callRouteMetadata {
 }
 
 func operationCallRoute(spec datago.Spec, op datago.Operation) callRouteMetadata {
-	op = datago.OfficialOperation(spec, op)
-	if op.Endpoint != "" && !httpsEndpoint(op.Endpoint) {
+	op, allowed := datago.ResolveCallOperation(spec, op)
+	if op.Endpoint != "" && !allowed {
 		return callRouteMetadata{Route: "not_callable"}
 	}
 	if strings.TrimSpace(op.Endpoint) == "" {
@@ -8111,6 +8112,9 @@ func (a app) useOrKit(args []string, jsonOut bool, defaultKitOutput bool) int {
 	}
 	op, ok := spec.CallOperation(operation)
 	if !ok {
+		if op.Endpoint != "" {
+			return a.mapError(errKeyHTTPS, jsonOut)
+		}
 		if operation == "" {
 			return a.mapError(fmt.Errorf("spec %s has no callable operation endpoint yet", spec.ID), jsonOut)
 		}
@@ -8245,12 +8249,13 @@ func showAccessSummary(spec datago.Spec) map[string]any {
 func showOperationSummaries(spec datago.Spec) []map[string]any {
 	out := make([]map[string]any, 0, len(spec.Operations))
 	for _, op := range spec.Operations {
+		op, allowed := datago.ResolveCallOperation(spec, op)
 		requestParams := nonAuthParams(op.RequestParams)
 		authParams := authParamSummaries(op.RequestParams)
 		item := map[string]any{
 			"name":                  op.Name,
 			"endpoint":              op.Endpoint,
-			"callable":              op.Endpoint != "",
+			"callable":              allowed,
 			"default_params":        op.DefaultParams,
 			"request_params":        paramSummaries(requestParams),
 			"response_params_count": len(op.ResponseParams),
@@ -8309,6 +8314,9 @@ func (a app) params(args []string, jsonOut bool) int {
 	}
 	op, ok := spec.CallOperation(operation)
 	if !ok {
+		if op.Endpoint != "" {
+			return a.mapError(errKeyHTTPS, jsonOut)
+		}
 		if operation == "" {
 			return a.mapError(fmt.Errorf("spec %s has no callable operation endpoint yet", spec.ID), jsonOut)
 		}
@@ -8494,9 +8502,6 @@ func exampleCommandForOperation(spec datago.Spec, op datago.Operation) string {
 			return smoke
 		}
 	}
-	if op.Endpoint == "" {
-		return ""
-	}
 	args := []string{"datapan", "get", spec.ID}
 	if op.Name != "" {
 		args = append(args, "--operation", op.Name)
@@ -8550,7 +8555,7 @@ func specExampleCommands(spec datago.Spec) map[string]string {
 
 func exampleAccessCommand(spec datago.Spec) string {
 	for _, op := range spec.Operations {
-		if datago.OperationDependencyClass(spec, op) == "data_go_kr_gateway" {
+		if op, allowed := datago.ResolveCallOperation(spec, op); allowed && datago.OperationDependencyClass(spec, op) == "data_go_kr_gateway" {
 			return "datapan access " + spec.ID + " --start"
 		}
 	}
@@ -8621,7 +8626,7 @@ func operationWorkflowNextSteps(spec datago.Spec, op datago.Operation, commands 
 }
 
 func operationKitCommand(spec datago.Spec, op datago.Operation, paramsOutput, outputDir string) string {
-	if strings.TrimSpace(spec.ID) == "" || strings.TrimSpace(op.Endpoint) == "" {
+	if _, allowed := datago.ResolveCallOperation(spec, op); strings.TrimSpace(spec.ID) == "" || !allowed {
 		return ""
 	}
 	dir := strings.TrimSpace(outputDir)
@@ -9437,6 +9442,7 @@ type readyRankValue struct {
 func readyRank(spec datago.Spec) readyRankValue {
 	best := readyRankValue{MissingParams: 1 << 20, RequestParams: 1 << 20, ActionPenalty: 1 << 20, RouteRank: 1 << 20}
 	for _, op := range spec.Operations {
+		op, _ = datago.ResolveCallOperation(spec, op)
 		route := operationCallRoute(spec, op)
 		if !route.Ready {
 			continue
@@ -13255,6 +13261,9 @@ func (a app) curlExportPlanForRef(ref, operation string, params map[string]strin
 	spec := result.Spec
 	op, ok := spec.CallOperation(operation)
 	if !ok {
+		if op.Endpoint != "" {
+			return curlExportPlan{}, errKeyHTTPS
+		}
 		if operation == "" {
 			return curlExportPlan{}, fmt.Errorf("spec %s has no callable operation endpoint yet", spec.ID)
 		}
@@ -13264,8 +13273,8 @@ func (a app) curlExportPlanForRef(ref, operation string, params map[string]strin
 }
 
 func (a app) curlExportPlanForSpec(spec datago.Spec, op datago.Operation, params map[string]string) (curlExportPlan, error) {
-	op = datago.OfficialOperation(spec, op)
-	if op.Endpoint != "" && !httpsEndpoint(op.Endpoint) {
+	op, allowed := datago.ResolveCallOperation(spec, op)
+	if op.Endpoint != "" && !allowed {
 		return curlExportPlan{}, errKeyHTTPS
 	}
 	if err := unsupportedOperationError(spec, op); err != nil {
@@ -14024,6 +14033,9 @@ func (a app) requestPlanForCall(ref, operation string, params map[string]string,
 	spec := result.Spec
 	op, ok := spec.CallOperation(operation)
 	if !ok {
+		if op.Endpoint != "" {
+			return requestPlan{}, "", errKeyHTTPS
+		}
 		if operation == "" {
 			return requestPlan{}, "", fmt.Errorf("spec %s has no callable operation endpoint yet", spec.ID)
 		}
@@ -14041,8 +14053,8 @@ func (a app) requestPlanWithInputs(spec datago.Spec, op datago.Operation, params
 }
 
 func (a app) requestPlanWithOptions(spec datago.Spec, op datago.Operation, params map[string]string, resolved *datago.VerificationCandidate, allowMissingKey bool) (requestPlan, string, error) {
-	op = datago.OfficialOperation(spec, op)
-	if op.Endpoint != "" && !httpsEndpoint(op.Endpoint) {
+	op, allowed := datago.ResolveCallOperation(spec, op)
+	if op.Endpoint != "" && !allowed {
 		return requestPlan{}, "", errKeyHTTPS
 	}
 	if err := unsupportedOperationError(spec, op); err != nil {

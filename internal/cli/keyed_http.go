@@ -3,15 +3,13 @@ package cli
 import (
 	"errors"
 	"net/http"
-	"net/url"
+
+	"github.com/StatPan/datapan-cli/internal/datago"
 )
 
 var errKeyHTTPS = errors.New("키 전송은 공식 HTTPS 주소에서만 가능합니다. 제공기관 안내에서 HTTPS 주소를 확인하거나 원천 사이트를 이용하세요.")
 
-func httpsEndpoint(raw string) bool {
-	u, err := url.Parse(raw)
-	return err == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil && u.Fragment == "" && u.Opaque == ""
-}
+func httpsEndpoint(raw string) bool { return datago.HTTPSAddress(raw) }
 
 // Keep public downloads on their own redirect policy. Provider adapters can
 // construct a new URL, so recheck the actual request at dispatch as well.

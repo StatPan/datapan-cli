@@ -105,6 +105,7 @@ func AuditRegistry(reg Registry, sampleLimit int) CatalogAudit {
 		specHasExternalEndpoint := false
 		specHasGatewayWithExternalGuide := false
 		for _, op := range spec.Operations {
+			op, allowed := ResolveCallOperation(spec, op)
 			audit.OperationsTotal++
 			raw := mergedRaw(spec, op)
 			apiType := strings.ToUpper(rawString(raw, "api_type"))
@@ -130,8 +131,10 @@ func AuditRegistry(reg Registry, sampleLimit int) CatalogAudit {
 					audit.Samples.ServiceRootOnly = appendSample(audit.Samples.ServiceRootOnly, spec, sampleLimit)
 				}
 			} else {
-				callable = true
-				audit.CallableOperations++
+				if allowed {
+					callable = true
+					audit.CallableOperations++
+				}
 				endpointHost, endpointMalformed := urlHost(op.Endpoint)
 				if endpointMalformed {
 					audit.Dependency.MalformedEndpointURLCount++
@@ -199,7 +202,7 @@ func appendSample(samples []AuditSample, spec Spec, limit int) []AuditSample {
 func auditSample(spec Spec) AuditSample {
 	callable := 0
 	for _, op := range spec.Operations {
-		if strings.TrimSpace(op.Endpoint) != "" {
+		if _, allowed := ResolveCallOperation(spec, op); allowed {
 			callable++
 		}
 	}

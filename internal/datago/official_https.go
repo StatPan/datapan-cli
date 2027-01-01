@@ -1,5 +1,7 @@
 package datago
 
+import "net/url"
+
 // Official endpoints checked 2027-01-02. Match the complete catalog identity; never infer a host or scheme.
 var officialHTTPS = map[endpointIdentity]string{
 	{"15001700", "비급여진료비용종별정보", "http://apis.data.go.kr/B551182/nonPaymentDamtInfoService/getNonPaymentItemClcdList"}:     "https://apis.data.go.kr/B551182/nonPaymentDamtInfoService/getNonPaymentItemClcdList",
@@ -44,20 +46,26 @@ var officialHTTPS = map[endpointIdentity]string{
 
 type endpointIdentity struct{ dataset, operation, source string }
 
-// OfficialOperation applies only reviewed endpoint substitutions.
-func OfficialOperation(spec Spec, op Operation) Operation {
+// HTTPSAddress is also checked on the final URL after provider planning.
+func HTTPSAddress(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil && u.Fragment == "" && u.Opaque == ""
+}
+
+// ResolveCallOperation returns the effective operation and whether its address
+// permits keyed calls. Retain rejected sources for diagnostics, never dispatch.
+func ResolveCallOperation(spec Spec, op Operation) (Operation, bool) {
 	if target, ok := officialHTTPS[endpointIdentity{spec.ID, op.Name, op.Endpoint}]; ok {
 		op.Endpoint = target
 	}
-	return op
+	return op, HTTPSAddress(op.Endpoint)
 }
 
-// CallOperation resolves a named catalog operation before testing callability.
+// CallOperation applies the same address policy to explicit and default selections.
 func (s Spec) CallOperation(name string) (Operation, bool) {
 	for _, op := range s.Operations {
 		if name == "" || op.Name == name {
-			op = OfficialOperation(s, op)
-			return op, op.Endpoint != ""
+			return ResolveCallOperation(s, op)
 		}
 	}
 	return Operation{}, false

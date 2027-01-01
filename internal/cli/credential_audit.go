@@ -80,10 +80,10 @@ func (a app) authAudit(args []string, jsonOut bool) int {
 	}
 	op, ok := result.Spec.CallOperation(operation)
 	if !ok {
+		if op.Endpoint != "" {
+			return a.fail(exitRequest, "%s", errKeyHTTPS)
+		}
 		return a.fail(exitNotFound, "unknown operation %q for %s", operation, result.Spec.ID)
-	}
-	if !httpsEndpoint(op.Endpoint) {
-		return a.fail(exitRequest, "%s", errKeyHTTPS)
 	}
 	host, err := endpointHostForCredential(op.Endpoint)
 	if err != nil {
