@@ -862,7 +862,25 @@ func (a app) try(args []string, jsonOut bool) int {
 	if anyCallable {
 		candidates = filterCallableSpecs(candidates)
 	} else {
-		candidates = filterCallReadySpecs(candidates)
+		if len(candidates) == 1 {
+			spec := candidates[0]
+			op, allowed := selectCallOperation(spec, operationName, overrides)
+			if !allowed && operationName != "" && op.Endpoint != "" {
+				return a.mapError(errKeyHTTPS, jsonOut)
+			}
+			if allowed {
+				if missing := callRouteWithParams(spec, op, overrides).Missing; len(missing) > 0 {
+					return a.mapError(fmt.Errorf("필수 조건을 입력하세요: %s", strings.Join(missing, ", ")), jsonOut)
+				}
+			}
+		}
+		eligible := candidates[:0]
+		for _, spec := range candidates {
+			if _, ok := bestTryOperation(spec, operationName, true, overrides); ok {
+				eligible = append(eligible, spec)
+			}
+		}
+		candidates = eligible
 	}
 	sortReadySpecs(candidates)
 	if len(candidates) == 0 {
@@ -883,7 +901,7 @@ func (a app) try(args []string, jsonOut bool) int {
 		return a.fail(exitNotFound, "no matching call-ready data.go.kr operation; try `datapan search %q --json` or add `--any`", query)
 	}
 	spec := candidates[0]
-	op, ok := bestTryOperation(spec, operationName, !anyCallable)
+	op, ok := bestTryOperation(spec, operationName, !anyCallable, overrides)
 	if !ok {
 		return a.mapError(fmt.Errorf("no matching operation for %s; use --any to inspect callable but not-ready routes", spec.ID), jsonOut)
 	}
@@ -896,7 +914,7 @@ func (a app) try(args []string, jsonOut bool) int {
 	params, fields := paramsTemplateForOperation(spec, op, overrides)
 	commands := useCommandsForOperation(spec, op, params, paramsOutput, outputDir)
 	nextSteps := operationWorkflowNextSteps(spec, op, commands, paramsOutput, outputDir, a.registryPath)
-	route := operationCallRoute(spec, op)
+	route := callRouteWithParams(spec, op, overrides)
 	selected := specSummariesWithVerification([]datago.Spec{spec}, verificationIndex)[0]
 	addCallRouteFields(selected, route)
 	payload := map[string]any{
@@ -992,14 +1010,14 @@ func splitQueryAndParams(args []string) ([]string, []string) {
 	return query, params
 }
 
-func bestTryOperation(spec datago.Spec, operationName string, requireReady bool) (datago.Operation, bool) {
+func bestTryOperation(spec datago.Spec, operationName string, requireReady bool, overrides map[string]string) (datago.Operation, bool) {
 	operationName = strings.TrimSpace(operationName)
 	if operationName != "" {
 		op, ok := spec.CallOperation(operationName)
 		if !ok {
 			return datago.Operation{}, false
 		}
-		if requireReady && !operationCallRoute(spec, op).Ready {
+		if requireReady && !callRouteWithParams(spec, op, overrides).Ready {
 			return datago.Operation{}, false
 		}
 		return op, true
@@ -1011,11 +1029,11 @@ func bestTryOperation(spec datago.Spec, operationName string, requireReady bool)
 		if !allowed {
 			continue
 		}
-		route := operationCallRoute(spec, op)
+		route := callRouteWithParams(spec, op, overrides)
 		if requireReady && !route.Ready {
 			continue
 		}
-		_, missing := datago.VerificationParams(spec, op)
+		missing := route.Missing
 		notReady := 0
 		if !route.Ready {
 			notReady = 1
@@ -5456,6 +5474,7 @@ func specHasCallableOperation(spec datago.Spec) bool {
 }
 
 type callRouteMetadata struct {
+	Missing  []string
 	Ready    bool
 	Route    string
 	Provider string
@@ -5479,7 +5498,7 @@ func operationSupport(spec datago.Spec, op datago.Operation) operationSupportMet
 	case "data_go_kr_gateway":
 		return operationSupportMetadata{Status: "supported", Executable: true, Action: "call_with_datapan"}
 	case "external_endpoint", "service_root":
-		route := operationCallRoute(spec, op)
+		route := transportRoute(spec, op)
 		if route.Ready && route.Route == "provider_adapter" {
 			return operationSupportMetadata{Status: "external", Executable: true, Action: "call_with_provider_adapter", Reason: "external provider route managed by a dedicated adapter"}
 		}
@@ -5529,27 +5548,8 @@ func unsupportedOperationError(spec datago.Spec, op datago.Operation) error {
 }
 
 func specCallRoute(spec datago.Spec) callRouteMetadata {
-	var firstEndpointRoute callRouteMetadata
-	var firstReadyRoute callRouteMetadata
-	for _, op := range spec.Operations {
-		if op, allowed := datago.ResolveCallOperation(spec, op); allowed {
-			route := operationCallRoute(spec, op)
-			if route.Ready && route.Route == "data_go_kr_gateway" {
-				return route
-			}
-			if route.Ready && firstReadyRoute.Route == "" {
-				firstReadyRoute = route
-			}
-			if firstEndpointRoute.Route == "" {
-				firstEndpointRoute = route
-			}
-		}
-	}
-	if firstReadyRoute.Route != "" {
-		return firstReadyRoute
-	}
-	if firstEndpointRoute.Route != "" {
-		return firstEndpointRoute
+	if op, ok := bestTryOperation(spec, "", false, nil); ok {
+		return operationCallRoute(spec, op)
 	}
 	for _, op := range spec.Operations {
 		if datago.OperationDependencyClass(spec, op) == "service_root" {
@@ -5559,7 +5559,60 @@ func specCallRoute(spec datago.Spec) callRouteMetadata {
 	return callRouteMetadata{Route: "not_callable"}
 }
 
+func selectCallOperation(spec datago.Spec, name string, params map[string]string) (datago.Operation, bool) {
+	if name == "" {
+		if op, ok := bestTryOperation(spec, "", false, params); ok {
+			return op, true
+		}
+	}
+	// Keep rejected explicit endpoints for the HTTPS diagnostic, never substitute another operation.
+	return spec.CallOperation(name)
+}
+
 func operationCallRoute(spec datago.Spec, op datago.Operation) callRouteMetadata {
+	return callRouteWithParams(spec, op, nil)
+}
+
+func callRouteWithParams(spec datago.Spec, op datago.Operation, params map[string]string) callRouteMetadata {
+	route := transportRoute(spec, op)
+	if route.Ready {
+		_, missing := callInputs(spec, op, params)
+		route.Ready = len(missing) == 0
+		route.Missing = missing
+	}
+	return route
+}
+
+func callInputs(spec datago.Spec, op datago.Operation, params map[string]string) (map[string]string, []string) {
+	values, missing := datago.VerificationParams(spec, op)
+	for k, v := range params {
+		if strings.TrimSpace(k) != "" {
+			values[k] = v
+		}
+	}
+	missing = remainingMissingParams(missing, values)
+	if datago.OperationDependencyClass(spec, op) == "data_go_kr_gateway" {
+		return values, missing
+	}
+	u, err := parseCallableEndpoint(op.Endpoint)
+	if err != nil {
+		return values, missing
+	}
+	reg, err := providers.DefaultRegistry()
+	if err != nil {
+		return values, missing
+	}
+	adapter, ok := reg.MatchHost(u.Host)
+	if !ok {
+		return values, missing
+	}
+	if preparer, ok := adapter.(providers.CallParamPreparer); ok {
+		return preparer.PrepareCallParams(values, missing)
+	}
+	return values, missing
+}
+
+func transportRoute(spec datago.Spec, op datago.Operation) callRouteMetadata {
 	op, allowed := datago.ResolveCallOperation(spec, op)
 	if op.Endpoint != "" && !allowed {
 		return callRouteMetadata{Route: "not_callable"}
@@ -5602,6 +5655,9 @@ func operationCallRoute(spec datago.Spec, op datago.Operation) callRouteMetadata
 
 func addCallRouteFields(item map[string]any, route callRouteMetadata) {
 	item["call_ready"] = route.Ready
+	if len(route.Missing) > 0 {
+		item["missing_params"] = route.Missing
+	}
 	item["call_route"] = route.Route
 	if route.Provider != "" {
 		item["call_provider"] = route.Provider
@@ -6785,6 +6841,7 @@ func (a app) catalogVerify(args []string, jsonOut bool) int {
 			cancel()
 			result.Reason = redactCredentialText(result.Reason, credential.Value)
 			result.URL = redactCredentialText(result.URL, credential.Value)
+			result.ProviderStatus = newKeyFilter(credential.Value).providerStatus(result.ProviderStatus)
 			result.Params = publicProbeParams(result.Params)
 			if result.Reason == "missing_auth" {
 				authMissing = true
@@ -8110,7 +8167,7 @@ func (a app) useOrKit(args []string, jsonOut bool, defaultKitOutput bool) int {
 	if defaultKitOutput && strings.TrimSpace(outputDir) == "" {
 		outputDir = spec.ID + "-kit"
 	}
-	op, ok := spec.CallOperation(operation)
+	op, ok := selectCallOperation(spec, operation, overrides)
 	if !ok {
 		if op.Endpoint != "" {
 			return a.mapError(errKeyHTTPS, jsonOut)
@@ -8312,7 +8369,7 @@ func (a app) params(args []string, jsonOut bool) int {
 	if !ok {
 		return code
 	}
-	op, ok := spec.CallOperation(operation)
+	op, ok := selectCallOperation(spec, operation, overrides)
 	if !ok {
 		if op.Endpoint != "" {
 			return a.mapError(errKeyHTTPS, jsonOut)
@@ -10645,6 +10702,7 @@ func classifyRegistryTrustFailure(trust registryTrustContext) executionFailure {
 func responseEnvelopeWithTrust(envelope datago.ResponseEnvelope, trust registryTrustContext, verification operationVerificationContext, plan requestPlan, startedAt, completedAt time.Time, journey diagnosticJourneyClock) map[string]any {
 	payload := map[string]any{
 		"ok":              envelope.OK,
+		"redaction_count": envelope.Redactions,
 		"provider":        envelope.Provider,
 		"dataset":         envelope.Dataset,
 		"operation":       envelope.Operation,
@@ -11030,36 +11088,6 @@ func containsAny(value string, candidates ...string) bool {
 
 func safeExecutionError(err error, plan requestPlan) string {
 	return redactCredentialText(err.Error(), plan.Credential.Value)
-}
-
-func redactCredentialText(value, credential string) string {
-	if secret := strings.TrimSpace(credential); secret != "" {
-		value = strings.ReplaceAll(value, secret, "REDACTED")
-		if encoded := url.QueryEscape(secret); encoded != secret {
-			value = strings.ReplaceAll(value, encoded, "REDACTED")
-		}
-		if encoded := url.PathEscape(secret); encoded != secret {
-			value = strings.ReplaceAll(value, encoded, "REDACTED")
-		}
-	}
-	return value
-}
-
-func redactResponseEnvelope(envelope datago.ResponseEnvelope, credential string) datago.ResponseEnvelope {
-	envelope.URL = redactCredentialText(envelope.URL, credential)
-	envelope.Body = redactCredentialText(envelope.Body, credential)
-	envelope.Message = redactCredentialText(envelope.Message, credential)
-	if envelope.ProviderStatus != nil {
-		status := *envelope.ProviderStatus
-		status.Source = redactCredentialText(status.Source, credential)
-		status.Code = redactCredentialText(status.Code, credential)
-		status.Message = redactCredentialText(status.Message, credential)
-		status.ReasonCode = redactCredentialText(status.ReasonCode, credential)
-		status.AuthMessage = redactCredentialText(status.AuthMessage, credential)
-		status.ErrorMessage = redactCredentialText(status.ErrorMessage, credential)
-		envelope.ProviderStatus = &status
-	}
-	return envelope
 }
 
 func (a app) registryReleaseStatus(registrySource, registryPath string) registryReleaseStatus {
@@ -12027,6 +12055,7 @@ func (a app) call(args []string, jsonOut bool, exportMode bool) int {
 	}
 	printRegistryTrustBrief(a.stderr, trust)
 	printVerificationBrief(a.stderr, verification)
+	printRedactions(a.stderr, respPayload.Redactions)
 	fmt.Fprintln(a.stdout, respPayload.Body)
 	if !respPayload.OK {
 		failure := applyRegistryFailureRouting(classifyResponseFailure(respPayload), reqPlan, &respPayload, nil)
@@ -12454,6 +12483,7 @@ func (a app) save(args []string, jsonOut bool) int {
 	callApp.stdout = &capture
 	code := callApp.call(append(args, "--json"), true, true)
 	var callResult struct {
+		Redactions      int                          `json:"redaction_count"`
 		OK              bool                         `json:"ok"`
 		Error           string                       `json:"error"`
 		Message         string                       `json:"message"`
@@ -12507,13 +12537,13 @@ func (a app) save(args []string, jsonOut bool) int {
 	default:
 		return a.fail(exitUsage, "unsupported save format %q; use csv or json", format)
 	}
-	if err := writeOutput(output, out.Bytes(), a.stdout); err != nil {
+	if err := writeOutputAtomic(output, out.Bytes(), a.stdout); err != nil {
 		return a.fail(exitRequest, "%v", err)
 	}
 	if jsonOut {
 		payload := map[string]any{
 			"ok": true, "format": format, "output": output, "count": len(rows),
-			"dataset": callResult.Dataset, "operation": callResult.Operation,
+			"redaction_count": callResult.Redactions, "dataset": callResult.Dataset, "operation": callResult.Operation,
 			"registry_trust": callResult.RegistryTrust, "verification": callResult.Verification,
 		}
 		if callResult.EvidenceWarning != nil {
@@ -12521,6 +12551,7 @@ func (a app) save(args []string, jsonOut bool) int {
 		}
 		return a.writeJSON(payload)
 	}
+	printRedactions(a.stderr, callResult.Redactions)
 	printRegistryTrustBrief(a.stderr, callResult.RegistryTrust)
 	printVerificationBrief(a.stderr, callResult.Verification)
 	return exitOK
@@ -12631,6 +12662,7 @@ func (a app) sync(args []string, jsonOut bool) int {
 	}
 	payload := map[string]any{
 		"ok":              envelope.OK,
+		"redaction_count": envelope.Redactions,
 		"cache_dir":       outputDir,
 		"dataset":         reqPlan.Spec.ID,
 		"title":           reqPlan.Spec.Title,
@@ -12676,6 +12708,7 @@ func (a app) sync(args []string, jsonOut bool) int {
 	}
 	printRegistryTrustBrief(a.stderr, trust)
 	printVerificationBrief(a.stderr, verification)
+	printRedactions(a.stderr, envelope.Redactions)
 	fmt.Fprintf(a.stdout, "Datapan sync\n")
 	fmt.Fprintf(a.stdout, "  cache: %s\n", outputDir)
 	fmt.Fprintf(a.stdout, "  dataset: %s\n", reqPlan.Spec.ID)
@@ -12749,10 +12782,11 @@ func writeSyncCache(outputDir, generatedAt, datapanVersion, keyName string, plan
 		"operation":       plan.Operation.Name,
 		"provider":        envelope.Provider,
 		"credential_env":  keyName,
-		"url":             plan.RedactedURL,
+		"url":             redactCredentialText(plan.RedactedURL, plan.Credential.Value),
 		"status_code":     envelope.StatusCode,
 		"semantic_status": envelope.SemanticStatus,
 		"ok":              envelope.OK,
+		"redaction_count": envelope.Redactions,
 		"rows":            len(rows),
 		"integrity":       integrity,
 		"registry_trust":  trust,
@@ -12855,6 +12889,7 @@ func (a app) exportFromCall(args []string, jsonOut bool, format string) int {
 	callApp.stdout = &capture
 	code := callApp.call(args, true, true)
 	var callResult struct {
+		Redactions      int                          `json:"redaction_count"`
 		Error           string                       `json:"error"`
 		Message         string                       `json:"message"`
 		Dataset         string                       `json:"dataset"`
@@ -12892,7 +12927,7 @@ func (a app) exportFromCall(args []string, jsonOut bool, format string) int {
 	if err != nil {
 		return a.fail(exitRequest, "%v", err)
 	}
-	evidence := &rowExportEvidence{
+	evidence := &rowExportEvidence{Redactions: callResult.Redactions,
 		Dataset: callResult.Dataset, Operation: callResult.Operation, RegistryTrust: callResult.RegistryTrust,
 		Verification: callResult.Verification, EvidenceWarning: callResult.EvidenceWarning, Diagnostic: callResult.Diagnostic,
 	}
@@ -12900,6 +12935,7 @@ func (a app) exportFromCall(args []string, jsonOut bool, format string) int {
 }
 
 type rowExportEvidence struct {
+	Redactions      int
 	Dataset         string
 	Operation       string
 	RegistryTrust   registryTrustContext
@@ -12936,6 +12972,7 @@ func addRowExportEvidence(payload map[string]any, cacheIntegrity *cacheArtifactI
 		payload["cache_integrity"] = cacheIntegrity
 	}
 	if evidence != nil {
+		payload["redaction_count"] = evidence.Redactions
 		payload["dataset"] = evidence.Dataset
 		payload["operation"] = evidence.Operation
 		payload["registry_trust"] = evidence.RegistryTrust
@@ -12954,6 +12991,7 @@ func printRowExportEvidence(w io.Writer, cacheIntegrity *cacheArtifactIntegrity,
 		printCacheIntegrityBrief(w, *cacheIntegrity)
 	}
 	if evidence != nil {
+		printRedactions(w, evidence.Redactions)
 		printRegistryTrustBrief(w, evidence.RegistryTrust)
 		printVerificationBrief(w, evidence.Verification)
 	}
@@ -13259,7 +13297,7 @@ func (a app) curlExportPlanForRef(ref, operation string, params map[string]strin
 		return curlExportPlan{}, errNotFound{ref}
 	}
 	spec := result.Spec
-	op, ok := spec.CallOperation(operation)
+	op, ok := selectCallOperation(spec, operation, params)
 	if !ok {
 		if op.Endpoint != "" {
 			return curlExportPlan{}, errKeyHTTPS
@@ -13269,7 +13307,11 @@ func (a app) curlExportPlanForRef(ref, operation string, params map[string]strin
 		}
 		return curlExportPlan{}, fmt.Errorf("unknown operation %q for %s", operation, spec.ID)
 	}
-	return a.curlExportPlanForSpec(spec, op, params)
+	values, missing := callInputs(spec, op, params)
+	if len(missing) > 0 {
+		return curlExportPlan{}, fmt.Errorf("필수 조건을 입력하세요: %s", strings.Join(missing, ", "))
+	}
+	return a.curlExportPlanForSpec(spec, op, values)
 }
 
 func (a app) curlExportPlanForSpec(spec datago.Spec, op datago.Operation, params map[string]string) (curlExportPlan, error) {
@@ -14031,7 +14073,7 @@ func (a app) requestPlanForCall(ref, operation string, params map[string]string,
 		return requestPlan{}, "", errNotFound{ref}
 	}
 	spec := result.Spec
-	op, ok := spec.CallOperation(operation)
+	op, ok := selectCallOperation(spec, operation, params)
 	if !ok {
 		if op.Endpoint != "" {
 			return requestPlan{}, "", errKeyHTTPS
@@ -14068,13 +14110,10 @@ func (a app) requestPlanWithOptions(spec datago.Spec, op datago.Operation, param
 			return requestPlan{}, "", errors.New("catalog verification inputs are not eligible")
 		}
 	} else {
-		effectiveParams, missingParams = datago.VerificationParams(spec, op)
-		for k, v := range params {
-			if strings.TrimSpace(k) != "" {
-				effectiveParams[k] = v
-			}
+		effectiveParams, missingParams = callInputs(spec, op, params)
+		if len(missingParams) > 0 {
+			return requestPlan{}, "", fmt.Errorf("필수 조건을 입력하세요: %s", strings.Join(missingParams, ", "))
 		}
-		missingParams = remainingMissingParams(missingParams, effectiveParams)
 	}
 	u, err := parseCallableEndpoint(op.Endpoint)
 	if err != nil {
@@ -14098,7 +14137,7 @@ func (a app) requestPlanWithOptions(spec datago.Spec, op datago.Operation, param
 	if candidate, ok := providerRegistry.MatchHost(u.Host); ok && adapterHasCapability(candidate, "call") {
 		adapter = candidate
 	}
-	if preparer, ok := adapter.(providers.CallParamPreparer); ok {
+	if preparer, ok := adapter.(providers.CallParamPreparer); resolved != nil && ok {
 		effectiveParams, missingParams = preparer.PrepareCallParams(effectiveParams, missingParams)
 	}
 	if planner, ok := adapter.(providers.CallPlanner); ok {
@@ -14189,7 +14228,10 @@ func (a app) executeRequest(plan requestPlan, legacyEndpointCompatibility bool, 
 			Credential:    plan.Credential,
 			HTTP:          keyedClient{a.http},
 		})
-		return redactResponseEnvelope(envelope, plan.Credential.Value), err
+		if err != nil {
+			return datago.ResponseEnvelope{}, err
+		}
+		return redactResponseEnvelope(envelope, plan.Credential.Value)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, plan.URL, nil)
 	if err != nil {
@@ -14231,7 +14273,7 @@ func (a app) executeRequest(plan requestPlan, legacyEndpointCompatibility bool, 
 	if assertion.applies() && resp.Request != nil && (resp.Request.URL == nil || resp.Request.URL.String() != req.URL.String() || resp.Request.Method != req.Method) {
 		assertion = catalogVerifyAssertion{reason: "response_assertion_request_mismatch"}
 	}
-	return redactResponseEnvelope(assertion.apply(envelope, body), plan.Credential.Value), nil
+	return redactResponseEnvelope(assertion.apply(envelope, body), plan.Credential.Value)
 }
 
 func adapterHasCapability(adapter providers.Adapter, capability string) bool {

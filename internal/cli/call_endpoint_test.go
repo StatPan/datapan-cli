@@ -64,3 +64,96 @@ func TestEffectiveCallEndpoint(t *testing.T) {
 		})
 	}
 }
+
+func TestCommandDecisionMatrix(t *testing.T) {
+	const secure = `{"name":"safe","endpoint":"https://apis.data.go.kr/test/safe"}`
+	const plain = `{"name":"plain","endpoint":"http://example.test/test/plain"}`
+	for _, tc := range []struct {
+		name, ops string
+		ready     bool
+	}{
+		{"https", secure, true},
+		{"http", plain, false},
+		{"mixed", plain + "," + secure, true},
+		{"absent", `{"name":"none"}`, false},
+		{"missing", `{"name":"safe","endpoint":"https://apis.data.go.kr/test/safe","request_params":[{"name":"stationId"}]}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			registry := `[{"id":"999","title":"Synthetic","provider":"data.go.kr","operations":[` + tc.ops + `]}]`
+			if err := os.WriteFile("registry.json", []byte(registry), 0600); err != nil {
+				t.Fatal(err)
+			}
+			env := fakeEnv{"DATAPAN_REGISTRY_PATH": "registry.json", "DATA_PORTAL_API_KEY": "synthetic-only"}
+			for _, cmd := range []struct {
+				args  []string
+				sends bool
+			}{
+				{[]string{"search", "Synthetic", "--json"}, false},
+				{[]string{"show", "999", "--json"}, false},
+				{[]string{"try", "Synthetic", "--json"}, false},
+				{[]string{"get", "999", "--dry-run", "--json"}, false},
+				{[]string{"curl", "999"}, false},
+				{[]string{"get", "999"}, true},
+				{[]string{"call", "999"}, true},
+				{[]string{"save", "999", "--output", "result.csv"}, true},
+				{[]string{"export", "--format", "json", "999"}, true},
+			} {
+				calls := 0
+				client := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					calls++
+					if r.URL.Scheme != "https" || r.URL.Host != "apis.data.go.kr" || r.URL.Path != "/test/safe" {
+						t.Fatal("wrong destination")
+					}
+					return pacedTestResponse(200, `{"data":[{"value":1}]}`, ""), nil
+				})
+				code, out, stderr := runTest(cmd.args, env, client)
+				ready := code == 0
+				switch cmd.args[0] {
+				case "search", "show":
+					ready = strings.Contains(out, `"call_ready": true`)
+					if code != 0 || !strings.Contains(out, `"call_ready":`) {
+						t.Errorf("%v missing readiness", cmd.args)
+					}
+					if tc.name == "missing" && !strings.Contains(out, "stationId") {
+						t.Error("missing condition not shown")
+					}
+				case "try":
+					if ready && !strings.Contains(out, `"operation": "safe"`) {
+						t.Error("wrong selection")
+					}
+				default:
+					if ready && !cmd.sends && !strings.Contains(out, "apis.data.go.kr/test/safe") {
+						t.Error("wrong preview")
+					}
+					if tc.name == "missing" && !strings.Contains(out+stderr, "stationId") {
+						t.Errorf("%v missing input name", cmd.args)
+					}
+				}
+				want := 0
+				if tc.ready && cmd.sends {
+					want = 1
+				}
+				if ready != tc.ready || calls != want {
+					t.Errorf("%v ready=%t calls=%d code=%d", cmd.args, ready, calls, code)
+				}
+				if tc.name == "missing" && cmd.args[0] != "search" && cmd.args[0] != "show" {
+					if !strings.Contains(out+stderr, "stationId") {
+						t.Errorf("%v missing condition", cmd.args)
+					}
+					code, _, _ := runTest(append(cmd.args, "stationId=123"), env, client)
+					if code != 0 || (calls == 1) != cmd.sends {
+						t.Errorf("%v supplied condition code=%d calls=%d", cmd.args, code, calls)
+					}
+				}
+				if tc.name == "mixed" && cmd.args[0] != "search" && cmd.args[0] != "show" {
+					calls = 0
+					code, out, stderr := runTest(append(cmd.args, "--operation", "plain"), env, client)
+					if code == 0 || calls != 0 || !strings.Contains(out+stderr, "HTTPS") {
+						t.Errorf("%v replaced explicit choice", cmd.args)
+					}
+				}
+			}
+		})
+	}
+}

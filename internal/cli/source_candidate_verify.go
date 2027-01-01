@@ -149,14 +149,22 @@ func (a app) sourceCandidateVerify(args []string, jsonOut bool) int {
 		Bounded: true, CredentialConfigured: credential != "", CredentialEnvNames: envs, CredentialGroup: "explicit_generic_source", Summary: summary, Results: results,
 		Redaction: map[string]bool{"secret_values_present": false, "secret_hashes_present": false, "request_urls_present": false, "response_bodies_present": false},
 	}
+	data, err := checkedReceipt(report, credential)
+	if err != nil {
+		return a.fail(exitRequest, "%v", err)
+	}
 	if output != "" {
-		data, _ := json.MarshalIndent(report, "", "  ")
-		if err := os.WriteFile(output, append(data, '\n'), 0o600); err != nil {
+		if err := writeOutputAtomic(output, data, a.stdout); err != nil {
 			return a.fail(exitRequest, "write verification output: %v", err)
 		}
 	}
 	if jsonOut {
-		return a.writeJSON(report)
+		if output != "-" {
+			if _, err := a.stdout.Write(data); err != nil {
+				return exitRequest
+			}
+		}
+		return exitOK
 	}
 	fmt.Fprintf(a.stdout, "Source candidate verification: source=%s verified=%d failed=%d skipped=%d\n", report.SourceID, summary["verified"], summary["failed"], summary["skipped"])
 	return exitOK
@@ -201,7 +209,7 @@ func (a app) verifySourceCandidate(candidate sourceCandidateRequest, credential 
 	}
 	defer resp.Body.Close()
 	result.HTTPStatus = resp.StatusCode
-	result.ContentType = resp.Header.Get("Content-Type")
+	result.ContentType = redactCredentialText(resp.Header.Get("Content-Type"), credential)
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	result.ResponseBytes = int64(len(body))
 	switch {
