@@ -21,14 +21,15 @@ const (
 )
 
 type approvalPlan struct {
-	SchemaVersion string               `json:"schema_version"`
-	GeneratedAt   string               `json:"generated_at"`
-	Provider      string               `json:"provider"`
-	Input         string               `json:"input"`
-	DryRun        bool                 `json:"dry_run"`
-	RegistryTrust registryTrustContext `json:"registry_trust"`
-	Summary       approvalPlanSummary  `json:"summary"`
-	Items         []approvalPlanItem   `json:"items"`
+	PurposeGuidance string               `json:"purpose_guidance"`
+	SchemaVersion   string               `json:"schema_version"`
+	GeneratedAt     string               `json:"generated_at"`
+	Provider        string               `json:"provider"`
+	Input           string               `json:"input"`
+	DryRun          bool                 `json:"dry_run"`
+	RegistryTrust   registryTrustContext `json:"registry_trust"`
+	Summary         approvalPlanSummary  `json:"summary"`
+	Items           []approvalPlanItem   `json:"items"`
 }
 
 type approvalPlanSummary struct {
@@ -57,14 +58,15 @@ type approvalPlanItem struct {
 }
 
 type approvalApplyReport struct {
-	SchemaVersion string                `json:"schema_version"`
-	GeneratedAt   string                `json:"generated_at"`
-	Provider      string                `json:"provider"`
-	Plan          string                `json:"plan"`
-	Limit         int                   `json:"limit"`
-	RegistryTrust registryTrustContext  `json:"registry_trust"`
-	Summary       approvalApplySummary  `json:"summary"`
-	Results       []approvalApplyResult `json:"results"`
+	PurposeGuidance string                `json:"purpose_guidance"`
+	SchemaVersion   string                `json:"schema_version"`
+	GeneratedAt     string                `json:"generated_at"`
+	Provider        string                `json:"provider"`
+	Plan            string                `json:"plan"`
+	Limit           int                   `json:"limit"`
+	RegistryTrust   registryTrustContext  `json:"registry_trust"`
+	Summary         approvalApplySummary  `json:"summary"`
+	Results         []approvalApplyResult `json:"results"`
 }
 
 type approvalApplySummary struct {
@@ -184,13 +186,14 @@ func (a app) accessPlan(args []string, jsonOut bool) int {
 		ids = approvalCandidateIDs(report.Results, limit)
 	}
 	plan := approvalPlan{
-		SchemaVersion: approvalPlanSchemaVersion,
-		GeneratedAt:   time.Now().UTC().Truncate(time.Second).Format(time.RFC3339),
-		Provider:      "data.go.kr",
-		Input:         input,
-		DryRun:        true,
-		RegistryTrust: trust,
-		Items:         make([]approvalPlanItem, 0, len(ids)),
+		PurposeGuidance: purposeGuidance,
+		SchemaVersion:   approvalPlanSchemaVersion,
+		GeneratedAt:     time.Now().UTC().Truncate(time.Second).Format(time.RFC3339),
+		Provider:        "data.go.kr",
+		Input:           input,
+		DryRun:          true,
+		RegistryTrust:   trust,
+		Items:           make([]approvalPlanItem, 0, len(ids)),
 	}
 	for _, id := range ids {
 		spec, code, ok := a.resolveOne(id, true)
@@ -215,7 +218,7 @@ func (a app) accessPlan(args []string, jsonOut bool) int {
 		}
 		result, err := invokeBrowserWorkflow(browserWorkflowOptions{
 			Command: "submit", ListID: spec.ID, ApplicationURL: spec.ApplicationURL(), ProfileDir: profileDir,
-			BrowserPath: browserPath, BrowserDebugURL: debugURL, PurposeText: "", Apply: false, RegistryTrust: &trust,
+			BrowserPath: browserPath, BrowserDebugURL: debugURL, Apply: false, RegistryTrust: &trust,
 		})
 		item := approvalPlanItem{ListID: spec.ID, Title: spec.Title, ApplicationURL: spec.ApplicationURL(), Status: resultStatus(result), Action: result.Action, DetectedState: result.DetectedState, HumanGateDetected: result.HumanGateDetected, PortalCompatibility: result.PortalCompatibility}
 		if result.PortalCompatibility != nil {
@@ -231,7 +234,7 @@ func (a app) accessPlan(args []string, jsonOut bool) int {
 		return a.fail(exitRequest, "write approval plan: %v", err)
 	}
 	if jsonOut {
-		if code := a.writeJSON(map[string]any{"ok": plan.Summary.InspectionFailed == 0, "output": output, "plan": plan}); code != exitOK {
+		if code := a.writeJSON(map[string]any{"ok": plan.Summary.InspectionFailed == 0, "purpose_guidance": purposeGuidance, "output": output, "plan": plan}); code != exitOK {
 			return code
 		}
 		if plan.Summary.InspectionFailed > 0 {
@@ -239,6 +242,7 @@ func (a app) accessPlan(args []string, jsonOut bool) int {
 		}
 		return exitOK
 	}
+	fmt.Fprintln(a.stdout, purposeGuidance)
 	fmt.Fprintf(a.stdout, "Approval plan: total=%d required=%d requested=%d external_review=%d not_applicable=%d human_gate=%d failed=%d output=%s\n", plan.Summary.Total, plan.Summary.ApplicationRequired, plan.Summary.RequestedOrGranted, plan.Summary.ExternalProviderReview, plan.Summary.NotApplicable, plan.Summary.HumanGate, plan.Summary.InspectionFailed, output)
 	return exitOK
 }
@@ -327,6 +331,7 @@ func (a app) accessApplyPlan(args []string, jsonOut bool) int {
 			report.Summary.Attempted = len(completed)
 		}
 	}
+	report.PurposeGuidance = purposeGuidance
 	runAttempts := 0
 	for _, item := range plan.Items {
 		if item.Status != "access_user_action_required" || runAttempts >= limit {
@@ -348,7 +353,7 @@ func (a app) accessApplyPlan(args []string, jsonOut bool) int {
 		}
 		result, invokeErr := invokeBrowserWorkflow(browserWorkflowOptions{
 			Command: "submit", ListID: spec.ID, ApplicationURL: spec.ApplicationURL(), ProfileDir: profileDir,
-			BrowserPath: browserPath, BrowserDebugURL: debugURL, PurposeText: "", Apply: true, HTTPSubmissionRequested: httpSessionEnabled, RegistryTrust: &trust, HTTPSession: httpSession,
+			BrowserPath: browserPath, BrowserDebugURL: debugURL, Apply: true, HTTPSubmissionRequested: httpSessionEnabled, RegistryTrust: &trust, HTTPSession: httpSession,
 		})
 		runAttempts++
 		report.Summary.Attempted++
@@ -384,7 +389,7 @@ func (a app) accessApplyPlan(args []string, jsonOut bool) int {
 		return a.fail(exitRequest, "write approval apply report: %v", err)
 	}
 	if jsonOut {
-		if code := a.writeJSON(map[string]any{"ok": report.Summary.Failed == 0, "output": output, "report": report}); code != exitOK {
+		if code := a.writeJSON(map[string]any{"ok": report.Summary.Failed == 0, "purpose_guidance": purposeGuidance, "output": output, "report": report}); code != exitOK {
 			return code
 		}
 		if report.Summary.Failed > 0 {
@@ -392,6 +397,7 @@ func (a app) accessApplyPlan(args []string, jsonOut bool) int {
 		}
 		return exitOK
 	}
+	fmt.Fprintln(a.stdout, purposeGuidance)
 	fmt.Fprintf(a.stdout, "Approval apply: attempted=%d submitted=%d already_requested=%d failed=%d skipped=%d output=%s\n", report.Summary.Attempted, report.Summary.Submitted, report.Summary.AlreadyRequested, report.Summary.Failed, report.Summary.Skipped, output)
 	if report.Summary.Failed > 0 {
 		return exitRequest

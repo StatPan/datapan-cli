@@ -21,8 +21,6 @@ var KeyEnvNames = []string{
 	"DATA_GO_KR_SERVICE_KEY",
 }
 
-const PurposeTextKO = "StatPan Datapan은 공공데이터 기반 제품 및 연구 파이프라인을 위한 source-of-record 데이터 플랫폼입니다. 해당 data.go.kr API는 원천, freshness, coverage, 계약, runtime evidence를 갖춘 데이터 계층을 구축하기 위해 사용합니다. 인증키는 관리형 runtime secret에만 보관하며, 정기 수집이나 백필 전에 제한된 smoke check로 호출 가능 여부를 검증합니다."
-
 type Registry struct {
 	specs []Spec
 }

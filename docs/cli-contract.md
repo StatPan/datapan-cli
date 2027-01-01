@@ -1258,7 +1258,7 @@ trimmed during parsing.
 ## Application Help
 
 `datapan access` is the guided data.go.kr access helper. It may open the
-application page, copy reusable purpose text to the clipboard, print manual
+application page, copy only applicant-supplied text to the clipboard, print manual
 steps, show a bounded post-approval smoke command, and run explicit
 browser-backed access workflows only when the user asks for them.
 
@@ -1268,8 +1268,11 @@ The fast path is:
 datapan access <list-id> --start
 ```
 
-`--start` is equivalent to opening the application page and copying/showing the
-purpose text. JSON output should expose `application_url`, `purpose_text`,
+`--start` opens the page and shows guidance. No application is submitted.
+Only `--copy-purpose=TEXT` copies an applicant's own text; bare `--copy-purpose`
+leaves the clipboard unchanged. Write the actual use and key storage method,
+never the key. JSON exposes `purpose_guidance`, `purpose_required` (true when
+no text was supplied), `application_url`, `purpose_text` (empty by default),
 `next_steps`, `smoke_command`, and `registry_trust` so an agent can guide the
 user without scraping human prose. `smoke_command` may come from curated smoke metadata or be
 synthesized from the selected operation in the imported registry. `datapan
