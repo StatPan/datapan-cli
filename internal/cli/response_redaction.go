@@ -6,111 +6,135 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
-	"regexp"
-	"sort"
+	"strconv"
 	"strings"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/StatPan/datapan-cli/internal/datago"
 )
 
-// Build the representations once per response. Prefer the longest match when
-// an encoded value starts with the plaintext value.
 type keyFilter struct {
-	forms []string
+	key   string
 	count int
 }
 
-func newKeyFilter(key string) *keyFilter {
-	f := &keyFilter{}
-	if key == "" {
-		return f
+func newKeyFilter(key string) *keyFilter { return &keyFilter{key: normalizedKeyText(key)} }
+
+// Reduce completed escapes on a byte stack. Each reduction shortens the stack,
+// including when it completes another escape. Literal '+' is never a space.
+// The comparison buffer is never emitted as response data.
+func normalizedKeyText(s string) string {
+	if !strings.ContainsAny(s, `%\&`) {
+		return s
 	}
-	variants := []string{key}
-	for _, decode := range []func(string) (string, error){url.PathUnescape, url.QueryUnescape} {
-		if s, err := decode(key); err == nil && s != "" && s != key {
-			variants = append(variants, s)
-		}
-	}
-	seen := map[string]bool{}
-	for _, s := range variants {
-		for _, v := range []string{s, url.QueryEscape(s), url.PathEscape(s)} {
-			quoted, _ := json.Marshal(v)
-			for _, x := range []string{v, string(quoted[1 : len(quoted)-1]), strings.ReplaceAll(v, "/", `\/`)} {
-				if !seen[x] {
-					seen[x] = true
-					f.forms = append(f.forms, x)
-				}
+	buf := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		buf = append(buf, s[i])
+		for {
+			n := len(buf)
+			buf = reduceKeyEscape(buf)
+			if len(buf) == n {
+				break
 			}
 		}
 	}
-	sort.SliceStable(f.forms, func(i, j int) bool { return len(f.forms[i]) > len(f.forms[j]) })
-	return f
+	return string(buf)
 }
 
-// Normalize alternate spellings only for comparison, never for output.
-var escapedKeyPart = regexp.MustCompile(`\\(?:u[0-9a-fA-F]{4}|[/"\\bfnrt])|%[0-9a-fA-F]{2}`)
-
-func normalizedKeyText(s string) string {
-	if !strings.ContainsAny(s, `%\`) {
-		return s
+func reduceKeyEscape(b []byte) []byte {
+	n := len(b)
+	if n >= 3 && b[n-3] == '%' {
+		if v, err := strconv.ParseUint(string(b[n-2:]), 16, 8); err == nil {
+			return append(b[:n-3], byte(v))
+		}
 	}
-	return escapedKeyPart.ReplaceAllStringFunc(s, func(part string) string {
-		if part[0] == '%' {
-			return strings.ToUpper(part)
+	if n >= 2 && b[n-2] == '\\' {
+		if i := strings.IndexByte(`"\/bfnrt`, b[n-1]); i >= 0 {
+			return append(b[:n-2], "\"\\/\b\f\n\r\t"[i])
 		}
-		var decoded string
-		if json.Unmarshal([]byte(`"`+part+`"`), &decoded) == nil {
-			return decoded
+	}
+	if n >= 6 && b[n-6] == '\\' && b[n-5] == 'u' {
+		v, err := strconv.ParseUint(string(b[n-4:]), 16, 16)
+		if err != nil {
+			return b
 		}
-		return part
-	})
+		r := rune(v)
+		if !utf16.IsSurrogate(r) {
+			return utf8.AppendRune(b[:n-6], r)
+		}
+		if n >= 12 && b[n-12] == '\\' && b[n-11] == 'u' {
+			hi, err := strconv.ParseUint(string(b[n-10:n-6]), 16, 16)
+			if pair := utf16.DecodeRune(rune(hi), r); err == nil && pair != utf8.RuneError {
+				return utf8.AppendRune(b[:n-12], pair)
+			}
+		}
+	}
+	if b[n-1] == ';' {
+		// Only scan the current reference, not all preceding text.
+		i := n - 2
+		for i >= 0 && b[i] != '&' && b[i] != ';' {
+			i--
+		}
+		if i >= 0 && b[i] == '&' {
+			if r, ok := xmlReference(string(b[i+1 : n-1])); ok {
+				return utf8.AppendRune(b[:i], r)
+			}
+		}
+	}
+	return b
+}
+
+func xmlReference(name string) (rune, bool) {
+	switch name {
+	case "amp":
+		return '&', true
+	case "lt":
+		return '<', true
+	case "gt":
+		return '>', true
+	case "quot":
+		return '"', true
+	case "apos":
+		return '\'', true
+	}
+	if !strings.HasPrefix(name, "#") {
+		return 0, false
+	}
+	digits, base := name[1:], 10
+	if strings.HasPrefix(digits, "x") {
+		digits, base = digits[1:], 16
+	}
+	v, err := strconv.ParseUint(digits, base, 32)
+	return rune(v), err == nil && utf8.ValidRune(rune(v))
 }
 
 func (f *keyFilter) contains(s string) bool {
-	for _, v := range f.forms {
-		if strings.Contains(s, v) {
-			return true
-		}
-	}
-	return false
+	return f.key != "" && strings.Contains(normalizedKeyText(s), f.key)
 }
 
 func (f *keyFilter) text(s string) string {
-	if len(f.forms) == 0 {
+	if f.key == "" {
 		return s
 	}
-	for _, v := range f.forms {
-		if n := strings.Count(s, v); n > 0 {
-			f.count += n
-			s = strings.ReplaceAll(s, v, "REDACTED")
-		}
+	normal := normalizedKeyText(s)
+	n := strings.Count(normal, f.key)
+	if n == 0 {
+		return s
 	}
-	// When alternate escapes span a match, omit the entire diagnostic field.
-	if f.contains(normalizedKeyText(s)) {
-		f.count++
+	f.count += n
+	// Without a one-to-one source span, omit the diagnostic rather than
+	// outputting decoded text or a partial credential.
+	if normal != s {
 		return "REDACTED"
 	}
-	return s
+	return strings.ReplaceAll(s, f.key, "REDACTED")
 }
 
 func redactCredentialText(s, key string) string { return newKeyFilter(key).text(s) }
 
 func (f *keyFilter) exact(s string) bool {
-	for _, v := range f.forms {
-		if s == v {
-			return true
-		}
-	}
-	if normalized := normalizedKeyText(s); normalized != s {
-		for _, v := range f.forms {
-			if normalized == v {
-				return true
-			}
-		}
-	}
-	return false
+	return f.key != "" && normalizedKeyText(s) == f.key
 }
 
 // Edit only string tokens, not the decoded document: preserve numbers, duplicate
@@ -196,7 +220,7 @@ func checkedReceipt(report any, key string) ([]byte, error) {
 		return nil, err
 	}
 	f := newKeyFilter(key)
-	if f.contains(string(data)) || f.contains(normalizedKeyText(string(data))) {
+	if f.contains(string(data)) {
 		return nil, errors.New("인증키가 남아 있어 영수증 출력을 중단했습니다")
 	}
 	return data, nil
@@ -210,7 +234,7 @@ func printRedactions(w io.Writer, n int) {
 
 func redactResponseEnvelope(e datago.ResponseEnvelope, key string) (datago.ResponseEnvelope, error) {
 	f := newKeyFilter(key)
-	if len(f.forms) == 0 {
+	if f.key == "" {
 		return e, nil
 	}
 	unsafeBody := errors.New("응답 형식에서 인증키를 안전하게 가릴 수 없어 출력과 저장을 중단했습니다")
@@ -292,7 +316,7 @@ func (f *keyFilter) xmlBody(body string) (string, bool) {
 		out.WriteString(body[last:])
 		body = out.String()
 	}
-	if f.contains(normalizedKeyText(content.String())) || f.text(body) != body {
+	if f.contains(content.String()) || f.text(body) != body {
 		return "", false
 	}
 	return body, true

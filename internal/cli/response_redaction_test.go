@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,6 +25,27 @@ func TestResponseValueBoundaries(t *testing.T) {
 	}
 	if redactCredentialText("failed: "+key, "sample%2Btoken%2Fx%3D") != "failed: REDACTED" {
 		t.Error("decoded diagnostic")
+	}
+}
+
+func TestCredentialComparison(t *testing.T) {
+	const plain = "sample+token/x="
+	const control = `{"rows":["sample token/x=","sample+Token/x=","prefix-sample+token/x=","sample+token/x=!",1.10,9007199254740993]}`
+	for _, key := range []string{plain, url.QueryEscape(plain)} {
+		for i := 0; i <= len(plain); i++ {
+			value := plain[:i] + url.QueryEscape(url.QueryEscape(plain[i:]))
+			e, err := redactResponseEnvelope(datago.ResponseEnvelope{OK: true, Body: `{"data":["` + value + `"]}`, Message: "error: " + value + " " + value}, key)
+			if err != nil || e.Body != `{"data":["REDACTED"]}` || (e.Message != "REDACTED" && e.Message != "error: REDACTED REDACTED") || e.Redactions != 3 {
+				t.Fatal("credential comparison or count failed")
+			}
+			if data, err := checkedReceipt(map[string]string{"note": "x " + value}, key); err == nil || data != nil {
+				t.Fatal("unsafe receipt")
+			}
+		}
+		e, err := redactResponseEnvelope(datago.ResponseEnvelope{OK: true, Body: control}, key)
+		if err != nil || e.Body != control || e.Redactions != 0 {
+			t.Fatal("unrelated data changed")
+		}
 	}
 }
 
