@@ -10549,6 +10549,8 @@ func doctorNextSteps(registrySource string, credentialPresent bool) []string {
 	return steps
 }
 
+const purposeGuidance = "본인의 실제 이용 목적과 인증키 보관 방식을 직접 작성하세요. 키 값은 적지 마세요."
+
 func (a app) access(args []string, jsonOut bool) int {
 	localJSON, args := consumeBool(args, "--json")
 	jsonOut = jsonOut || localJSON
@@ -10572,16 +10574,23 @@ func (a app) access(args []string, jsonOut bool) int {
 		return a.accessRequest(args, jsonOut)
 	}
 	openBrowser, args := consumeBool(args, "--open")
+	// Bare --copy-purpose is guidance only. Only the =TEXT form supplies clipboard data.
 	copyPurpose, args := consumeBool(args, "--copy-purpose")
+	texts, args, err := consumeStrings(args, "--copy-purpose")
+	if err != nil || len(texts) > 1 || (len(texts) == 1 && (copyPurpose || strings.TrimSpace(texts[0]) == "")) {
+		return a.fail(exitUsage, "--copy-purpose=TEXT: 본인이 작성한 문구를 한 번만 지정하세요.")
+	}
+	purpose := ""
+	if len(texts) == 1 {
+		purpose = texts[0]
+	}
 	start, args := consumeBool(args, "--start")
-	showPurpose, args := consumeBool(args, "--purpose")
+	_, args = consumeBool(args, "--purpose")
 	if start {
 		openBrowser = true
-		copyPurpose = true
-		showPurpose = true
 	}
 	if len(args) != 1 {
-		return a.fail(exitUsage, "usage: datapan access <ref> [--open] [--copy-purpose] [--start] [--purpose] [--json]")
+		return a.fail(exitUsage, "usage: datapan access <ref> [--open] [--copy-purpose[=TEXT]] [--start] [--purpose] [--json]")
 	}
 	spec, code, ok := a.resolveOne(args[0], jsonOut)
 	if !ok {
@@ -10615,22 +10624,24 @@ func (a app) access(args []string, jsonOut bool) int {
 	}
 	copied := false
 	copyError := ""
-	if copyPurpose {
-		if err := copyToClipboardFunc(datago.PurposeTextKO); err != nil {
+	if purpose != "" {
+		if err := copyToClipboardFunc(purpose); err != nil {
 			copyError = err.Error()
 			if jsonOut {
 				if code := a.writeJSON(map[string]any{
-					"ok":              false,
-					"error":           "copy_failed",
-					"provider":        "data.go.kr",
-					"list_id":         spec.ID,
-					"title":           spec.Title,
-					"application_url": spec.ApplicationURL(),
-					"opened":          opened,
-					"purpose_copied":  false,
-					"purpose_text":    datago.PurposeTextKO,
-					"registry_trust":  trust,
-					"message":         err.Error(),
+					"ok":               false,
+					"error":            "copy_failed",
+					"provider":         "data.go.kr",
+					"list_id":          spec.ID,
+					"title":            spec.Title,
+					"application_url":  spec.ApplicationURL(),
+					"opened":           opened,
+					"purpose_copied":   false,
+					"purpose_text":     purpose,
+					"purpose_guidance": purposeGuidance,
+					"purpose_required": purpose == "",
+					"registry_trust":   trust,
+					"message":          err.Error(),
 				}); code != exitOK {
 					return code
 				}
@@ -10643,17 +10654,19 @@ func (a app) access(args []string, jsonOut bool) int {
 	smokeCommand := exampleGetCommand(spec)
 	nextSteps := applyNextSteps(spec, smokeCommand)
 	payload := map[string]any{
-		"ok":              true,
-		"provider":        "data.go.kr",
-		"list_id":         spec.ID,
-		"title":           spec.Title,
-		"application_url": spec.ApplicationURL(),
-		"opened":          opened,
-		"purpose_copied":  copied,
-		"purpose_text":    datago.PurposeTextKO,
-		"smoke_command":   smokeCommand,
-		"next_steps":      nextSteps,
-		"registry_trust":  trust,
+		"ok":               true,
+		"provider":         "data.go.kr",
+		"list_id":          spec.ID,
+		"title":            spec.Title,
+		"application_url":  spec.ApplicationURL(),
+		"opened":           opened,
+		"purpose_copied":   copied,
+		"purpose_text":     purpose,
+		"purpose_guidance": purposeGuidance,
+		"purpose_required": purpose == "",
+		"smoke_command":    smokeCommand,
+		"next_steps":       nextSteps,
+		"registry_trust":   trust,
 		"notes": []string{
 			"Do not paste API keys into issues, logs, screenshots, or chat.",
 			"data.go.kr usually requires per-service usage approval even when a generic service key exists.",
@@ -10675,9 +10688,11 @@ func (a app) access(args []string, jsonOut bool) int {
 		fmt.Fprintln(a.stdout, "Copied purpose text to clipboard.")
 	} else if copyError != "" {
 		fmt.Fprintf(a.stdout, "Could not copy purpose text: %s\n", copyError)
+		fmt.Fprintln(a.stdout, purposeGuidance)
+		return exitRequest
 	}
-	if showPurpose || !openBrowser {
-		fmt.Fprintf(a.stdout, "\nPurpose text:\n%s\n", datago.PurposeTextKO)
+	if copyPurpose {
+		fmt.Fprintln(a.stdout, "복사하지 않았습니다. 직접 쓴 문구만 --copy-purpose=TEXT로 복사할 수 있습니다.")
 	}
 	fmt.Fprintln(a.stdout, "\nNext steps:")
 	for i, step := range nextSteps {
@@ -10798,7 +10813,6 @@ func (a app) accessRequest(args []string, jsonOut bool) int {
 		ProfileDir:      profileDir,
 		BrowserPath:     browserPath,
 		BrowserDebugURL: browserDebugURL,
-		PurposeText:     datago.PurposeTextKO,
 		Apply:           apply,
 		Output:          output,
 		RegistryTrust:   &trust,
@@ -13275,7 +13289,7 @@ Usage:
   datapan auth audit --live --ref REF --operation NAME --output PATH [--timeout DURATION] [--json]
   datapan status [--json]
   datapan doctor [--json]
-  datapan access <ref> [--open] [--copy-purpose] [--start] [--purpose] [--json]
+  datapan access <ref> [--open] [--copy-purpose[=TEXT]] [--start] [--purpose] [--json]
   datapan access login [--headed] [--manual-login-wait-ms N] [--profile-dir PATH] [--browser-path PATH] [--browser-debug-url URL] [--json]
   datapan access <ref> [--dry-run|--apply] [--profile-dir PATH] [--browser-path PATH] [--browser-debug-url URL] [--json]
   datapan access plan --input VERIFICATION [--output PATH] [--limit N] [--profile-dir PATH] [--browser-path PATH] [--browser-debug-url URL] [--json]
@@ -13561,7 +13575,7 @@ Draft and verify repeatable datapan-registry release artifacts.`, true
 		return `Usage:
 	  datapan access record (--ref REF [--operation NAME] | --provider NAME --service NAME) --application-state unknown|requested|approved|rejected [--quota-state unknown|available|exhausted] [--rate-limit-state unknown|not_observed|observed] --observed-at RFC3339 [--source-contract manual_operator_observation] [--output PATH] [--json]
 	  datapan access status (--ref REF [--operation NAME] | --provider NAME --service NAME) [--input PATH] [--json]
-	  datapan access <ref> [--open] [--copy-purpose] [--start] [--purpose] [--json]
+	  datapan access <ref> [--open] [--copy-purpose[=TEXT]] [--start] [--purpose] [--json]
   datapan access login [--headed] [--manual-login-wait-ms N] [--profile-dir PATH] [--browser-path PATH] [--browser-debug-url URL] [--json]
   datapan access <ref> [--dry-run|--apply] [--profile-dir PATH] [--browser-path PATH] [--browser-debug-url URL] [--json]
   datapan access plan --input VERIFICATION [--output PATH] [--limit N] [--browser-debug-url URL] [--json]
@@ -15386,7 +15400,7 @@ func applyNextSteps(spec datago.Spec, smokeCommand string) []string {
 	steps := []string{
 		"Log in to data.go.kr with the account that owns your service key.",
 		"Open the application page and click 활용신청 if the service is not already approved.",
-		"Paste the purpose text into the usage-purpose field.",
+		purposeGuidance,
 		"Submit the application, then wait for approval if the portal marks it pending.",
 		"Keep the API key in an environment variable; do not paste it into docs, issues, logs, or chat.",
 	}

@@ -248,9 +248,10 @@ datapan head --input forecast.csv --format csv --limit 5
 ```
 
 `datapan access <list-id> --start` is the fast path for usage applications: it
-opens the data.go.kr application page, copies the standard purpose text to the
-clipboard when the OS supports it, prints the manual steps, and shows the smoke
-command to run after approval.
+opens the application page and shows manual steps. Write your actual purpose and
+how you store the key yourself. Never include the key. Neither `--start` nor bare
+`--copy-purpose` changes the clipboard. Only `--copy-purpose=TEXT` copies your
+own text. Command arguments may appear in shell history. No form is submitted.
 
 `datapan kit <ref>` turns one selected API operation into a local starter kit
 under `<dataset-id>-kit` by default: reusable params JSON, a curl script,
