@@ -272,7 +272,7 @@ Search can be narrowed with source metadata such as `--org`, `--category`,
 in the imported catalog; Datapan should not invent source categories.
 Search and show results include copyable next-step examples for `show`, `use`,
 starter-kit generation, `get`, `curl`, Postman export, OpenAPI export, and
-Go/Node/Python codegen when an operation has an endpoint.
+Go/Node/Python codegen when an operation has an allowed HTTPS endpoint.
 Generated examples fill common paging and response-format parameters such as
 `pageNo`, `numOfRows`, `_type`, `dataType`, and `resultType` with safe starter
 values, while unknown required parameters remain `VALUE`.
@@ -280,8 +280,10 @@ Search JSON also includes quick decision fields such as `callable`,
 `call_ready`, `call_route`, `call_provider`, `endpoint_host`,
 `default_operation`, approval metadata, data format, update date, and the
 data.go.kr application URL when the registry has those upstream values.
-`callable` means at least one endpoint exists; `call_ready` is stricter and
-marks routes Datapan currently treats as stable for `get`, such as the
+`callable` means at least one operation resolves to an allowed HTTPS endpoint.
+An HTTP address counts only if Datapan has a verified official HTTPS mapping
+for that operation. Datapan never guesses the URL. `call_ready` additionally
+requires all mandatory inputs and a supported `get` route, such as the
 data.go.kr gateway or a call-capable provider adapter.
 Credential parameters such as `serviceKey` and `authApiKey` stay out of those
 examples because Datapan reads the key from environment variables.
@@ -463,10 +465,9 @@ longer `catalog verify` form.
 Use `datapan list` or `datapan ls` when you want a data-CLI-style dataset list
 without inventing a search term. They accept the same `--org`, `--category`,
 `--priority`, `--provider`, `--callable`, `--call-ready`, `--limit`, and
-`--json` options as `search`. `--callable` returns only specs that have at
-least one operation endpoint, so it is the quickest path when you want
-something Datapan can turn into `get`, `curl`, Postman, OpenAPI, or generated
-client code. Every result also reports `support_status`, `cli_executable`, and
+`--json` options as `search`. `--callable` returns only specs with at least
+one allowed HTTPS operation. It does not guarantee a successful request.
+Every result also reports `support_status`, `cli_executable`, and
 `support_action`. `supported` identifies the data.go.kr gateway path,
 `external` makes the separate-provider boundary explicit, and `unsupported`
 identifies operations Datapan must not execute. A call-capable external adapter
@@ -484,7 +485,7 @@ OpenAPI, Go/Node/Python codegen commands, and ordered `next_steps` in one respon
 `KEY=VALUE` tokens as parameter overrides, uses safe starter values for common
 paging/format fields, and keeps auth parameters in environment variables. Add
 `--any` only when you intentionally want callable but not-yet-ready routes
-included in the selection.
+included in the selection. It does not relax the HTTPS requirement.
 Use `datapan coverage --json` when you want the high-level claim/gap dashboard:
 registry size, callable coverage, external adapter coverage, provider split
 readiness, optional runtime evidence from `--verification REPORT`, and optional

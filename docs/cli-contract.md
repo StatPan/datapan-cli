@@ -192,8 +192,10 @@ operation. Each result should also expose decision metadata such as `callable`,
 `call_ready`, `call_route`, `call_provider`, `endpoint_host`,
 `default_operation`, `data_format`, approval state, register status,
 `updated_at`, and `application_url` when those upstream values are available.
-`callable` means the catalog has at least one operation endpoint. `call_ready`
-is stricter: it is true only for routes Datapan currently treats as stable for
+`callable` means at least one operation resolves to an allowed HTTPS endpoint.
+An HTTP endpoint qualifies only through a verified official HTTPS mapping for
+that exact dataset, operation and address. `call_ready` additionally requires
+available required inputs and a route Datapan currently treats as stable for
 `get` automation, such as the data.go.kr gateway or a call-capable provider
 adapter. `call_route` should use stable values such as `data_go_kr_gateway`,
 `provider_adapter`, `provider_adapter_verification_only`, `generic_external`,
@@ -207,8 +209,8 @@ or starter-kit generation.
 `list` and `ls` accept the same source metadata filters as `search`;
 unlike `search`, they may run with no query or filters and should return a
 bounded dataset list. `--callable` is also accepted by `search`, `list`, and
-`ls`; it filters results to specs with at least one operation endpoint and may
-be used without a search query. `--call-ready` is also accepted by `search`,
+`ls`; it filters results to specs with at least one allowed HTTPS operation and
+may be used without a search query. `--call-ready` is also accepted by `search`,
 `list`, and `ls`; it filters to specs with at least one `call_ready` operation.
 `--ready` is a short human-friendly alias for `--call-ready`. `datapan ready`
 is a top-level shortcut for `datapan list --call-ready` and should accept the
@@ -255,7 +257,9 @@ metadata, generated commands, ordered `next_steps`, and bounded alternatives. It
 starter values for common paging/format parameters, preserve unknown required
 parameters as `VALUE`, and never include credential parameters in generated
 params or commands. `--any` may widen selection to callable but not-yet-ready
-routes; without `--any`, a no-match result must return `ok:false`,
+routes, never to HTTP-only operations. For a blocked address, report the HTTPS
+restriction and point to the provider’s HTTPS address or original site.
+Without `--any`, a no-match result must return `ok:false`,
 `error:"not_found"`, and exit code 2.
 Successful `try` output includes `registry_trust` and the selected operation's
 verification status, reason, timestamp, and explicit freshness boundary.

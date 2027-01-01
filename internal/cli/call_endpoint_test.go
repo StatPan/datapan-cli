@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -67,16 +68,17 @@ func TestEffectiveCallEndpoint(t *testing.T) {
 
 func TestCommandDecisionMatrix(t *testing.T) {
 	const secure = `{"name":"safe","endpoint":"https://apis.data.go.kr/test/safe"}`
-	const plain = `{"name":"plain","endpoint":"http://example.test/test/plain"}`
+	const plain = `{"name":"plain","endpoint":"http://example.test/plain"}`
 	for _, tc := range []struct {
 		name, ops string
 		ready     bool
+		refusal   string
 	}{
-		{"https", secure, true},
-		{"http", plain, false},
-		{"mixed", plain + "," + secure, true},
-		{"absent", `{"name":"none"}`, false},
-		{"missing", `{"name":"safe","endpoint":"https://apis.data.go.kr/test/safe","request_params":[{"name":"stationId"}]}`, false},
+		{"https", secure, true, ""},
+		{"http", plain, false, errKeyHTTPS.Error()},
+		{"mixed", plain + "," + secure, true, ""},
+		{"absent", `{"name":"none"}`, false, ""},
+		{"missing", `{"name":"safe","endpoint":"https://apis.data.go.kr/test/safe","request_params":[{"name":"stationId"}]}`, false, "stationId"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Chdir(t.TempDir())
@@ -84,7 +86,10 @@ func TestCommandDecisionMatrix(t *testing.T) {
 			if err := os.WriteFile("registry.json", []byte(registry), 0600); err != nil {
 				t.Fatal(err)
 			}
-			env := fakeEnv{"DATAPAN_REGISTRY_PATH": "registry.json", "DATA_PORTAL_API_KEY": "synthetic-only"}
+			env := fakeEnv{"DATAPAN_REGISTRY_PATH": "registry.json", "DATA_PORTAL_API_KEY": "reviewSyntheticOnly"}
+			if tc.name == "http" || tc.name == "mixed" {
+				checkReview286Guidance(t, env, tc.ready)
+			}
 			for _, cmd := range []struct {
 				args  []string
 				sends bool
@@ -111,6 +116,9 @@ func TestCommandDecisionMatrix(t *testing.T) {
 					return pacedTestResponse(200, `{"data":[{"value":1}]}`, ""), nil
 				})
 				code, out, stderr := runTest(cmd.args, env, client)
+				if tc.refusal != "" && !strings.Contains(out+stderr, tc.refusal) {
+					t.Errorf("%v missing refusal: %q", cmd.args, tc.refusal)
+				}
 				ready := code == 0
 				switch cmd.args[0] {
 				case "search", "show":
@@ -127,9 +135,6 @@ func TestCommandDecisionMatrix(t *testing.T) {
 					if code != 0 || !strings.Contains(out, `"call_ready":`) {
 						t.Errorf("%v missing readiness", cmd.args)
 					}
-					if tc.name == "missing" && !strings.Contains(out, "stationId") {
-						t.Error("missing condition not shown")
-					}
 				case "try":
 					if ready && !strings.Contains(out, `"operation": "safe"`) {
 						t.Error("wrong selection")
@@ -137,9 +142,6 @@ func TestCommandDecisionMatrix(t *testing.T) {
 				default:
 					if ready && !cmd.sends && !strings.Contains(out, "apis.data.go.kr/test/safe") {
 						t.Error("wrong preview")
-					}
-					if tc.name == "missing" && !strings.Contains(out+stderr, "stationId") {
-						t.Errorf("%v missing input name", cmd.args)
 					}
 				}
 				want := 0
@@ -150,9 +152,6 @@ func TestCommandDecisionMatrix(t *testing.T) {
 					t.Errorf("%v ready=%t calls=%d code=%d", cmd.args, ready, calls, code)
 				}
 				if tc.name == "missing" && cmd.args[0] != "search" && cmd.args[0] != "show" {
-					if !strings.Contains(out+stderr, "stationId") {
-						t.Errorf("%v missing condition", cmd.args)
-					}
 					code, _, _ := runTest(append(cmd.args, "stationId=123"), env, client)
 					if code != 0 || (calls == 1) != cmd.sends {
 						t.Errorf("%v supplied condition code=%d calls=%d", cmd.args, code, calls)
@@ -161,11 +160,69 @@ func TestCommandDecisionMatrix(t *testing.T) {
 				if tc.name == "mixed" && cmd.args[0] != "search" && cmd.args[0] != "show" {
 					calls = 0
 					code, out, stderr := runTest(append(cmd.args, "--operation", "plain"), env, client)
-					if code == 0 || calls != 0 || !strings.Contains(out+stderr, "HTTPS") {
+					if code == 0 || calls != 0 || !strings.Contains(out+stderr, errKeyHTTPS.Error()) {
 						t.Errorf("%v replaced explicit choice", cmd.args)
 					}
 				}
 			}
 		})
+	}
+}
+
+// Additional command rows from the independent TestReview286Guidance.
+func checkReview286Guidance(t *testing.T, env fakeEnv, mixed bool) {
+	t.Helper()
+	for _, args := range [][]string{
+		{"use", "999"},
+		{"kit", "999", "--output-dir", "kit"},
+		{"params", "999", "--output", "params.json"},
+		{"try", "Synthetic"},
+		{"try", "Synthetic", "--any"},
+		{"get", "999", "--dry-run"},
+		{"sync", "999", "--output-dir", "cache"},
+		{"export", "--format", "postman", "999", "--output", "postman.json"},
+		{"export", "--format", "openapi", "999", "--output", "openapi.json"},
+	} {
+		for _, explicit := range []bool{false, true} {
+			cmd := append([]string{}, args...)
+			if explicit {
+				cmd = append(cmd, "--operation", "plain")
+			}
+			calls := 0
+			mock := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.URL.Scheme != "https" || r.URL.Host != "apis.data.go.kr" || r.URL.Path != "/test/safe" {
+					t.Fatal("unexpected destination")
+				}
+				return pacedTestResponse(200, `{"data":[{"value":1}]}`, ""), nil
+			})
+			status, out, diag := runTest(append(cmd, "--json"), env, mock)
+			if !mixed || explicit {
+				if args[0] == "try" {
+					code, text, stderr := runTest(cmd, env, mock)
+					if code == 0 || !strings.Contains(text+stderr, errKeyHTTPS.Error()) {
+						t.Errorf("%v: missing HTTPS guidance in text mode", cmd)
+					}
+				}
+				if status == 0 || calls != 0 || !strings.Contains(out+diag, errKeyHTTPS.Error()) {
+					t.Errorf("%v: expected HTTPS refusal and alternative, status=%d calls=%d", cmd, status, calls)
+				}
+				continue
+			}
+			want := 0
+			if args[0] == "sync" {
+				want = 1
+			}
+			if status != 0 || calls != want {
+				t.Errorf("%v: status=%d calls=%d", cmd, status, calls)
+			}
+			switch args[0] {
+			case "use", "kit", "params", "try":
+				var payload struct{ Operation string }
+				if err := json.Unmarshal([]byte(out), &payload); err != nil || payload.Operation != "safe" {
+					t.Errorf("%v: expected safe default", cmd)
+				}
+			}
+		}
 	}
 }

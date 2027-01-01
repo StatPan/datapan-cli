@@ -856,34 +856,44 @@ func (a app) try(args []string, jsonOut bool) int {
 	if query == "" && filters == (datago.SearchFilters{}) {
 		return a.fail(exitUsage, "usage: datapan try [query] [KEY=VALUE ...] [--org NAME] [--category NAME] [--provider NAME] [--priority P0] [--operation NAME] [--any] [--params-output PATH] [--output-dir DIR] [--json]")
 	}
-	candidates := a.reg.Search(query, 0, filters)
+	matches := a.reg.Search(query, 0, filters)
 	trust := a.localRegistryTrust()
 	verificationIndex := installedOperationVerificationIndex()
+	var candidates []datago.Spec
 	if anyCallable {
-		candidates = filterCallableSpecs(candidates)
+		candidates = filterCallableSpecs(matches)
 	} else {
-		if len(candidates) == 1 {
-			spec := candidates[0]
-			op, allowed := selectCallOperation(spec, operationName, overrides)
-			if !allowed && operationName != "" && op.Endpoint != "" {
-				return a.mapError(errKeyHTTPS, jsonOut)
-			}
-			if allowed {
+		if len(matches) == 1 {
+			spec := matches[0]
+			if op, allowed := selectCallOperation(spec, operationName, overrides); allowed {
 				if missing := callRouteWithParams(spec, op, overrides).Missing; len(missing) > 0 {
 					return a.mapError(fmt.Errorf("필수 조건을 입력하세요: %s", strings.Join(missing, ", ")), jsonOut)
 				}
 			}
 		}
-		eligible := candidates[:0]
-		for _, spec := range candidates {
+		for _, spec := range matches {
 			if _, ok := bestTryOperation(spec, operationName, true, overrides); ok {
-				eligible = append(eligible, spec)
+				candidates = append(candidates, spec)
 			}
 		}
-		candidates = eligible
 	}
 	sortReadySpecs(candidates)
 	if len(candidates) == 0 {
+		// Don't blame HTTPS if a permitted route merely lacks readiness.
+		var refusal error
+		for _, spec := range matches {
+			op, allowed := selectCallOperation(spec, operationName, overrides)
+			if allowed {
+				refusal = nil
+				break
+			}
+			if op.Endpoint != "" {
+				refusal = operationSelectionError(spec, operationName, op)
+			}
+		}
+		if refusal != nil {
+			return a.mapError(refusal, jsonOut)
+		}
 		if jsonOut {
 			if code := a.writeJSON(map[string]any{
 				"ok":              false,
@@ -903,6 +913,9 @@ func (a app) try(args []string, jsonOut bool) int {
 	spec := candidates[0]
 	op, ok := bestTryOperation(spec, operationName, !anyCallable, overrides)
 	if !ok {
+		if rejected, allowed := selectCallOperation(spec, operationName, overrides); !allowed {
+			return a.mapError(operationSelectionError(spec, operationName, rejected), jsonOut)
+		}
 		return a.mapError(fmt.Errorf("no matching operation for %s; use --any to inspect callable but not-ready routes", spec.ID), jsonOut)
 	}
 	if paramsOutput == "" {
@@ -5514,11 +5527,14 @@ func operationSupport(spec datago.Spec, op datago.Operation) operationSupportMet
 }
 
 func specSupport(spec datago.Spec) operationSupportMetadata {
-	var external *operationSupportMetadata
+	var external, blocked *operationSupportMetadata
 	for _, op := range spec.Operations {
 		support := operationSupport(spec, op)
 		if support.Status == "supported" {
 			return support
+		}
+		if support.Status == "unsupported" && support.Action == "use_external_provider" {
+			blocked = &support
 		}
 		if support.Status == "external" && external == nil {
 			copy := support
@@ -5527,6 +5543,9 @@ func specSupport(spec datago.Spec) operationSupportMetadata {
 	}
 	if external != nil {
 		return *external
+	}
+	if blocked != nil {
+		return *blocked
 	}
 	return operationSupportMetadata{Status: "unsupported", Action: "not_executable", Reason: "no supported API operations"}
 }
@@ -5586,6 +5605,16 @@ func specCallRoute(spec datago.Spec) callRouteMetadata {
 		}
 	}
 	return callRouteMetadata{Route: "not_callable"}
+}
+
+func operationSelectionError(spec datago.Spec, name string, rejected datago.Operation) error {
+	if rejected.Endpoint != "" {
+		return errKeyHTTPS
+	}
+	if name == "" {
+		return fmt.Errorf("spec %s has no callable operation endpoint yet", spec.ID)
+	}
+	return fmt.Errorf("unknown operation %q for %s", name, spec.ID)
 }
 
 func selectCallOperation(spec datago.Spec, name string, params map[string]string) (datago.Operation, bool) {
@@ -8205,13 +8234,7 @@ func (a app) useOrKit(args []string, jsonOut bool, defaultKitOutput bool) int {
 	}
 	op, ok := selectCallOperation(spec, operation, overrides)
 	if !ok {
-		if op.Endpoint != "" {
-			return a.mapError(errKeyHTTPS, jsonOut)
-		}
-		if operation == "" {
-			return a.mapError(fmt.Errorf("spec %s has no callable operation endpoint yet", spec.ID), jsonOut)
-		}
-		return a.mapError(fmt.Errorf("unknown operation %q for %s", operation, spec.ID), jsonOut)
+		return a.mapError(operationSelectionError(spec, operation, op), jsonOut)
 	}
 	if err := unsupportedOperationError(spec, op); err != nil {
 		return a.mapError(err, jsonOut)
@@ -8407,13 +8430,7 @@ func (a app) params(args []string, jsonOut bool) int {
 	}
 	op, ok := selectCallOperation(spec, operation, overrides)
 	if !ok {
-		if op.Endpoint != "" {
-			return a.mapError(errKeyHTTPS, jsonOut)
-		}
-		if operation == "" {
-			return a.mapError(fmt.Errorf("spec %s has no callable operation endpoint yet", spec.ID), jsonOut)
-		}
-		return a.mapError(fmt.Errorf("unknown operation %q for %s", operation, spec.ID), jsonOut)
+		return a.mapError(operationSelectionError(spec, operation, op), jsonOut)
 	}
 	if err := unsupportedOperationError(spec, op); err != nil {
 		return a.mapError(err, jsonOut)
@@ -13311,13 +13328,7 @@ func (a app) curlExportPlanForRef(ref, operation string, params map[string]strin
 	spec := result.Spec
 	op, ok := selectCallOperation(spec, operation, params)
 	if !ok {
-		if op.Endpoint != "" {
-			return curlExportPlan{}, errKeyHTTPS
-		}
-		if operation == "" {
-			return curlExportPlan{}, fmt.Errorf("spec %s has no callable operation endpoint yet", spec.ID)
-		}
-		return curlExportPlan{}, fmt.Errorf("unknown operation %q for %s", operation, spec.ID)
+		return curlExportPlan{}, operationSelectionError(spec, operation, op)
 	}
 	values, missing := callInputs(spec, op, params)
 	if len(missing) > 0 {
@@ -14087,13 +14098,7 @@ func (a app) requestPlanForCall(ref, operation string, params map[string]string,
 	spec := result.Spec
 	op, ok := selectCallOperation(spec, operation, params)
 	if !ok {
-		if op.Endpoint != "" {
-			return requestPlan{}, "", errKeyHTTPS
-		}
-		if operation == "" {
-			return requestPlan{}, "", fmt.Errorf("spec %s has no callable operation endpoint yet", spec.ID)
-		}
-		return requestPlan{}, "", fmt.Errorf("unknown operation %q for %s", operation, spec.ID)
+		return requestPlan{}, "", operationSelectionError(spec, operation, op)
 	}
 	return a.requestPlanWithOptions(spec, op, params, nil, allowMissingKey)
 }
@@ -14613,14 +14618,15 @@ public StatPan/datapan-registry Hugging Face Dataset revision into
   datapan search [query] [--org NAME] [--category NAME] [--priority P0] [--provider NAME] [--callable] [--call-ready] [--json] [--limit N]
   datapan ready [query] [--org NAME] [--category NAME] [--priority P0] [--provider NAME] [--json] [--limit N]
 
-Find public data APIs. Use --call-ready when you only want APIs Datapan can
-plan or call from the local machine.`, true
+Find public data APIs. --callable requires an operation with an allowed HTTPS
+endpoint. --call-ready also requires a supported route and required inputs.`, true
 	case "try":
 		return `Usage:
   datapan try [query] [KEY=VALUE ...] [--org NAME] [--category NAME] [--provider NAME] [--priority P0] [--operation NAME] [--any] [--params-output PATH] [--output-dir DIR] [--json]
 
 Pick the best matching call-ready API and return the next commands for params,
-dry-run, get, curl, Postman, OpenAPI, codegen, access, and starter-kit workflow steps.`, true
+dry-run, get, curl, Postman, OpenAPI, codegen, access, and starter-kit workflow steps.
+--any relaxes readiness only; an allowed HTTPS endpoint is still required.`, true
 	case "coverage":
 		return `Usage:
   datapan coverage [--registry PATH] [--verification REPORT] [--route-disposition REPORT] [--limit N] [--json]
