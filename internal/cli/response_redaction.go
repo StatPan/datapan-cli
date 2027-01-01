@@ -1,11 +1,13 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"strconv"
 	"strings"
 	"unicode/utf16"
@@ -258,6 +260,8 @@ func redactResponseEnvelope(e datago.ResponseEnvelope, key string) (datago.Respo
 	e.URL = f.text(e.URL)
 	e.Message = f.text(e.Message)
 	e.Provider = f.text(e.Provider)
+	e.Dataset = f.text(e.Dataset)
+	e.Operation = f.text(e.Operation)
 	e.SemanticStatus = f.text(e.SemanticStatus)
 	e.ProviderStatus = f.providerStatus(e.ProviderStatus)
 	e.Redactions += f.count
@@ -320,4 +324,41 @@ func (f *keyFilter) xmlBody(body string) (string, bool) {
 		return "", false
 	}
 	return body, true
+}
+
+// Registry identities and endpoints must never be rewritten to masking tokens.
+// Check decoded metadata before enrichment, diffing or persistence.
+func fetchPublicCatalog(ctx context.Context, client datago.HTTPClient, opts datago.ImportOptions) ([]datago.OpenDataListRow, datago.ImportResult, error) {
+	rows, result, err := datago.FetchDataGoKrOpenDataList(ctx, client, opts)
+	f := newKeyFilter(opts.ServiceKey)
+	if err != nil {
+		return nil, result, errors.New(f.text(err.Error()))
+	}
+	for i := range rows {
+		row := reflect.ValueOf(&rows[i]).Elem()
+		for j := 0; j < row.NumField(); j++ {
+			field := row.Field(j)
+			if field.Kind() == reflect.Int {
+				continue
+			} // request count
+			if field.Kind() != reflect.String || f.contains(field.String()) {
+				return nil, result, errors.New("목록에서 인증키를 안전하게 제외할 수 없어 저장을 중단했습니다")
+			}
+		}
+	}
+	return rows, result, nil
+}
+
+func protectedParams(params map[string]string, key string) map[string]string {
+	if len(params) == 0 {
+		return params
+	}
+	f := newKeyFilter(key)
+	out := make(map[string]string, len(params))
+	for name, value := range params {
+		if !f.contains(name) {
+			out[name] = f.text(value)
+		}
+	}
+	return out
 }

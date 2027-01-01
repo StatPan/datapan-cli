@@ -1233,9 +1233,9 @@ func (a app) searchOrList(args []string, jsonOut bool, allowEmpty bool) int {
 		if spec.SourceCategory != "" {
 			fmt.Fprintf(a.stdout, "  source category: %s\n", spec.SourceCategory)
 		}
-		if len(spec.Operations) > 0 {
-			fmt.Fprintf(a.stdout, "  default operation: %s\n", spec.Operations[0].Name)
-			printVerificationBrief(a.stdout, verificationContextForOperation(verificationIndex, spec, spec.Operations[0]))
+		printOperationChoice(a.stdout, spec)
+		if op, ok := selectCallOperation(spec, "", nil); ok {
+			printVerificationBrief(a.stdout, verificationContextForOperation(verificationIndex, spec, op))
 		}
 		callRoute := specCallRoute(spec)
 		if !callRoute.Ready {
@@ -1402,7 +1402,7 @@ func (a app) catalogImport(args []string, jsonOut bool) int {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	rows, result, err := datago.FetchDataGoKrOpenDataList(ctx, healthSingleRequestClient(a.http), datago.ImportOptions{
+	rows, result, err := fetchPublicCatalog(ctx, healthSingleRequestClient(a.http), datago.ImportOptions{
 		ServiceKey: key,
 		Page:       page,
 		PerPage:    perPage,
@@ -1575,7 +1575,7 @@ func (a app) catalogUpdate(args []string, jsonOut bool) int {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), catalogListTimeout(true, enrichLinkDetails, enrichLimit))
 	defer cancel()
-	rows, result, err := datago.FetchDataGoKrOpenDataList(ctx, healthSingleRequestClient(a.http), datago.ImportOptions{
+	rows, result, err := fetchPublicCatalog(ctx, healthSingleRequestClient(a.http), datago.ImportOptions{
 		ServiceKey: key,
 		Page:       1,
 		PerPage:    perPage,
@@ -5450,6 +5450,7 @@ func studioDatasetCards(specs []datago.Spec) []map[string]any {
 			"examples":         specExampleCommands(spec),
 			"operations":       showOperationSummaries(spec),
 		}
+		addOperationChoice(card, spec)
 		addCallRouteFields(card, specCallRoute(spec))
 		addOperationSupportFields(card, specSupport(spec))
 		access := showAccessSummary(spec)
@@ -5547,8 +5548,36 @@ func unsupportedOperationError(spec datago.Spec, op datago.Operation) error {
 	return fmt.Errorf("operation %q for %s is %s and is not executable by datapan-cli: %s", op.Name, spec.ID, support.Status, support.Reason)
 }
 
+func skippedHTTP(spec datago.Spec) []map[string]string {
+	var skipped []map[string]string
+	for _, op := range spec.Operations {
+		if _, allowed := datago.ResolveCallOperation(spec, op); !allowed && strings.HasPrefix(strings.ToLower(strings.TrimSpace(op.Endpoint)), "http://") {
+			skipped = append(skipped, map[string]string{"name": op.Name, "reason": "HTTP 전용"})
+		}
+	}
+	return skipped
+}
+
+func printOperationChoice(w io.Writer, spec datago.Spec) {
+	if op, ok := selectCallOperation(spec, "", nil); ok {
+		fmt.Fprintf(w, "  default operation: %s\n", op.Name)
+	}
+	for _, skip := range skippedHTTP(spec) {
+		fmt.Fprintf(w, "  skipped operation: %s (%s)\n", skip["name"], skip["reason"])
+	}
+}
+
+func addOperationChoice(item map[string]any, spec datago.Spec) {
+	if op, ok := selectCallOperation(spec, "", nil); ok {
+		item["default_operation"] = op.Name
+	}
+	if skipped := skippedHTTP(spec); len(skipped) > 0 {
+		item["skipped_operations"] = skipped
+	}
+}
+
 func specCallRoute(spec datago.Spec) callRouteMetadata {
-	if op, ok := bestTryOperation(spec, "", false, nil); ok {
+	if op, ok := selectCallOperation(spec, "", nil); ok {
 		return operationCallRoute(spec, op)
 	}
 	for _, op := range spec.Operations {
@@ -6842,7 +6871,9 @@ func (a app) catalogVerify(args []string, jsonOut bool) int {
 			result.Reason = redactCredentialText(result.Reason, credential.Value)
 			result.URL = redactCredentialText(result.URL, credential.Value)
 			result.ProviderStatus = newKeyFilter(credential.Value).providerStatus(result.ProviderStatus)
-			result.Params = publicProbeParams(result.Params)
+			result.Params = protectedParams(publicProbeParams(result.Params), credential.Value)
+			result.SemanticStatus = redactCredentialText(result.SemanticStatus, credential.Value)
+			result.BodyShape = redactCredentialText(result.BodyShape, credential.Value)
 			if result.Reason == "missing_auth" {
 				authMissing = true
 			}
@@ -6859,18 +6890,20 @@ func (a app) catalogVerify(args []string, jsonOut bool) int {
 			results = append(results, datago.NewSkippedVerificationResult(candidate, ""))
 			continue
 		}
-		if _, _, ok := a.resolveKeyValue(); !ok {
+		_, gatewayKey, configured := a.resolveKeyValue()
+		if !configured {
 			authMissing = true
 			results = append(results, datago.NewSkippedVerificationResult(candidate, "missing_auth"))
 			continue
 		}
+		reportParams := protectedParams(publicProbeParams(candidate.Params), gatewayKey)
 		var resolved *datago.VerificationCandidate
 		if useRequiredness {
 			resolved = &candidate
 		}
 		plan, _, err := a.requestPlanWithInputs(candidate.Spec, candidate.Operation, candidate.Params, resolved)
 		if err != nil {
-			_, key, _ := a.resolveKeyValue()
+
 			results = append(results, datago.VerificationResult{
 				DatasetID:       candidate.Spec.ID,
 				Title:           candidate.Spec.Title,
@@ -6879,9 +6912,9 @@ func (a app) catalogVerify(args []string, jsonOut bool) int {
 				EndpointHost:    candidate.EndpointHost,
 				DependencyClass: candidate.DependencyClass,
 				Status:          "failed",
-				Reason:          safeExecutionError(err, requestPlan{Credential: providers.Credential{Value: key}}),
+				Reason:          safeExecutionError(err, requestPlan{Credential: providers.Credential{Value: gatewayKey}}),
 				VerifiedAt:      generatedAt,
-				Params:          candidate.Params,
+				Params:          reportParams,
 			})
 			continue
 		}
@@ -6902,7 +6935,7 @@ func (a app) catalogVerify(args []string, jsonOut bool) int {
 				Reason:          safeExecutionError(err, plan),
 				VerifiedAt:      generatedAt,
 				URL:             plan.RedactedURL,
-				Params:          candidate.Params,
+				Params:          reportParams,
 				DurationMS:      durationMS,
 			})
 			continue
@@ -6927,7 +6960,7 @@ func (a app) catalogVerify(args []string, jsonOut bool) int {
 			SemanticStatus:  envelope.SemanticStatus,
 			ProviderStatus:  envelope.ProviderStatus,
 			URL:             envelope.URL,
-			Params:          candidate.Params,
+			Params:          reportParams,
 			BodyShape:       verificationBodyShape(envelope),
 			DurationMS:      durationMS,
 		})
@@ -8042,6 +8075,7 @@ func (a app) info(args []string, jsonOut bool) int {
 			}
 		}
 	}
+	printOperationChoice(a.stdout, spec)
 	if len(spec.Operations) > 0 {
 		fmt.Fprintln(a.stdout, "  operations:")
 		for index, summary := range showOperationSummaries(spec) {
@@ -8106,7 +8140,7 @@ func (a app) info(args []string, jsonOut bool) int {
 }
 
 func showPayload(spec datago.Spec, trust registryTrustContext, verificationIndex operationVerificationIndex) map[string]any {
-	return map[string]any{
+	item := map[string]any{
 		"ok":             true,
 		"spec":           spec,
 		"dataset_url":    canonicalDatasetLink(spec.ID, "cli", "show"),
@@ -8116,6 +8150,8 @@ func showPayload(spec datago.Spec, trust registryTrustContext, verificationIndex
 		"registry_trust": trust,
 		"examples":       specExampleCommands(spec),
 	}
+	addOperationChoice(item, spec)
+	return item
 }
 
 func (a app) use(args []string, jsonOut bool) int {
@@ -8537,17 +8573,11 @@ func limitParams(params []datago.Param, limit int) []datago.Param {
 }
 
 func exampleGetCommand(spec datago.Spec) string {
-	if len(spec.Operations) == 0 {
+	op, ok := selectCallOperation(spec, "", nil)
+	if !ok {
 		return ""
 	}
-	if spec.Smoke != nil {
-		if op, ok := spec.CallOperation(spec.Smoke.Operation); ok && operationSupport(spec, op).Executable {
-			if smoke := spec.SmokeCommand(); smoke != "" {
-				return smoke
-			}
-		}
-	}
-	return exampleCommandForOperation(spec, spec.Operations[0])
+	return exampleCommandForOperation(spec, op)
 }
 
 func exampleCommandForOperation(spec datago.Spec, op datago.Operation) string {
@@ -8984,11 +9014,8 @@ func showCommand(spec datago.Spec) string {
 }
 
 func exampleUseCommand(spec datago.Spec) string {
-	if len(spec.Operations) == 0 {
-		return ""
-	}
-	op := spec.Operations[0]
-	if !operationSupport(spec, op).Executable {
+	op, ok := selectCallOperation(spec, "", nil)
+	if !ok || !operationSupport(spec, op).Executable {
 		return ""
 	}
 	args := []string{"datapan", "use", spec.ID}
@@ -9005,11 +9032,8 @@ func exampleUseCommand(spec datago.Spec) string {
 }
 
 func exampleKitCommand(spec datago.Spec) string {
-	if len(spec.Operations) == 0 {
-		return ""
-	}
-	op := spec.Operations[0]
-	if !operationSupport(spec, op).Executable {
+	op, ok := selectCallOperation(spec, "", nil)
+	if !ok || !operationSupport(spec, op).Executable {
 		return ""
 	}
 	args := []string{"datapan", "kit", spec.ID}
@@ -9027,11 +9051,8 @@ func exampleKitCommand(spec datago.Spec) string {
 }
 
 func exampleParamsCommand(spec datago.Spec) string {
-	if len(spec.Operations) == 0 {
-		return ""
-	}
-	op := spec.Operations[0]
-	if !operationSupport(spec, op).Executable {
+	op, ok := selectCallOperation(spec, "", nil)
+	if !ok || !operationSupport(spec, op).Executable {
 		return ""
 	}
 	args := []string{"datapan", "params", spec.ID}
@@ -9043,11 +9064,8 @@ func exampleParamsCommand(spec datago.Spec) string {
 }
 
 func exampleExportCommand(spec datago.Spec, format string) string {
-	if len(spec.Operations) == 0 {
-		return ""
-	}
-	op := spec.Operations[0]
-	if !operationSupport(spec, op).Executable {
+	op, ok := selectCallOperation(spec, "", nil)
+	if !ok || !operationSupport(spec, op).Executable {
 		return ""
 	}
 	args := []string{"datapan"}
@@ -9078,11 +9096,8 @@ func exampleExportCommand(spec datago.Spec, format string) string {
 }
 
 func exampleCodegenCommand(spec datago.Spec, target string) string {
-	if len(spec.Operations) == 0 {
-		return ""
-	}
-	op := spec.Operations[0]
-	if !operationSupport(spec, op).Executable {
+	op, ok := selectCallOperation(spec, "", nil)
+	if !ok || !operationSupport(spec, op).Executable {
 		return ""
 	}
 	args := []string{"datapan", "codegen", target, spec.ID}
@@ -9161,9 +9176,7 @@ func specSummaries(specs []datago.Spec) []map[string]any {
 		}
 		addCallRouteFields(item, specCallRoute(spec))
 		addOperationSupportFields(item, specSupport(spec))
-		if len(spec.Operations) > 0 {
-			item["default_operation"] = spec.Operations[0].Name
-		}
+		addOperationChoice(item, spec)
 		for _, key := range []string{"data_format", "dev_approval", "prod_approval", "register_status", "updated_at", "application_url"} {
 			if value, ok := access[key]; ok && fmt.Sprint(value) != "" {
 				item[key] = value
@@ -9413,10 +9426,9 @@ func verificationMissingFreshness(policy verificationFreshnessPolicy) string {
 func specSummariesWithVerification(specs []datago.Spec, index operationVerificationIndex) []map[string]any {
 	summaries := specSummaries(specs)
 	for idx, spec := range specs {
-		if len(spec.Operations) == 0 {
-			continue
+		if op, ok := selectCallOperation(spec, "", nil); ok {
+			summaries[idx]["verification"] = verificationContextForOperation(index, spec, op)
 		}
-		summaries[idx]["verification"] = verificationContextForOperation(index, spec, spec.Operations[0])
 	}
 	return summaries
 }
@@ -12748,7 +12760,7 @@ func writeSyncCache(outputDir, generatedAt, datapanVersion, keyName string, plan
 		files = append(files, syncCacheFile{Kind: kind, Path: filepath.Join(outputDir, name), Bytes: len(data), SHA256: fmt.Sprintf("%x", sum)})
 		return nil
 	}
-	if err := writeJSON("params", "params.json", publicParamSnapshot(plan.Params)); err != nil {
+	if err := writeJSON("params", "params.json", protectedParams(publicParamSnapshot(plan.Params), plan.Credential.Value)); err != nil {
 		return nil, nil, datago.ResponseIntegrity{}, err
 	}
 	if err := writeJSON("response", "response.json", envelope); err != nil {
@@ -14149,7 +14161,7 @@ func (a app) requestPlanWithOptions(spec datago.Spec, op datago.Operation, param
 			Credential:    credential,
 		})
 		if err != nil {
-			return requestPlan{}, "", err
+			return requestPlan{}, "", errors.New(redactCredentialText(err.Error(), credential.Value))
 		}
 		if !httpsEndpoint(callPlan.URL) {
 			return requestPlan{}, "", errKeyHTTPS
@@ -14158,8 +14170,8 @@ func (a app) requestPlanWithOptions(spec datago.Spec, op datago.Operation, param
 			Spec:          spec,
 			Operation:     op,
 			URL:           callPlan.URL,
-			RedactedURL:   callPlan.RedactedURL,
-			PublicParams:  callPlan.PublicParams,
+			RedactedURL:   redactCredentialText(callPlan.RedactedURL, credential.Value),
+			PublicParams:  protectedParams(callPlan.PublicParams, credential.Value),
 			Params:        effectiveParams,
 			MissingParams: missingParams,
 			Timeout:       defaultCallTimeout,
@@ -14193,8 +14205,8 @@ func (a app) requestPlanWithOptions(spec datago.Spec, op datago.Operation, param
 		Spec:          spec,
 		Operation:     op,
 		URL:           u.String(),
-		RedactedURL:   redacted.String(),
-		PublicParams:  publicParams,
+		RedactedURL:   redactCredentialText(redacted.String(), credential.Value),
+		PublicParams:  protectedParams(publicParams, credential.Value),
 		Params:        effectiveParams,
 		MissingParams: missingParams,
 		Timeout:       defaultCallTimeout,

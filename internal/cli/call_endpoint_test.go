@@ -94,6 +94,9 @@ func TestCommandDecisionMatrix(t *testing.T) {
 				{[]string{"try", "Synthetic", "--json"}, false},
 				{[]string{"get", "999", "--dry-run", "--json"}, false},
 				{[]string{"curl", "999"}, false},
+				{[]string{"codegen", "python", "999"}, false},
+				{[]string{"codegen", "go", "999"}, false},
+				{[]string{"codegen", "node", "999"}, false},
 				{[]string{"get", "999"}, true},
 				{[]string{"call", "999"}, true},
 				{[]string{"save", "999", "--output", "result.csv"}, true},
@@ -111,6 +114,15 @@ func TestCommandDecisionMatrix(t *testing.T) {
 				ready := code == 0
 				switch cmd.args[0] {
 				case "search", "show":
+					if tc.name == "mixed" {
+						if !strings.Contains(out, `"default_operation": "safe"`) || !strings.Contains(out, `"skipped_operations"`) || !strings.Contains(out, `"reason": "HTTP 전용"`) {
+							t.Errorf("%s: incorrect default or skipped JSON", cmd.args[0])
+						}
+						status, text, _ := runTest(cmd.args[:2], env, client)
+						if status != 0 || !strings.Contains(text, "default operation: safe\n") || strings.Contains(text, "default operation: plain") || !strings.Contains(text, "skipped operation: plain (HTTP 전용)") {
+							t.Errorf("%s: incorrect default or skipped text", cmd.args[0])
+						}
+					}
 					ready = strings.Contains(out, `"call_ready": true`)
 					if code != 0 || !strings.Contains(out, `"call_ready":`) {
 						t.Errorf("%v missing readiness", cmd.args)

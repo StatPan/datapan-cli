@@ -168,3 +168,21 @@ func TestXMLResponseRedaction(t *testing.T) {
 		t.Fatal("ambiguous XML accepted")
 	}
 }
+
+func TestCatalogOutputProtection(t *testing.T) {
+	const key = "syntheticCatalogOnly"
+	path := filepath.Join(t.TempDir(), "registry.json")
+	calls := 0
+	client := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if r.URL.Query().Get("serviceKey") != key {
+			t.Fatal("missing test credential")
+		}
+		return pacedTestResponse(200, `{"currentCount":1,"totalCount":1,"data":[{"list_id":"999","list_title":"Synthetic","desc":"`+key+`","end_point_url":"https://example.test/api"}]}`, ""), nil
+	})
+	code, out, diag := runTest([]string{"catalog", "import", "data-go-kr", "--output", path, "--json", "--retries", "0"}, fakeEnv{"DATA_PORTAL_API_KEY": key}, client)
+	_, err := os.Stat(path)
+	if calls != 1 || code != exitRequest || !os.IsNotExist(err) || strings.Contains(out+diag, key) || !strings.Contains(out+diag, "인증키") {
+		t.Fatalf("calls=%d code=%d stat=%v", calls, code, err)
+	}
+}
