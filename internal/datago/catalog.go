@@ -21,8 +21,6 @@ var KeyEnvNames = []string{
 	"DATA_GO_KR_SERVICE_KEY",
 }
 
-const PurposeTextKO = "[프로젝트/서비스명]에서 공공데이터 분석 및 애플리케이션 개발을 위해 해당 data.go.kr API를 연동합니다. 발급받은 인증키는 로컬 환경변수에만 안전하게 보관하며, 과도한 호출을 방지하고 승인된 범위 내에서 데이터를 조회·활용합니다."
-
 type Registry struct {
 	specs []Spec
 }

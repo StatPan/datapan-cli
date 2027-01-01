@@ -104,15 +104,15 @@ func TestTryHumanOutputDoesNotDuplicateCommands(t *testing.T) {
 	}
 }
 
-func TestAccessPurposeTextIsNeutral(t *testing.T) {
+func TestAccessRequiresApplicantPurpose(t *testing.T) {
 	code, stdout, stderr := runTest([]string{"access", "15126469"}, fakeEnv{}, nil)
 	if code != exitOK {
 		t.Fatalf("code=%d stdout=%s stderr=%s", code, stdout, stderr)
 	}
-	if !strings.Contains(stdout, "[프로젝트/서비스명]") {
-		t.Fatalf("expected neutral placeholder in access purpose text:\n%s", stdout)
+	if !strings.Contains(stdout, purposeGuidance) {
+		t.Fatalf("expected manual purpose guidance:\n%s", stdout)
 	}
-	for _, forbidden := range []string{"StatPan Datapan", "source-of-record", "runtime secret"} {
+	for _, forbidden := range []string{"[프로젝트/서비스명]", "StatPan Datapan", "source-of-record", "runtime secret"} {
 		if strings.Contains(stdout, forbidden) {
 			t.Fatalf("unexpected internal term %q in access output:\n%s", forbidden, stdout)
 		}

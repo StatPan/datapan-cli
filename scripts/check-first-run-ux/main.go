@@ -185,10 +185,11 @@ func validateAccessNeutralPurpose(r cmdResult) error {
 		return fmt.Errorf("exit=%d, want 0 (stderr=%s)", r.ExitCode, strings.TrimSpace(r.Stderr))
 	}
 	out := normalizeLF(r.Stdout)
-	if !strings.Contains(out, "[프로젝트/서비스명]") {
-		return fmt.Errorf("access purpose text missing neutral placeholder %q", "[프로젝트/서비스명]")
+	if !strings.Contains(out, "본인의 실제 이용 목적과 인증키 보관 방식을 직접 작성하세요.") {
+		return fmt.Errorf("access missing manual purpose guidance")
 	}
 	for _, forbidden := range []string{
+		"[프로젝트/서비스명]",
 		"StatPan Datapan",
 		"source-of-record",
 		"runtime secret",
@@ -233,10 +234,10 @@ func validateVersionParity(datapanRes, dpRes cmdResult) error {
 
 func sanitizedEnv() []string {
 	stripped := map[string]bool{
-		"DATAPAN_DATA_GO_KR_KEY":  true,
-		"DATA_PORTAL_API_KEY":     true,
-		"DATA_GO_KR_SERVICE_KEY":  true,
-		"DATAPAN_REGISTRY_PATH":   true,
+		"DATAPAN_DATA_GO_KR_KEY": true,
+		"DATA_PORTAL_API_KEY":    true,
+		"DATA_GO_KR_SERVICE_KEY": true,
+		"DATAPAN_REGISTRY_PATH":  true,
 	}
 	var env []string
 	for _, kv := range os.Environ() {

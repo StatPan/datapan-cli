@@ -62,7 +62,7 @@ func TestAccessPlanIsReadOnlyAndDeduplicatesDatasets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if plan.Summary.Total != 2 || plan.Summary.ApplicationRequired != 2 {
+	if plan.PurposeGuidance != purposeGuidance || plan.Summary.Total != 2 || plan.Summary.ApplicationRequired != 2 {
 		t.Fatalf("unexpected plan: %#v", plan)
 	}
 	if strings.Contains(stdout, "ws://127.0.0.1/test") {
@@ -196,15 +196,15 @@ func TestAccessApplyPlanPreservesBlockedCompatibilityReceiptForBrowserAndHTTPMod
 				args = append(args, "--http-session")
 			}
 			code, stdout, stderr := runTest(args, nil, nil)
-			if code != exitRequest || stderr != "" || strings.Contains(stdout, "apply_failed") {
+			if code != exitRequest || stderr != "" || !strings.Contains(stdout, purposeGuidance) || strings.Contains(stdout, "apply_failed") {
 				t.Fatalf("code=%d stdout=%s stderr=%s", code, stdout, stderr)
 			}
 			report, err := readApprovalApplyReport(output)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(report.Results) != 1 {
-				t.Fatalf("results=%#v", report.Results)
+			if report.PurposeGuidance != purposeGuidance || len(report.Results) != 1 {
+				t.Fatalf("report=%#v", report)
 			}
 			result := report.Results[0]
 			if result.Status != "portal_submission_disabled" || result.Action != "portal_submission_blocked_pending_form_contract" || result.PortalCompatibility == nil || result.PortalCompatibility.Submission != portalSubmissionBlocked || result.Error != "" {
