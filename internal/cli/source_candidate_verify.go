@@ -50,6 +50,7 @@ type sourceCandidateResult struct {
 	CandidateID   string `json:"candidate_id"`
 	Outcome       string `json:"outcome"`
 	ErrorClass    string `json:"error_class"`
+	Guidance      string `json:"guidance,omitempty"`
 	HTTPStatus    int    `json:"http_status,omitempty"`
 	ResponseBytes int64  `json:"response_bytes,omitempty"`
 	ContentType   string `json:"content_type,omitempty"`
@@ -171,6 +172,9 @@ func (a app) verifySourceCandidate(candidate sourceCandidateRequest, credential 
 	requestURL, err := sourceCandidateURL(candidate, credential)
 	if err != nil {
 		result.ErrorClass = "parameter"
+		if err == errKeyHTTPS {
+			result.Guidance = errKeyHTTPS.Error()
+		}
 		return result
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -181,7 +185,11 @@ func (a app) verifySourceCandidate(candidate sourceCandidateRequest, credential 
 		return result
 	}
 	req.Header.Set("User-Agent", "datapan-cli/source-candidate-verifier")
-	resp, err := a.http.Do(req)
+	client := a.http
+	if credential != "" {
+		client = keyedClient{client}
+	}
+	resp, err := client.Do(req)
 	result.DurationMS = time.Since(started).Milliseconds()
 	if err != nil {
 		if ctx.Err() != nil {
@@ -256,6 +264,9 @@ func jsonContainsString(data []byte, expected string) bool {
 
 func sourceCandidateURL(candidate sourceCandidateRequest, credential string) (string, error) {
 	raw := candidate.EndpointTemplate
+	if credential != "" && !httpsEndpoint(raw) {
+		return "", errKeyHTTPS
+	}
 	params := make(map[string]string, len(candidate.SampleParameters))
 	keys := make([]string, 0, len(candidate.SampleParameters))
 	for key, value := range candidate.SampleParameters {

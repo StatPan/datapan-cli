@@ -31,6 +31,9 @@ func healthOperationPlanRequestShape(plan healthOperationPlanRecord, credentialV
 		return healthHTTPRequestShape{}, errors.New("operation plan authority is unsupported")
 	}
 	endpoint := contract.Transport.Scheme + "://" + authority + contract.Transport.Path
+	if credentialValue != "" && !httpsEndpoint(endpoint) {
+		return healthHTTPRequestShape{}, errKeyHTTPS
+	}
 	shape := healthHTTPRequestShape{
 		Protocol: healthHTTPREST, PublicTargetOnly: true, ReadOnly: true, Method: contract.Transport.HTTPMethod, Endpoint: endpoint,
 		Query: make(url.Values), Headers: make(http.Header), RequestBudget: contract.Limits.RequestBudget,

@@ -995,7 +995,7 @@ func splitQueryAndParams(args []string) ([]string, []string) {
 func bestTryOperation(spec datago.Spec, operationName string, requireReady bool) (datago.Operation, bool) {
 	operationName = strings.TrimSpace(operationName)
 	if operationName != "" {
-		op, ok := spec.Operation(operationName)
+		op, ok := spec.CallOperation(operationName)
 		if !ok {
 			return datago.Operation{}, false
 		}
@@ -5469,6 +5469,10 @@ type operationSupportMetadata struct {
 }
 
 func operationSupport(spec datago.Spec, op datago.Operation) operationSupportMetadata {
+	op = datago.OfficialOperation(spec, op)
+	if op.Endpoint != "" && !httpsEndpoint(op.Endpoint) {
+		return operationSupportMetadata{Status: "unsupported", Action: "use_external_provider", Reason: errKeyHTTPS.Error()}
+	}
 	class := datago.OperationDependencyClass(spec, op)
 	switch class {
 	case "data_go_kr_gateway":
@@ -5555,6 +5559,10 @@ func specCallRoute(spec datago.Spec) callRouteMetadata {
 }
 
 func operationCallRoute(spec datago.Spec, op datago.Operation) callRouteMetadata {
+	op = datago.OfficialOperation(spec, op)
+	if op.Endpoint != "" && !httpsEndpoint(op.Endpoint) {
+		return callRouteMetadata{Route: "not_callable"}
+	}
 	if strings.TrimSpace(op.Endpoint) == "" {
 		if datago.OperationDependencyClass(spec, op) == "service_root" {
 			return callRouteMetadata{Route: "service_root"}
@@ -6756,6 +6764,10 @@ func (a app) catalogVerify(args []string, jsonOut bool) int {
 			useRequiredness = diagnostic.ProofSHA256 != ""
 		}
 		if adapter, ok := providerRegistry.MatchHost(candidate.EndpointHost); ok && (candidate.DependencyClass == "external_endpoint" || candidate.DependencyClass == "service_root") {
+			if !httpsEndpoint(candidate.Operation.Endpoint) {
+				results = append(results, datago.NewSkippedVerificationResult(candidate, errKeyHTTPS.Error()))
+				continue
+			}
 			credential, _ := a.credentialForGroup(credentialGroupForAdapter(adapter))
 			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			started := time.Now()
@@ -6765,7 +6777,7 @@ func (a app) catalogVerify(args []string, jsonOut bool) int {
 				Params:        candidate.Params,
 				MissingParams: candidate.MissingParams,
 				Credential:    credential,
-				HTTP:          a.http,
+				HTTP:          keyedClient{a.http},
 				VerifiedAt:    generatedAt,
 			})
 			result.DurationMS = time.Since(started).Milliseconds()
@@ -8097,7 +8109,7 @@ func (a app) useOrKit(args []string, jsonOut bool, defaultKitOutput bool) int {
 	if defaultKitOutput && strings.TrimSpace(outputDir) == "" {
 		outputDir = spec.ID + "-kit"
 	}
-	op, ok := spec.Operation(operation)
+	op, ok := spec.CallOperation(operation)
 	if !ok {
 		if operation == "" {
 			return a.mapError(fmt.Errorf("spec %s has no callable operation endpoint yet", spec.ID), jsonOut)
@@ -8295,7 +8307,7 @@ func (a app) params(args []string, jsonOut bool) int {
 	if !ok {
 		return code
 	}
-	op, ok := spec.Operation(operation)
+	op, ok := spec.CallOperation(operation)
 	if !ok {
 		if operation == "" {
 			return a.mapError(fmt.Errorf("spec %s has no callable operation endpoint yet", spec.ID), jsonOut)
@@ -8464,7 +8476,7 @@ func exampleGetCommand(spec datago.Spec) string {
 		return ""
 	}
 	if spec.Smoke != nil {
-		if op, ok := spec.Operation(spec.Smoke.Operation); ok && operationSupport(spec, op).Executable {
+		if op, ok := spec.CallOperation(spec.Smoke.Operation); ok && operationSupport(spec, op).Executable {
 			if smoke := spec.SmokeCommand(); smoke != "" {
 				return smoke
 			}
@@ -13241,7 +13253,7 @@ func (a app) curlExportPlanForRef(ref, operation string, params map[string]strin
 		return curlExportPlan{}, errNotFound{ref}
 	}
 	spec := result.Spec
-	op, ok := spec.Operation(operation)
+	op, ok := spec.CallOperation(operation)
 	if !ok {
 		if operation == "" {
 			return curlExportPlan{}, fmt.Errorf("spec %s has no callable operation endpoint yet", spec.ID)
@@ -13252,6 +13264,10 @@ func (a app) curlExportPlanForRef(ref, operation string, params map[string]strin
 }
 
 func (a app) curlExportPlanForSpec(spec datago.Spec, op datago.Operation, params map[string]string) (curlExportPlan, error) {
+	op = datago.OfficialOperation(spec, op)
+	if op.Endpoint != "" && !httpsEndpoint(op.Endpoint) {
+		return curlExportPlan{}, errKeyHTTPS
+	}
 	if err := unsupportedOperationError(spec, op); err != nil {
 		return curlExportPlan{}, err
 	}
@@ -13267,7 +13283,7 @@ func (a app) curlExportPlanForSpec(spec datago.Spec, op datago.Operation, params
 		Spec:         spec,
 		Operation:    op,
 		URL:          urlText,
-		Command:      datago.CommandString([]string{"curl", "-fsS", urlText}),
+		Command:      datago.CommandString([]string{"curl", "-q", "-fsS", urlText}),
 		EnvVar:       envVar,
 		PublicParams: publicParams,
 	}, nil
@@ -13350,7 +13366,8 @@ func postmanCollectionForPlan(plan curlExportPlan) map[string]any {
 		},
 		"item": []map[string]any{
 			{
-				"name": plan.Operation.Name,
+				"name":                    plan.Operation.Name,
+				"protocolProfileBehavior": map[string]bool{"followRedirects": false},
 				"request": map[string]any{
 					"method": http.MethodGet,
 					"url": map[string]any{
@@ -13569,10 +13586,8 @@ func goClientForPlan(plan curlExportPlan, pkg string) string {
 	b.WriteString(")\n\n")
 	fmt.Fprintf(&b, "const defaultBaseURL = %q\n", endpoint.String())
 	fmt.Fprintf(&b, "const defaultServiceKeyEnv = %q\n\n", plan.EnvVar)
-	b.WriteString("// HTTPDoer is satisfied by *http.Client and test clients.\n")
-	b.WriteString("type HTTPDoer interface {\n\tDo(*http.Request) (*http.Response, error)\n}\n\n")
 	b.WriteString("// Client calls one Datapan-planned public data operation.\n")
-	b.WriteString("type Client struct {\n\tHTTPClient HTTPDoer\n\tServiceKey string\n\tBaseURL string\n}\n\n")
+	b.WriteString("type Client struct {\n\tHTTPClient *http.Client\n\tServiceKey string\n\tBaseURL string\n}\n\n")
 	b.WriteString("// New creates a client with an explicit service key.\n")
 	b.WriteString("func New(serviceKey string) *Client {\n")
 	b.WriteString("\treturn &Client{HTTPClient: http.DefaultClient, ServiceKey: strings.TrimSpace(serviceKey), BaseURL: defaultBaseURL}\n")
@@ -13590,17 +13605,17 @@ func goClientForPlan(plan curlExportPlan, pkg string) string {
 	fmt.Fprintf(&b, "\treq, err := c.New%sRequest(ctx, params)\n", function)
 	b.WriteString("\tif err != nil {\n\t\treturn nil, err\n\t}\n")
 	b.WriteString("\thttpClient := c.HTTPClient\n\tif httpClient == nil {\n\t\thttpClient = http.DefaultClient\n\t}\n")
-	b.WriteString("\tresp, err := httpClient.Do(req)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n")
+	b.WriteString("\tclient := *httpClient\n\tclient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }\n\tresp, err := client.Do(req)\n\tif err != nil {\n\t\treturn nil, fmt.Errorf(\"HTTPS request failed\")\n\t}\n")
 	b.WriteString("\tdefer resp.Body.Close()\n")
 	b.WriteString("\tbody, err := io.ReadAll(resp.Body)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n")
-	b.WriteString("\tif resp.StatusCode < 200 || resp.StatusCode >= 300 {\n\t\treturn nil, fmt.Errorf(\"provider returned HTTP %d: %s\", resp.StatusCode, strings.TrimSpace(string(body)))\n\t}\n")
+	b.WriteString("\tif resp.StatusCode < 200 || resp.StatusCode >= 300 {\n\t\treturn nil, fmt.Errorf(\"provider returned HTTP %d\", resp.StatusCode)\n\t}\n")
 	b.WriteString("\treturn body, nil\n")
 	b.WriteString("}\n\n")
 	fmt.Fprintf(&b, "// New%sRequest builds the HTTP request without executing it.\n", function)
 	fmt.Fprintf(&b, "func (c *Client) New%sRequest(ctx context.Context, params map[string]string) (*http.Request, error) {\n", function)
 	b.WriteString("\tif strings.TrimSpace(c.ServiceKey) == \"\" {\n\t\treturn nil, fmt.Errorf(\"missing service key\")\n\t}\n")
 	b.WriteString("\tbaseURL := strings.TrimSpace(c.BaseURL)\n\tif baseURL == \"\" {\n\t\tbaseURL = defaultBaseURL\n\t}\n")
-	b.WriteString("\tu, err := url.Parse(baseURL)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n")
+	b.WriteString("\tu, err := url.Parse(baseURL)\n\tif err != nil || u.Scheme != \"https\" || u.Hostname() == \"\" || u.User != nil || u.Fragment != \"\" {\n\t\treturn nil, fmt.Errorf(\"official HTTPS endpoint required\")\n\t}\n")
 	b.WriteString("\tq := u.Query()\n")
 	fmt.Fprintf(&b, "\tfor key, value := range %s {\n\t\tq.Set(key, value)\n\t}\n", defaults)
 	b.WriteString("\tfor key, value := range params {\n\t\tif strings.TrimSpace(key) != \"\" && key != \"serviceKey\" {\n\t\t\tq.Set(key, value)\n\t\t}\n\t}\n")
@@ -13634,7 +13649,7 @@ func pythonClientForPlan(plan curlExportPlan) string {
 	b.WriteString("        if not self.service_key:\n")
 	b.WriteString("            raise ValueError(\"missing service key\")\n")
 	b.WriteString("        self.base_url = base_url\n")
-	b.WriteString("        self.opener = opener or urllib.request.urlopen\n\n")
+	b.WriteString("        class NoRedirect(urllib.request.HTTPRedirectHandler):\n            def redirect_request(self, *args):\n                return None\n        self.opener = opener or urllib.request.build_opener(NoRedirect()).open\n\n")
 	b.WriteString("    @classmethod\n")
 	b.WriteString("    def from_env(cls, env_var: str = DEFAULT_SERVICE_KEY_ENV) -> \"DatapanClient\":\n")
 	b.WriteString("        key = os.getenv(env_var, \"\").strip()\n")
@@ -13642,12 +13657,12 @@ func pythonClientForPlan(plan curlExportPlan) string {
 	b.WriteString("            raise ValueError(f\"missing {env_var}\")\n")
 	b.WriteString("        return cls(key)\n\n")
 	b.WriteString("    def build_url(self, params: Optional[Mapping[str, str]] = None) -> str:\n")
+	b.WriteString("        parsed = urllib.parse.urlparse(self.base_url)\n        if parsed.scheme != 'https' or not parsed.hostname or parsed.username is not None or parsed.fragment:\n            raise ValueError('official HTTPS endpoint required')\n")
 	b.WriteString("        query = dict(DEFAULT_PARAMS)\n")
 	b.WriteString("        for key, value in (params or {}).items():\n")
 	b.WriteString("            if key and key != \"serviceKey\":\n")
 	b.WriteString("                query[str(key)] = str(value)\n")
 	b.WriteString("        query[\"serviceKey\"] = self.service_key\n")
-	b.WriteString("        parsed = urllib.parse.urlparse(self.base_url)\n")
 	b.WriteString("        return urllib.parse.urlunparse(parsed._replace(query=urllib.parse.urlencode(query)))\n\n")
 	fmt.Fprintf(&b, "    def %s(self, params: Optional[Mapping[str, str]] = None, timeout: float = 30.0) -> bytes:\n", function)
 	fmt.Fprintf(&b, "        \"\"\"Call %s (%s).\"\"\"\n", pythonDocText(plan.Operation.Name), plan.Spec.ID)
@@ -13659,10 +13674,10 @@ func pythonClientForPlan(plan curlExportPlan) string {
 	b.WriteString("                if status is None:\n")
 	b.WriteString("                    status = response.getcode()\n")
 	b.WriteString("        except urllib.error.HTTPError as exc:\n")
-	b.WriteString("            body = exc.read()\n")
-	b.WriteString("            raise RuntimeError(f\"provider returned HTTP {exc.code}: {body.decode('utf-8', 'replace').strip()}\") from exc\n")
+	b.WriteString("            exc.close()\n")
+	b.WriteString("            raise RuntimeError(f\"provider returned HTTP {exc.code}\") from None\n")
 	b.WriteString("        if status < 200 or status >= 300:\n")
-	b.WriteString("            raise RuntimeError(f\"provider returned HTTP {status}: {body.decode('utf-8', 'replace').strip()}\")\n")
+	b.WriteString("            raise RuntimeError(f\"provider returned HTTP {status}\")\n")
 	b.WriteString("        return body\n\n\n")
 	fmt.Fprintf(&b, "def new_from_env() -> DatapanClient:\n")
 	b.WriteString("    return DatapanClient.from_env()\n")
@@ -13700,7 +13715,7 @@ func nodeClientForPlan(plan curlExportPlan) string {
 	b.WriteString("    return new DatapanClient(key, options);\n")
 	b.WriteString("  }\n\n")
 	b.WriteString("  buildURL(params = {}) {\n")
-	b.WriteString("    const url = new URL(this.baseURL);\n")
+	b.WriteString("    const url = new URL(this.baseURL);\n    if (url.protocol !== 'https:' || url.username || url.password || url.hash) throw new Error('official HTTPS endpoint required');\n")
 	b.WriteString("    for (const [key, value] of Object.entries(DEFAULT_PARAMS)) {\n")
 	b.WriteString("      url.searchParams.set(key, String(value));\n")
 	b.WriteString("    }\n")
@@ -13714,10 +13729,10 @@ func nodeClientForPlan(plan curlExportPlan) string {
 	b.WriteString("  }\n\n")
 	fmt.Fprintf(&b, "  async %s(params = {}, options = {}) {\n", function)
 	fmt.Fprintf(&b, "    // Call %s (%s).\n", jsCommentText(plan.Operation.Name), plan.Spec.ID)
-	b.WriteString("    const response = await this.fetch(this.buildURL(params), { method: \"GET\", ...options });\n")
+	b.WriteString("    const response = await this.fetch(this.buildURL(params), { method: \"GET\", ...options, redirect: \"error\" });\n")
 	b.WriteString("    const body = await response.text();\n")
 	b.WriteString("    if (!response.ok) {\n")
-	b.WriteString("      throw new Error(`provider returned HTTP ${response.status}: ${body.trim()}`);\n")
+	b.WriteString("      throw new Error(`provider returned HTTP ${response.status}`);\n")
 	b.WriteString("    }\n")
 	b.WriteString("    return body;\n")
 	b.WriteString("  }\n")
@@ -14007,7 +14022,7 @@ func (a app) requestPlanForCall(ref, operation string, params map[string]string,
 		return requestPlan{}, "", errNotFound{ref}
 	}
 	spec := result.Spec
-	op, ok := spec.Operation(operation)
+	op, ok := spec.CallOperation(operation)
 	if !ok {
 		if operation == "" {
 			return requestPlan{}, "", fmt.Errorf("spec %s has no callable operation endpoint yet", spec.ID)
@@ -14026,6 +14041,10 @@ func (a app) requestPlanWithInputs(spec datago.Spec, op datago.Operation, params
 }
 
 func (a app) requestPlanWithOptions(spec datago.Spec, op datago.Operation, params map[string]string, resolved *datago.VerificationCandidate, allowMissingKey bool) (requestPlan, string, error) {
+	op = datago.OfficialOperation(spec, op)
+	if op.Endpoint != "" && !httpsEndpoint(op.Endpoint) {
+		return requestPlan{}, "", errKeyHTTPS
+	}
 	if err := unsupportedOperationError(spec, op); err != nil {
 		return requestPlan{}, "", err
 	}
@@ -14081,6 +14100,9 @@ func (a app) requestPlanWithOptions(spec datago.Spec, op datago.Operation, param
 		if err != nil {
 			return requestPlan{}, "", err
 		}
+		if !httpsEndpoint(callPlan.URL) {
+			return requestPlan{}, "", errKeyHTTPS
+		}
 		return requestPlan{
 			Spec:          spec,
 			Operation:     op,
@@ -14131,7 +14153,12 @@ func (a app) requestPlanWithOptions(spec datago.Spec, op datago.Operation, param
 }
 
 func (a app) execute(plan requestPlan) (datago.ResponseEnvelope, error) {
-	return a.executeRequest(plan, true, catalogVerifyAssertion{})
+	envelope, err := a.executeRequest(plan, true, catalogVerifyAssertion{})
+	if err == nil && envelope.StatusCode >= 300 && envelope.StatusCode < 400 {
+		envelope.OK = false
+		envelope.Message = fmt.Sprintf("HTTP %d: 키가 포함된 요청은 이동 주소를 따라가지 않습니다. 제공기관의 공식 HTTPS 주소를 확인하거나 원천 사이트를 이용하세요.", envelope.StatusCode)
+	}
+	return envelope, err
 }
 
 func (a app) executeRequest(plan requestPlan, legacyEndpointCompatibility bool, assertion catalogVerifyAssertion) (datago.ResponseEnvelope, error) {
@@ -14148,7 +14175,7 @@ func (a app) executeRequest(plan requestPlan, legacyEndpointCompatibility bool, 
 			Params:        plan.Params,
 			MissingParams: plan.MissingParams,
 			Credential:    plan.Credential,
-			HTTP:          a.http,
+			HTTP:          keyedClient{a.http},
 		})
 		return redactResponseEnvelope(envelope, plan.Credential.Value), err
 	}
@@ -14156,7 +14183,7 @@ func (a app) executeRequest(plan requestPlan, legacyEndpointCompatibility bool, 
 	if err != nil {
 		return datago.ResponseEnvelope{}, err
 	}
-	resp, err := a.http.Do(req)
+	resp, err := (keyedClient{a.http}).Do(req)
 	if err != nil {
 		return datago.ResponseEnvelope{}, err
 	}

@@ -78,9 +78,12 @@ func (a app) authAudit(args []string, jsonOut bool) int {
 		}
 		return a.mapError(errNotFound{ref}, jsonOut)
 	}
-	op, ok := result.Spec.Operation(operation)
+	op, ok := result.Spec.CallOperation(operation)
 	if !ok {
 		return a.fail(exitNotFound, "unknown operation %q for %s", operation, result.Spec.ID)
+	}
+	if !httpsEndpoint(op.Endpoint) {
+		return a.fail(exitRequest, "%s", errKeyHTTPS)
 	}
 	host, err := endpointHostForCredential(op.Endpoint)
 	if err != nil {
@@ -153,9 +156,12 @@ func (a app) auditVerification(candidate datago.VerificationCandidate, credentia
 		return datago.VerificationResult{Status: "failed", Reason: "adapter_registry_unavailable"}
 	}
 	if adapter, ok := registry.MatchHost(candidate.EndpointHost); ok {
+		if !httpsEndpoint(candidate.Operation.Endpoint) {
+			return datago.NewSkippedVerificationResult(candidate, errKeyHTTPS.Error())
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
-		result := adapter.Verify(ctx, providers.VerificationRequest{Spec: candidate.Spec, Operation: candidate.Operation, Params: candidate.Params, MissingParams: candidate.MissingParams, Credential: credential, HTTP: a.http, VerifiedAt: time.Now().UTC().Format(time.RFC3339)})
+		result := adapter.Verify(ctx, providers.VerificationRequest{Spec: candidate.Spec, Operation: candidate.Operation, Params: candidate.Params, MissingParams: candidate.MissingParams, Credential: credential, HTTP: keyedClient{a.http}, VerifiedAt: time.Now().UTC().Format(time.RFC3339)})
 		result.Reason = redactCredentialText(result.Reason, credential.Value)
 		return result
 	}
