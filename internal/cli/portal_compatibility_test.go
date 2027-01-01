@@ -117,7 +117,7 @@ func TestPortalSubmissionIsBlockedBeforeBrowserOrHTTPActivity(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
 		t.Fatal(err)
 	}
-	if result.Action != "portal_submission_blocked_pending_form_contract" || result.PortalCompatibility == nil || result.PortalCompatibility.Submission != portalSubmissionBlocked {
+	if result.PurposeGuidance != purposeGuidance || result.Action != "portal_submission_blocked_pending_form_contract" || result.PortalCompatibility == nil || result.PortalCompatibility.Submission != portalSubmissionBlocked {
 		t.Fatalf("result=%#v", result)
 	}
 

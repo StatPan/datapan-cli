@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/StatPan/datapan-cli/internal/datago"
 	"github.com/chromedp/chromedp"
 )
 
@@ -26,7 +25,6 @@ type browserWorkflowOptions struct {
 	ProfileDir              string
 	BrowserPath             string
 	BrowserDebugURL         string
-	PurposeText             string
 	ManualWait              time.Duration
 	Headed                  bool
 	Apply                   bool
@@ -41,9 +39,6 @@ func runBrowserWorkflow(opts browserWorkflowOptions, stdout, stderr io.Writer) i
 		opts.ProfileDir = defaultBrowserProfilePath
 	}
 	opts.ProfileDir = normalizeProfileDir(opts.ProfileDir)
-	if opts.PurposeText == "" {
-		opts.PurposeText = datago.PurposeTextKO
-	}
 	if opts.Command == "submit" && opts.Apply {
 		compatibility := blockedDataGoKrPortalSubmissionCompatibility(opts.ApplicationURL)
 		if opts.HTTPSubmissionRequested {
@@ -117,6 +112,7 @@ func runHTTPSessionSubmit(opts browserWorkflowOptions, stdout io.Writer) int {
 }
 
 type browserResult struct {
+	PurposeGuidance     string                       `json:"purpose_guidance,omitempty"`
 	OK                  bool                         `json:"ok"`
 	Command             string                       `json:"command"`
 	Provider            string                       `json:"provider"`
@@ -302,7 +298,7 @@ func runBrowserSubmit(ctx context.Context, opts browserWorkflowOptions, stdout i
 		}
 		return writeWorkflowResultForOptions(stdout, result, opts)
 	}
-	applyResult := submitApplication(ctx, opts.ListID, opts.PurposeText, opts.BrowserDebugURL)
+	applyResult := submitApplication()
 	result.Action = fmt.Sprint(applyResult["action"])
 	result.ApplyResult = applyResult
 	return writeWorkflowResultForOptions(stdout, result, opts)
@@ -356,7 +352,7 @@ func redactBrowserDetectedState(state map[string]any) map[string]any {
 	return redacted
 }
 
-func submitApplication(ctx context.Context, listID, purposeText, browserDebugURL string) map[string]any {
+func submitApplication() map[string]any {
 	// Keep the lower-level browser helper fail-closed as well. This prevents a
 	// future caller from bypassing runBrowserWorkflow's submission guard.
 	compatibility := blockedDataGoKrPortalSubmissionCompatibility("")
@@ -441,6 +437,9 @@ func writeWorkflowResultForOptions(stdout io.Writer, result browserResult, opts 
 	result.ApplicationURL = redactedDataGoKrPortalURL(result.ApplicationURL)
 	result.URL = redactedDataGoKrPortalURL(result.URL)
 	result.DetectedState = redactBrowserDetectedState(result.DetectedState)
+	if opts.Command == "submit" {
+		result.PurposeGuidance = purposeGuidance
+	}
 	result.RegistryTrust = opts.RegistryTrust
 	return writeWorkflowResult(stdout, result, opts.Output)
 }

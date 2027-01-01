@@ -8815,12 +8815,16 @@ func TestAccessOpenFailureJSON(t *testing.T) {
 	}
 }
 
-func TestAccessCopyFailureJSON(t *testing.T) {
+func TestAccessCopyFailure(t *testing.T) {
 	original := copyToClipboardFunc
 	copyToClipboardFunc = func(text string) error { return errors.New("clipboard unavailable") }
 	defer func() { copyToClipboardFunc = original }()
 
-	code, stdout, stderr := runTest([]string{"access", "15126469", "--copy-purpose", "--json"}, nil, nil)
+	args := []string{"access", "15126469", "--copy-purpose=직접 작성"}
+	if code, out, _ := runTest(args, nil, nil); code != exitRequest || !strings.Contains(out, "clipboard unavailable") || !strings.Contains(out, purposeGuidance) {
+		t.Fatalf("code=%d out=%s", code, out)
+	}
+	code, stdout, stderr := runTest(append(args, "--json"), nil, nil)
 	if code != exitRequest {
 		t.Fatalf("code=%d stdout=%s stderr=%s", code, stdout, stderr)
 	}
@@ -8934,7 +8938,7 @@ func TestAccessRequestBrowserResultIncludesRegistryTrust(t *testing.T) {
 	if code != exitOK || stderr != "" {
 		t.Fatalf("code=%d stdout=%s stderr=%s", code, stdout, stderr)
 	}
-	for _, want := range []string{`"status": "inspected"`, `"registry_trust":`, `"execution_allowed": true`} {
+	for _, want := range []string{purposeGuidance, `"status": "inspected"`, `"registry_trust":`, `"execution_allowed": true`} {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("expected %q in output: %s", want, stdout)
 		}

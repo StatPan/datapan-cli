@@ -126,15 +126,18 @@ func TestValidateTryNoDuplicates(t *testing.T) {
 }
 
 func TestValidateAccessNeutralPurpose(t *testing.T) {
-	valid := cmdResult{ExitCode: 0, Stdout: "목적: [프로젝트/서비스명] 분석\n"}
+	valid := cmdResult{ExitCode: 0, Stdout: "본인의 실제 이용 목적과 인증키 보관 방식을 직접 작성하세요.\n"}
+	if err := validateAccessNeutralPurpose(cmdResult{ExitCode: 0, Stdout: valid.Stdout + "[프로젝트/서비스명]"}); err == nil {
+		t.Fatal("expected error for generated purpose template")
+	}
 	if err := validateAccessNeutralPurpose(valid); err != nil {
 		t.Fatalf("expected valid access output, got %v", err)
 	}
-	if err := validateAccessNeutralPurpose(cmdResult{ExitCode: 0, Stdout: "StatPan Datapan [프로젝트/서비스명]"}); err == nil {
+	if err := validateAccessNeutralPurpose(cmdResult{ExitCode: 0, Stdout: valid.Stdout + "StatPan Datapan"}); err == nil {
 		t.Fatal("expected error for leaked internal branding")
 	}
-	if err := validateAccessNeutralPurpose(cmdResult{ExitCode: 0, Stdout: "plain text without placeholder"}); err == nil {
-		t.Fatal("expected error for missing neutral placeholder")
+	if err := validateAccessNeutralPurpose(cmdResult{ExitCode: 0, Stdout: "plain text without guidance"}); err == nil {
+		t.Fatal("expected error for missing manual guidance")
 	}
 }
 
