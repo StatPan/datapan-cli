@@ -183,7 +183,7 @@ func folkClassifyResponse(statusCode int, contentType string, body []byte) (bool
 		ResultCode any    `json:"result_code"`
 		Message    string `json:"message"`
 	}
-	if err := json.Unmarshal(body, &payload); err == nil && payload.ResultCode != nil {
+	if err := json.Unmarshal(datago.TrimBOM(body), &payload); err == nil && payload.ResultCode != nil {
 		code := folkResultCode(payload.ResultCode)
 		status := datago.ProviderStatus{
 			Source:  "result_code/message",
@@ -218,7 +218,7 @@ func folkBodyShape(body []byte) string {
 			List  []any `json:"list"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(body, &payload); err == nil {
+	if err := json.Unmarshal(datago.TrimBOM(body), &payload); err == nil {
 		switch {
 		case payload.Data.Total > 0 && len(payload.Data.List) > 0:
 			return "json_items"

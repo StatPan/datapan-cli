@@ -37,6 +37,7 @@ func TestRowsFromJSONRejectsLookAlikes(t *testing.T) {
 		"two-service-keys":   `{"A":{"RESULT":{},"row":[{"x":1}]},"B":{"RESULT":{},"row":[{"x":2}]}}`,
 		"row-not-objects":    `{"Svc":{"RESULT":{},"row":[1,2]}}`,
 		"data-string":        `{"data":""}`,
+		"seoul-error-code":   `{"Svc":{"RESULT":{"CODE":"ERROR-500","MESSAGE":"x"},"row":[{"A":"1"}]}}`,
 	} {
 		if rows, err := RowsFromJSON([]byte(body)); err == nil {
 			t.Errorf("%s: expected no table, got %v", name, rows)
@@ -53,5 +54,15 @@ func TestClassifyResponseIgnoresByteOrderMark(t *testing.T) {
 	ok, semantic, _, _ = ClassifyResponse(200, "application/json", []byte("\ufeff"+`{"response":{"header":{"resultCode":"00"},"body":{"items":""}}}`))
 	if !ok || semantic != "provider_ok" {
 		t.Fatalf("ok=%v semantic=%s", ok, semantic)
+	}
+}
+
+// Provider-specific classifiers must also see through a byte-order mark.
+func TestDaejeonSuccessCodeIgnoresByteOrderMark(t *testing.T) {
+	endpoint := "https://apis.data.go.kr/6300000/openapi2022/restrnt/getrestrnt"
+	body := "\ufeff" + `{"response":{"header":{"resultCode":"C00","resultMsg":"NORMAL SERVICE"},"body":{"items":[]}}}`
+	ok, semantic, _, status := ClassifyEndpointResponse(endpoint, 200, "application/json", []byte(body))
+	if !ok || semantic != "provider_ok" || status == nil || status.Code != "C00" {
+		t.Fatalf("ok=%v semantic=%s status=%+v", ok, semantic, status)
 	}
 }

@@ -181,7 +181,7 @@ func ClassifyEndpointResponse(endpoint string, statusCode int, contentType strin
 			Body json.RawMessage `json:"body"`
 		} `json:"response"`
 	}
-	if json.Unmarshal(body, &payload) != nil || payload.Response.Header.Code != "C00" || len(payload.Response.Body) == 0 || bytes.Equal(bytes.TrimSpace(payload.Response.Body), []byte("null")) {
+	if json.Unmarshal(TrimBOM(body), &payload) != nil || payload.Response.Header.Code != "C00" || len(payload.Response.Body) == 0 || bytes.Equal(bytes.TrimSpace(payload.Response.Body), []byte("null")) {
 		return ok, semantic, message, status
 	}
 	var responseBody map[string]json.RawMessage
@@ -363,6 +363,12 @@ func serviceRows(root map[string]any) []map[string]any {
 		_, hasTotal := service["list_total_count"]
 		if !hasResult && !hasTotal {
 			return nil
+		}
+		// A RESULT code other than INFO-000 is a provider error, not rows.
+		if result, ok := service["RESULT"].(map[string]any); ok {
+			if code, ok := result["CODE"].(string); ok && !strings.EqualFold(strings.TrimSpace(code), "INFO-000") {
+				return nil
+			}
 		}
 		switch row := service["row"].(type) {
 		case []any:

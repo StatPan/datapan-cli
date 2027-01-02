@@ -224,7 +224,7 @@ func myHomeClassifyResponse(statusCode int, contentType string, body []byte) (bo
 
 func myHomeJSONStatus(body []byte) (datago.ProviderStatus, bool) {
 	var payload map[string]any
-	if err := json.Unmarshal(body, &payload); err != nil {
+	if err := json.Unmarshal(datago.TrimBOM(body), &payload); err != nil {
 		return datago.ProviderStatus{}, false
 	}
 	code, _ := payload["code"].(string)

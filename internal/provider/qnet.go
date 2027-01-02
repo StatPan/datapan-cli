@@ -226,7 +226,7 @@ func qnetWADLMetadataBody(body []byte) bool {
 
 func qnetJSONMessageStatus(body []byte) (datago.ProviderStatus, bool) {
 	var payload map[string]any
-	if err := json.Unmarshal(body, &payload); err != nil {
+	if err := json.Unmarshal(datago.TrimBOM(body), &payload); err != nil {
 		return datago.ProviderStatus{}, false
 	}
 	value, ok := payload["message"].(string)
