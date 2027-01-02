@@ -775,6 +775,60 @@ JSON summaries for curl and every standalone generator include the same
 Registry trust, operation verification, and stale-evidence warning. Human
 generation keeps the copyable command or artifact alone on stdout and writes
 that evidence context to stderr.
+
+> [!WARNING]
+> **0.1.48에서 같은 폴더에 다시 `sync`하면 성공으로 표시돼도 이전 표가 사라질 수 있습니다. 먼저 보관하세요.**
+>
+> Linux 공개판에서 온전한 XML·CSV와 끝이 잘린 JSON·XML 모의 응답으로 확인했습니다. 다른 운영체제에서의 표 손실과 실제 통신 중단 상황은 확인하지 못했습니다.
+>
+> `sync`는 한 번만 호출하며, 성공은 전체를 받았다는 뜻이 아닙니다. 응답의 총건수와 저장된 행 수를 비교하세요. 쪽을 지정해도 같은 폴더의 기존 표 전체가 이번에 받은 응답으로 바뀝니다. 응답의 쪽 번호가 요청과 같은지도 확인하세요. (0.1.48 Linux 공개판, 모의 JSON에서 확인)
+>
+> 예약 갱신을 멈추고 직전 정상 폴더 전체를 갱신·정리 대상 밖에 복사하세요. 공유 전 파일에 인증키가 있는지 확인하세요.
+
+<details>
+<summary>직전 정상본 보관과 복원 명령 (Linux·macOS·Windows)</summary>
+
+`sync --output-dir cache`를 쓰는 예입니다. `cache`의 상위 폴더에서 실행하세요. `backup`과 `cache-after`는 갱신·정리 대상 밖의 새 이름이어야 합니다. 상위 폴더도 정리한다면 그 밖의 개인 전용 위치로 바꾸세요. 보관에 실패하면 갱신하지 마세요.
+
+**Linux·macOS — 갱신 전 보관**
+
+```sh
+mkdir -m 700 ./backup && cp -Rp ./cache ./backup/cache
+```
+
+**Windows (PowerShell 7) — 갱신 전 보관**
+
+```powershell
+& {
+  $ErrorActionPreference = 'Stop'
+  New-Item -ItemType Directory -Path .\backup | Out-Null
+  Copy-Item -LiteralPath .\cache -Destination .\backup\cache -Recurse -Force
+}
+```
+
+복원이 필요할 때만 갱신을 다시 멈추고 아래 명령을 실행하세요. 갱신본은 `cache-after`로 옮기고, 보관본을 복사해 `cache`를 되돌립니다.
+
+복원 중 복사에 실패해도 보관본은 그대로 남습니다. 공간을 확보한 뒤 마지막 복사만 다시 실행하세요. `cache`가 일부 만들어졌다면 보관본의 내용만 `cache` 안으로 복사하세요.
+
+**Linux·macOS — 복원**
+
+```sh
+test ! -e ./cache-after && mv ./cache ./cache-after && cp -Rp ./backup/cache ./cache
+```
+
+**Windows (PowerShell 7) — 복원**
+
+```powershell
+& {
+  $ErrorActionPreference = 'Stop'
+  if (Test-Path -LiteralPath .\cache-after) { throw '새 보관 이름을 선택하세요.' }
+  Move-Item -LiteralPath .\cache -Destination .\cache-after
+  Copy-Item -LiteralPath .\backup\cache -Destination .\cache -Recurse -Force
+}
+```
+
+</details>
+
 Use `datapan sync <ref> --json` when you want one approved API call cached as
 local files under `.datapan/cache`: request params without credentials,
 `response.json`, extracted `rows.json`/`rows.csv` when possible, and a
