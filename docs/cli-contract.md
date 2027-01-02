@@ -333,8 +333,10 @@ stderr. This command-time rollback does not claim power-loss recovery.
 
 The previous generation is replaced only by a complete new table from an OK
 response: rows extracted, every staged file flushed and read back unchanged,
-then swapped in. An empty row slot (`[]`, `items: []`, `data: []`) is an
-empty table. A response without a row slot is an empty table only when the
+then swapped in. An empty row slot (`[]`, `items: []`, `data: []`, or
+`items: ""`) is an empty table. Row extraction reads Seoul Open Data
+`<Service>.row` next to `RESULT` or `list_total_count`, and ignores one leading
+UTF-8 byte-order mark. A response without a row slot is an empty table only when the
 provider confirms zero (complete JSON, every `resultCode` normal, every
 `totalCount` 0, no row content). Row counts are not compared with
 `totalCount` here. Any other response leaves the output directory byte-for-byte unchanged
