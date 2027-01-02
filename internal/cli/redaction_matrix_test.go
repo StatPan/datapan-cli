@@ -182,7 +182,15 @@ func checkMatrixFiles(t *testing.T, name, dir, format string, synced bool, leake
 	if !synced {
 		return
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, "cache", "response.json"))
+	// A response that cannot become a table is kept outside the table folder.
+	responsePath := filepath.Join(dir, "cache", "response.json")
+	if received, _ := filepath.Glob(filepath.Join(dir, "cache.received", "*", "response.json")); len(received) == 1 {
+		if _, err := os.Stat(responsePath); err == nil {
+			t.Errorf("%s: response stored both as table and received copy", name)
+		}
+		responsePath = received[0]
+	}
+	raw, err := os.ReadFile(responsePath)
 	if err != nil {
 		t.Errorf("%s: no synced response: %v", name, err)
 		return

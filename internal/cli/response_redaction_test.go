@@ -125,7 +125,7 @@ func TestOutputProtection(t *testing.T) {
 				code, out, log := runTest(args, env, client)
 				check(args[0]+" stdout", out)
 				check(args[0]+" stderr", log)
-				if (code == 0) != (success || mode == "generation" || mode == "xml-attribute" && args[0] != "save" && args[0] != "export") || calls != wantCalls {
+				if (code == 0) != (success || mode == "generation" || mode == "xml-attribute" && args[0] != "save" && args[0] != "export" && args[0] != "sync") || calls != wantCalls {
 					t.Errorf("%v code=%d calls=%d", args, code, calls)
 				}
 				if unsafe && !strings.Contains(out+log, "가릴 수 없어") {

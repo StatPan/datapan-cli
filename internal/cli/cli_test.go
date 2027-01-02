@@ -8643,11 +8643,19 @@ func TestSyncProviderErrorHTTP200PreservesFailureContractAndRedaction(t *testing
 	if strings.Contains(stdout, "secret-value") {
 		t.Fatalf("credential leaked from provider failure: %s", stdout)
 	}
-	manifest, err := os.ReadFile("cache/manifest.json")
+	// A failed response never becomes the table; its record is kept apart.
+	if _, err := os.Lstat("cache"); !os.IsNotExist(err) {
+		t.Fatalf("failed sync created a table folder: %v", err)
+	}
+	manifests, _ := filepath.Glob(filepath.Join("cache.received", "*", "manifest.json"))
+	if len(manifests) != 1 {
+		t.Fatalf("expected one received record, got %v", manifests)
+	}
+	manifest, err := os.ReadFile(manifests[0])
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(manifest), "secret-value") || !strings.Contains(string(manifest), `"ok": false`) {
+	if strings.Contains(string(manifest), "secret-value") || !strings.Contains(string(manifest), `"ok": false`) || !strings.Contains(string(manifest), `"table": "not_built"`) {
 		t.Fatalf("failure receipt was not redacted: %s", manifest)
 	}
 }

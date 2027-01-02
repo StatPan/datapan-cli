@@ -20,7 +20,7 @@ func TestOutputBoundaryInventory(t *testing.T) {
 		t.Fatal(err)
 	}
 	expected := map[string]string{
-		"credential.Value":            "auditVerification:3 authAudit:3 catalogVerify:6 catalogVerifyHealthOperationPlan executeRequest:2 requestPlanWithOptions:6 safeExecutionError writeSyncCache:2",
+		"credential.Value":            "auditVerification:3 authAudit:3 buildSyncCache:2 catalogVerify:6 catalogVerifyHealthOperationPlan executeRequest:2 requestPlanWithOptions:6 safeExecutionError",
 		"ServiceKey":                  "fetchPublicCatalog",
 		"resolveKeyValue":             "catalogImport catalogUpdate catalogVerify resolveKey",
 		"credentialForGroup":          "catalogVerify credentialForOperation credentialReadiness",
@@ -32,11 +32,11 @@ func TestOutputBoundaryInventory(t *testing.T) {
 		"PlanCall":                    "requestPlanWithOptions",
 		"Verify":                      "auditVerification catalogProviders:2 catalogVerify providerNextCommands",
 		"checkedReceipt":              "sourceCandidateVerify writeCredentialAudit",
-		"protectedParams":             "catalogVerify:2 requestPlanWithOptions:2 writeSyncCache",
+		"protectedParams":             "buildSyncCache catalogVerify:2 requestPlanWithOptions:2",
 		"redactResponseEnvelope":      "executeRequest:2",
 		// Includes sync.Once.Do and request bodies; syntax alone cannot infer receiver types.
 		"Do":   "Do Do dataGoKrHTTPClientFromBrowser do downloadBytesDetailed executeHealthHTTPRequest executeRequest healthOperationDocumentEvidenceJSONSchema healthOperationDocumentEvidenceV2JSONSchema healthOperationPlanJSONSchema healthOperationPolicyJSONSchema healthOperationResponseAssertionJSONSchema probeUnadaptedExternal request verifySourceCandidate",
-		"Body": "buildHealthHTTPRequest:4 call closeVerificationResponse:2 do:2 downloadBytesDetailed:2 evaluateHealthNormalizedResponseAssertion:4 evaluateHealthNormalizedResponseBranches:3 executeHealthHTTPRequest:8 executeRequest:2 healthOperationPlanRequestShape healthOperationPlanResponseAssertion healthStaticProviderVerified probeUnadaptedExternal:2 redactResponseEnvelope:12 request:2 responseEnvelopeWithTrust validate verificationBodyShape:2 verifySourceCandidate:2 writeSyncCache",
+		"Body": "buildHealthHTTPRequest:4 buildSyncCache call closeVerificationResponse:2 do:2 downloadBytesDetailed:2 evaluateHealthNormalizedResponseAssertion:4 evaluateHealthNormalizedResponseBranches:3 executeHealthHTTPRequest:8 executeRequest:2 healthOperationPlanRequestShape healthOperationPlanResponseAssertion healthStaticProviderVerified probeUnadaptedExternal:2 redactResponseEnvelope:12 request:2 responseEnvelopeWithTrust syncConfirmedZero:2 syncTableReason validate verificationBodyShape:2 verifySourceCandidate:2",
 	}
 	observed := map[string][]string{}
 	fs := token.NewFileSet()

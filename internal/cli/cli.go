@@ -45,6 +45,9 @@ const (
 	// exitIncompatible reports a baseline/candidate reuse decision that is not
 	// backward compatible. It is not an error envelope.
 	exitIncompatible = 6
+	// exitTableNotUpdated reports a sync whose response arrived but could not
+	// become a complete table. The previous table, if any, is unchanged.
+	exitTableNotUpdated = 7
 )
 
 var version = "0.1.0-dev"
@@ -12700,6 +12703,18 @@ func (a app) sync(args []string, jsonOut bool) int {
 	}
 	reqPlan.Timeout = timeout
 	verification := verificationContextForOperation(installedOperationVerificationIndex(), reqPlan.Spec, reqPlan.Operation)
+	if strings.TrimSpace(outputDir) == "" {
+		outputDir = filepath.Join(".datapan", "cache", safePathSegment(reqPlan.Spec.ID), safePathSegment(reqPlan.Operation.Name), time.Now().UTC().Format("20060102T150405Z"))
+	}
+	// Restore a set left behind by an interrupted commit before sending, so
+	// the previous table is what this sync keeps or replaces.
+	recovered, err := recoverSyncCacheDirectory(outputDir)
+	if err != nil {
+		return a.failSyncRecovery(jsonOut, outputDir, reqPlan, trust, verification, err)
+	}
+	if recovered != "" && !jsonOut {
+		fmt.Fprintf(a.stderr, "안내: 중단된 갱신에서 이전 표를 되살렸습니다: %s\n", recovered)
+	}
 	diagnosisStartedAt := time.Now().UTC()
 	envelope, err := a.execute(reqPlan)
 	diagnosisCompletedAt := time.Now().UTC()
@@ -12718,6 +12733,8 @@ func (a app) sync(args []string, jsonOut bool) int {
 				"failure":        failure,
 				"registry_trust": trust,
 				"verification":   verification,
+				"previous_table": syncPreviousTable(outputDir),
+				"cache_dir":      outputDir,
 			}); code != exitOK {
 				return code
 			}
@@ -12726,14 +12743,11 @@ func (a app) sync(args []string, jsonOut bool) int {
 		printRegistryTrustBrief(a.stderr, trust)
 		printVerificationBrief(a.stderr, verification)
 		printExecutionFailureBrief(a.stderr, failure)
+		printSyncPreviousTable(a.stderr, outputDir)
 		return a.fail(exitRequest, "%s", safeExecutionError(err, reqPlan))
 	}
 	generatedAt := time.Now().UTC().Format(time.RFC3339)
-	if strings.TrimSpace(outputDir) == "" {
-		outputDir = filepath.Join(".datapan", "cache", safePathSegment(reqPlan.Spec.ID), safePathSegment(reqPlan.Operation.Name), time.Now().UTC().Format("20060102T150405Z"))
-	}
-	files, rows, integrity, err := writeSyncCache(outputDir, generatedAt, version, keyName, reqPlan, envelope, trust, verification)
-	if err != nil {
+	writeFailed := func(err error) int {
 		if jsonOut {
 			if code := a.writeJSON(map[string]any{
 				"ok": false, "error": "sync_cache_write_failed", "message": err.Error(),
@@ -12747,6 +12761,29 @@ func (a app) sync(args []string, jsonOut bool) int {
 		}
 		return a.fail(exitRequest, "%v", err)
 	}
+	built, err := buildSyncCache(outputDir, generatedAt, version, keyName, reqPlan, envelope, trust, verification, true, nil)
+	if err != nil {
+		return writeFailed(err)
+	}
+	// The previous table is replaced only by a complete new table from an OK
+	// response. Anything else keeps it and stores the response elsewhere.
+	if !envelope.OK || built.RowsErr != nil {
+		var failure *executionFailure
+		if !envelope.OK {
+			f := applyRegistryFailureRouting(classifyResponseFailure(envelope), reqPlan, &envelope, nil)
+			f = attachLocalDiagnosis(localDiagnosticEvidence{Failure: f, Envelope: &envelope, Plan: &reqPlan, StartedAt: diagnosisStartedAt, EndedAt: diagnosisCompletedAt})
+			f = attachFailureJourneyMetrics(f, journey)
+			failure = &f
+		}
+		return a.syncTableNotUpdated(jsonOut, syncNotUpdated{
+			OutputDir: outputDir, GeneratedAt: generatedAt, KeyName: keyName, Plan: reqPlan, Envelope: envelope,
+			Trust: trust, Verification: verification, Failure: failure, Recovered: recovered,
+		})
+	}
+	if err := commitSyncCacheDirectory(outputDir, built.Generated); err != nil {
+		return writeFailed(err)
+	}
+	files, rows, integrity := built.Files, built.Rows, built.Integrity
 	payload := map[string]any{
 		"ok":              envelope.OK,
 		"redaction_count": envelope.Redactions,
@@ -12770,28 +12807,18 @@ func (a app) sync(args []string, jsonOut bool) int {
 			{Label: "status", Command: "datapan status --json"},
 		},
 	}
-	if !envelope.OK {
-		failure := applyRegistryFailureRouting(classifyResponseFailure(envelope), reqPlan, &envelope, nil)
-		failure = attachLocalDiagnosis(localDiagnosticEvidence{Failure: failure, Envelope: &envelope, Plan: &reqPlan, StartedAt: diagnosisStartedAt, EndedAt: diagnosisCompletedAt})
-		failure = attachFailureJourneyMetrics(failure, journey)
-		payload["failure"] = failure
-	} else {
-		diagnosis := localCallSucceededDiagnosis(envelope, diagnosisStartedAt, diagnosisCompletedAt)
-		diagnosis.ConsumerHandoff = reviewedSuccessfulHandoff(reqPlan, false, true)
-		attachSuccessJourneyMetrics(&diagnosis, journey, diagnosisCompletedAt)
-		payload["diagnostic"] = diagnosis
+	diagnosis := localCallSucceededDiagnosis(envelope, diagnosisStartedAt, diagnosisCompletedAt)
+	diagnosis.ConsumerHandoff = reviewedSuccessfulHandoff(reqPlan, false, true)
+	attachSuccessJourneyMetrics(&diagnosis, journey, diagnosisCompletedAt)
+	payload["diagnostic"] = diagnosis
+	if recovered != "" {
+		payload["recovered_from"] = recovered
 	}
 	if warning := verificationEvidenceWarning(verification); warning != nil {
 		payload["evidence_warning"] = warning
 	}
 	if jsonOut {
-		if code := a.writeJSON(payload); code != exitOK {
-			return code
-		}
-		if !envelope.OK {
-			return exitRequest
-		}
-		return exitOK
+		return a.writeJSON(payload)
 	}
 	printRegistryTrustBrief(a.stderr, trust)
 	printVerificationBrief(a.stderr, verification)
@@ -12810,18 +12837,23 @@ func (a app) sync(args []string, jsonOut bool) int {
 	for _, file := range files {
 		fmt.Fprintf(a.stdout, "  %s: %s\n", file.Kind, file.Path)
 	}
-	if !envelope.OK {
-		failure := applyRegistryFailureRouting(classifyResponseFailure(envelope), reqPlan, &envelope, nil)
-		failure = attachLocalDiagnosis(localDiagnosticEvidence{Failure: failure, Envelope: &envelope, Plan: &reqPlan, StartedAt: diagnosisStartedAt, EndedAt: diagnosisCompletedAt})
-		printExecutionFailureBrief(a.stderr, failure)
-		return exitRequest
-	}
 	return exitOK
 }
 
-func writeSyncCache(outputDir, generatedAt, datapanVersion, keyName string, plan requestPlan, envelope datago.ResponseEnvelope, trust registryTrustContext, verification operationVerificationContext) ([]syncCacheFile, []map[string]any, datago.ResponseIntegrity, error) {
-	if strings.TrimSpace(outputDir) == "" {
-		return nil, nil, datago.ResponseIntegrity{}, fmt.Errorf("--output-dir is empty")
+type syncCacheBuild struct {
+	Files     []syncCacheFile
+	Generated map[string][]byte
+	Rows      []map[string]any
+	RowsErr   error
+	Integrity datago.ResponseIntegrity
+	Zero      bool
+}
+
+// buildSyncCache prepares every file of one set in memory. withRows=false
+// builds a received-response record that never carries a table.
+func buildSyncCache(dir, generatedAt, datapanVersion, keyName string, plan requestPlan, envelope datago.ResponseEnvelope, trust registryTrustContext, verification operationVerificationContext, withRows bool, extra map[string]any) (syncCacheBuild, error) {
+	if strings.TrimSpace(dir) == "" {
+		return syncCacheBuild{}, fmt.Errorf("--output-dir is empty")
 	}
 	files := make([]syncCacheFile, 0, 5)
 	generatedFiles := map[string][]byte{}
@@ -12832,31 +12864,37 @@ func writeSyncCache(outputDir, generatedAt, datapanVersion, keyName string, plan
 		}
 		generatedFiles[name] = data
 		sum := sha256.Sum256(data)
-		files = append(files, syncCacheFile{Kind: kind, Path: filepath.Join(outputDir, name), Bytes: len(data), SHA256: fmt.Sprintf("%x", sum)})
+		files = append(files, syncCacheFile{Kind: kind, Path: filepath.Join(dir, name), Bytes: len(data), SHA256: fmt.Sprintf("%x", sum)})
 		return nil
 	}
 	if err := writeJSON("params", "params.json", protectedParams(publicParamSnapshot(plan.Params), plan.Credential.Value)); err != nil {
-		return nil, nil, datago.ResponseIntegrity{}, err
+		return syncCacheBuild{}, err
 	}
 	if err := writeJSON("response", "response.json", envelope); err != nil {
-		return nil, nil, datago.ResponseIntegrity{}, err
+		return syncCacheBuild{}, err
 	}
 	responseData, err := jsonIndentedBytes(envelope)
 	if err != nil {
-		return nil, nil, datago.ResponseIntegrity{}, err
+		return syncCacheBuild{}, err
 	}
 	rows, rowsErr := datago.RowsFromJSON(responseData)
-	if rowsErr == nil {
+	// A provider-confirmed zero result is a complete, empty table, even when
+	// an empty row slot such as {"item":null} was read as a row.
+	zero := false
+	if withRows && syncConfirmedZero(envelope) {
+		rows, rowsErr, zero = []map[string]any{}, nil, true
+	}
+	if rowsErr == nil && withRows {
 		if err := writeJSON("rows_json", "rows.json", map[string]any{"rows": rows}); err != nil {
-			return nil, nil, datago.ResponseIntegrity{}, err
+			return syncCacheBuild{}, err
 		}
 		var csvData bytes.Buffer
 		if code := writeCSV(&csvData, rows); code != exitOK {
-			return nil, nil, datago.ResponseIntegrity{}, fmt.Errorf("write rows csv")
+			return syncCacheBuild{}, fmt.Errorf("write rows csv")
 		}
 		generatedFiles["rows.csv"] = append([]byte(nil), csvData.Bytes()...)
 		csvSum := sha256.Sum256(csvData.Bytes())
-		files = append(files, syncCacheFile{Kind: "rows_csv", Path: filepath.Join(outputDir, "rows.csv"), Bytes: csvData.Len(), SHA256: fmt.Sprintf("%x", csvSum)})
+		files = append(files, syncCacheFile{Kind: "rows_csv", Path: filepath.Join(dir, "rows.csv"), Bytes: csvData.Len(), SHA256: fmt.Sprintf("%x", csvSum)})
 	} else {
 		rows = []map[string]any{}
 	}
@@ -12880,20 +12918,23 @@ func writeSyncCache(outputDir, generatedAt, datapanVersion, keyName string, plan
 		"verification":    verification,
 		"files":           files,
 	}
+	if zero {
+		manifest["zero_rows_confirmed"] = true
+	}
+	for k, v := range extra {
+		manifest[k] = v
+	}
 	if warning := verificationEvidenceWarning(verification); warning != nil {
 		manifest["evidence_warning"] = warning
 	}
 	if err := writeJSON("manifest", "manifest.json", manifest); err != nil {
-		return nil, nil, datago.ResponseIntegrity{}, err
+		return syncCacheBuild{}, err
 	}
-	if err := commitSyncCacheDirectory(outputDir, generatedFiles); err != nil {
-		return nil, nil, datago.ResponseIntegrity{}, err
-	}
-	return files, rows, integrity, nil
+	return syncCacheBuild{Files: files, Generated: generatedFiles, Rows: rows, RowsErr: rowsErr, Integrity: integrity, Zero: zero}, nil
 }
 
 func commitSyncCacheDirectory(outputDir string, files map[string][]byte) error {
-	target, err := stageRegistryInstallDirectory(outputDir, files)
+	target, err := stageSyncDirectory(outputDir, files)
 	if err != nil {
 		return fmt.Errorf("stage sync cache: %w", err)
 	}

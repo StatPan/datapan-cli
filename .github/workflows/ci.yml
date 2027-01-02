@@ -214,7 +214,7 @@ jobs:
 
       - name: Verify command selection and output protection
         if: needs.changes.outputs.run_full == 'true'
-        run: go test -v -count=1 ./internal/cli -run '^Test(CommandDecisionMatrix|OperationSelectionMatrix|DefaultOperationMatchesV048|RegistryRequirednessGatesCall|OptionalParamKeepsAdapterDefault|KeyRedactionMatrix|CredentialComparison|OutputProtection|KeyedRedirectStopsAtFirstResponse|SyncBackupInstructions|RegistrySharedWriter)$'
+        run: go test -v -count=1 ./internal/cli -run '^Test(CommandDecisionMatrix|OperationSelectionMatrix|DefaultOperationMatchesV048|RegistryRequirednessGatesCall|OptionalParamKeepsAdapterDefault|KeyRedactionMatrix|CredentialComparison|OutputProtection|KeyedRedirectStopsAtFirstResponse|SyncBackupInstructions|RegistrySharedWriter|SyncKeepsPreviousTableWhenNewTableCannotBeBuilt|SyncTableNotUpdatedHumanMessage|SyncRecoversSetLeftByInterruptedCommit|SyncConfirmedZeroIsNotAFailure|SyncTableResponsesStillSucceed|SyncTableReasonIgnoresByteOrderMark)$'
 
       - name: Run tests
         if: needs.changes.outputs.run_full == 'true' || needs.changes.outputs.run_go == 'true'
