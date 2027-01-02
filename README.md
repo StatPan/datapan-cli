@@ -889,7 +889,7 @@ them.
 | 기관 오류·HTTP 오류(BOM으로 시작해도 같음) | 4 (BOM이면 0·표 사라짐) | 4 | 유지 (0.1.49는 지움) |
 | 끝까지 읽을 수 없는 XML | 4 | 4 | 유지 |
 
-`reason` 값: `xml_not_tabular`, `not_tabular`, `incomplete_json`, `incomplete_xml`, `empty_response`, `rows_not_found`, `response_not_ok`. 기관 오류·HTTP 오류의 `--json` 출력도 `error:"sync_table_not_updated"`(`reason:"response_not_ok"`)로 바뀌었고 `failure` 객체는 그대로 있습니다. 종료 코드 0만 성공으로 보는 스크립트는 그대로 동작합니다. 0이 아니면 다시 시도하는 스크립트는 7을 "이번 응답으로는 표를 만들지 못함, 이전 표 유지"로 구분하세요. 받은 원문 폴더(`<dir>.received`)는 정리 대상에 넣을지 정하세요. 행 수와 총건수의 비교, 부분 수령(총건수보다 적은 행), 쪽 번호 불일치는 아직 판정하지 않습니다.
+`reason` 값: `xml_not_tabular`, `not_tabular`, `incomplete_json`, `incomplete_xml`, `empty_response`, `rows_not_found`, `response_not_ok`. 기관 오류·HTTP 오류의 `--json` 출력도 `error:"sync_table_not_updated"`(`reason:"response_not_ok"`)로 바뀌었고 `failure` 객체는 그대로 있습니다. 종료 코드 0만 성공으로 보는 스크립트는 그대로 동작합니다. 0이 아니면 다시 시도하는 스크립트는 7을 "이번 응답으로는 표를 만들지 못함, 이전 표 유지"로 구분하세요. 받은 원문 폴더(`<dir>.received`)는 정리 대상에 넣을지 정하세요. 행 수와 총건수의 비교, 부분 수령(총건수보다 적은 행), 쪽 번호 불일치는 아직 판정하지 않습니다. BOM으로 시작하는 기관 오류 응답은 `get`도 4로 끝납니다(0.1.49는 0).
 Use `datapan preview --input response.json` or `datapan head --input rows.csv`
 to inspect saved data without leaving the CLI. It accepts data.go.kr response
 JSON, Datapan row JSON, or CSV, prints a compact table by default, and returns
