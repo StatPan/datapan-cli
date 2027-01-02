@@ -29,11 +29,19 @@ type syncKeepResponse struct {
 
 var syncKeepResponses = []syncKeepResponse{
 	{"xml", `<response><header><resultCode>00</resultCode></header><body><items><item><v>9</v></item></items><totalCount>1</totalCount></body></response>`, "application/xml", 200, wantTableNotUpdated, "xml_not_tabular"},
-	{"truncated-xml", `<response><header><resultCode>00</resultCode></header><body><items><item><v>9</v></item>`, "application/xml", 200, wantTableNotUpdated, "incomplete_xml"},
+	// XML that cannot be read to its end cannot be checked for the key, so it
+	// is refused before anything is stored (reason "" = request_failed).
+	{"truncated-xml", `<response><header><resultCode>00</resultCode></header><body><items><item><v>9</v></item>`, "application/xml", 200, exitRequest, ""},
 	{"csv", "v\n9\n", "text/csv", 200, wantTableNotUpdated, "not_tabular"},
 	{"truncated-json", `{"response":{"header":{"resultCode":"00"},"body":{"items":{"item":[{"v":9},`, "application/json", 200, wantTableNotUpdated, "incomplete_json"},
 	{"empty", "", "application/json", 200, wantTableNotUpdated, "empty_response"},
-	{"json-without-rows", `{"response":{"header":{"resultCode":"00"},"body":{"totalCount":0}}}`, "application/json", 200, wantTableNotUpdated, "rows_not_found"},
+	{"json-without-rows", `{"response":{"header":{"resultCode":"00"},"body":{"note":"no table here"}}}`, "application/json", 200, wantTableNotUpdated, "rows_not_found"},
+	// Zero is not confirmed without a normal result code or with totals that disagree.
+	{"zero-without-code", `{"response":{"body":{"totalCount":0}}}`, "application/json", 200, wantTableNotUpdated, "rows_not_found"},
+	{"zero-totals-disagree", `{"response":{"header":{"resultCode":"00"},"body":{"totalCount":0,"meta":{"totalCount":3}}}}`, "application/json", 200, wantTableNotUpdated, "rows_not_found"},
+	// Rows that contradict the total count.
+	{"no-rows-total-above-zero", `{"response":{"header":{"resultCode":"00"},"body":{"items":[],"totalCount":2}}}`, "application/json", 200, wantTableNotUpdated, "count_mismatch"},
+	{"rows-total-zero", `{"response":{"header":{"resultCode":"00"},"body":{"items":{"item":[{"v":9}]},"totalCount":0}}}`, "application/json", 200, wantTableNotUpdated, "count_mismatch"},
 	{"provider-error", `{"response":{"header":{"resultCode":"30","resultMsg":"SERVICE ERROR"}}}`, "application/json", 200, exitRequest, "response_not_ok"},
 	{"http-500", `{"error":"unavailable"}`, "application/json", 500, exitRequest, "response_not_ok"},
 }
@@ -166,7 +174,11 @@ func TestSyncKeepsPreviousTableWhenNewTableCannotBeBuilt(t *testing.T) {
 				}
 				r := syncKeepResultOf(t, out)
 				wantPrevious := map[string]string{"previous": "kept", "none": "none"}[start]
-				if r.OK || r.Error != "sync_table_not_updated" || r.Reason != resp.reason || r.PreviousTable != wantPrevious {
+				wantError := "sync_table_not_updated"
+				if resp.reason == "" {
+					wantError = "request_failed"
+				}
+				if r.OK || r.Error != wantError || r.Reason != resp.reason || r.PreviousTable != wantPrevious {
 					t.Fatalf("result=%+v out=%s", r, out)
 				}
 				// The previous set is unchanged byte for byte, or no set appears.
@@ -177,6 +189,13 @@ func TestSyncKeepsPreviousTableWhenNewTableCannotBeBuilt(t *testing.T) {
 					checkSyncSetConsistent(t, "cache")
 				} else if _, err := os.Lstat("cache"); !os.IsNotExist(err) {
 					t.Fatalf("a failed first sync created a table folder: %v", err)
+				}
+				if resp.reason == "" {
+					if _, err := os.Lstat("cache.received"); r.ReceivedDir != "" || !os.IsNotExist(err) {
+						t.Fatalf("a refused response must not be stored: %q %v", r.ReceivedDir, err)
+					}
+					syncKeepGoodSync(t, "new")
+					return
 				}
 				// The received response is kept apart from the table folder.
 				rel, err := filepath.Rel("cache", r.ReceivedDir)
@@ -205,6 +224,46 @@ func TestSyncKeepsPreviousTableWhenNewTableCannotBeBuilt(t *testing.T) {
 				}
 				if !maps.Equal(snapshotTree(t, r.ReceivedDir), receivedBefore) {
 					t.Fatal("retry changed the received copy")
+				}
+			})
+		}
+	}
+}
+
+// A normal zero-result response is a complete, empty table: it replaces the
+// previous table and the command succeeds.
+func TestSyncConfirmedZeroIsNotAFailure(t *testing.T) {
+	zero := map[string]string{
+		"items-empty-string": `{"response":{"header":{"resultCode":"00","resultMsg":"NORMAL SERVICE."},"body":{"items":"","numOfRows":10,"pageNo":1,"totalCount":0}}}`,
+		"items-empty-array":  `{"response":{"header":{"resultCode":"00","resultMsg":"NORMAL SERVICE."},"body":{"items":[],"numOfRows":10,"pageNo":1,"totalCount":0}}}`,
+		"item-null":          `{"response":{"header":{"resultCode":"00"},"body":{"items":{"item":null},"totalCount":0}}}`,
+		"no-items":           `{"response":{"header":{"resultCode":"00"},"body":{"numOfRows":10,"pageNo":1,"totalCount":0}}}`,
+		"numeric-code":       `{"response":{"header":{"resultCode":0},"body":{"totalCount":"0"}}}`,
+	}
+	for _, start := range []string{"previous", "none"} {
+		for name, body := range zero {
+			t.Run(start+"/"+name, func(t *testing.T) {
+				t.Chdir(t.TempDir())
+				if err := os.WriteFile("registry.json", []byte(syncKeepRegistry), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if start == "previous" {
+					syncKeepGoodSync(t, "old")
+				}
+				code, out, stderr, _ := syncKeepRun(t, body, "application/json", 200, "--json")
+				if code != exitOK {
+					t.Fatalf("normal zero failed: code=%d out=%s stderr=%s", code, out, stderr)
+				}
+				rows, err := os.ReadFile(filepath.Join("cache", "rows.json"))
+				var table struct {
+					Rows []map[string]any `json:"rows"`
+				}
+				if err != nil || json.Unmarshal(rows, &table) != nil || table.Rows == nil || len(table.Rows) != 0 {
+					t.Fatalf("zero table not written: %v %s", err, rows)
+				}
+				checkSyncSetConsistent(t, "cache")
+				if _, err := os.Lstat("cache.received"); !os.IsNotExist(err) {
+					t.Fatalf("a normal zero must not be stored as a received-only response: %v", err)
 				}
 			})
 		}
