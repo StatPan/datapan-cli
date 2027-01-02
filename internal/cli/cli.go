@@ -12879,9 +12879,10 @@ func buildSyncCache(dir, generatedAt, datapanVersion, keyName string, plan reque
 		return syncCacheBuild{}, err
 	}
 	rows, rowsErr := datago.RowsFromJSON(responseData)
-	// A provider-confirmed zero result is a complete, empty table.
+	// A provider-confirmed zero result is a complete, empty table, even when
+	// an empty row slot such as {"item":null} was read as a row.
 	zero := false
-	if rowsErr != nil && withRows && syncConfirmedZero(envelope) {
+	if withRows && syncConfirmedZero(envelope) {
 		rows, rowsErr, zero = []map[string]any{}, nil, true
 	}
 	if rowsErr == nil && withRows {

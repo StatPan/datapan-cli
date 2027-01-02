@@ -39,6 +39,7 @@ var syncKeepResponses = []syncKeepResponse{
 	// Zero is not confirmed without a normal result code or with totals that disagree.
 	{"zero-without-code", `{"response":{"body":{"totalCount":0}}}`, "application/json", 200, wantTableNotUpdated, "rows_not_found"},
 	{"zero-totals-disagree", `{"response":{"header":{"resultCode":"00"},"body":{"totalCount":0,"meta":{"totalCount":3}}}}`, "application/json", 200, wantTableNotUpdated, "rows_not_found"},
+	{"zero-with-object", `{"response":{"header":{"resultCode":"00"},"body":{"totalCount":0,"data":{"name":"x"}}}}`, "application/json", 200, wantTableNotUpdated, "rows_not_found"},
 	// Rows that contradict the total count.
 	{"no-rows-total-above-zero", `{"response":{"header":{"resultCode":"00"},"body":{"items":[],"totalCount":2}}}`, "application/json", 200, wantTableNotUpdated, "count_mismatch"},
 	{"rows-total-zero", `{"response":{"header":{"resultCode":"00"},"body":{"items":{"item":[{"v":9}]},"totalCount":0}}}`, "application/json", 200, wantTableNotUpdated, "count_mismatch"},

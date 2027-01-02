@@ -432,6 +432,10 @@ func syncConfirmedZero(envelope datago.ResponseEnvelope) bool {
 				}
 			}
 			for k, child := range t {
+				// Only the envelope may nest objects; any other object could be a row.
+				if m, ok := child.(map[string]any); ok && len(m) > 0 && k != "response" && k != "header" && k != "body" && k != "items" {
+					rowLike = true
+				}
 				if k == "resultCode" {
 					codes++
 					code := ""
