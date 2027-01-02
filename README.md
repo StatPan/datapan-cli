@@ -778,11 +778,13 @@ generation keeps the copyable command or artifact alone on stdout and writes
 that evidence context to stderr.
 
 > [!WARNING]
-> **0.1.48과 0.1.49에서 같은 폴더에 다시 `sync`하면 성공으로 표시돼도 이전 표가 사라질 수 있습니다. 먼저 보관하세요.** 0.1.49에서도 아직 고쳐지지 않았으며 다음 판에서 고칠 예정입니다.
+> **0.1.49 이하에서 같은 폴더에 다시 `sync`하면 성공으로 표시돼도 이전 표가 사라질 수 있습니다. 먼저 보관하세요.** 이 저장소의 main에는 고침이 들어갔고 다음 판에 포함됩니다. 공개판을 쓰는 동안에는 아래 보관 방법을 따르세요.
 >
 > 0.1.48 Linux 공개판에서 온전한 XML·CSV와 끝이 잘린 JSON·XML 모의 응답으로, 0.1.49 Linux 공개판에서 온전한 XML·CSV 모의 응답으로 확인했습니다. 다른 운영체제에서의 표 손실과 실제 통신 중단 상황은 확인하지 못했습니다.
 >
-> `sync`는 한 번만 호출하며, 성공은 전체를 받았다는 뜻이 아닙니다. 응답의 총건수와 저장된 행 수를 비교하세요. 쪽을 지정해도 같은 폴더의 기존 표 전체가 이번에 받은 응답으로 바뀝니다. 응답의 쪽 번호가 요청과 같은지도 확인하세요. (0.1.48 Linux 공개판, 모의 JSON에서 확인. 0.1.49에서는 따로 확인하지 않았습니다)
+> 고친 판에서는 새 표를 만들지 못하면 이전 표를 그대로 두고 성공으로 끝내지 않습니다. 자동화에 영향이 있으니 아래 [sync 종료 코드](#sync-종료-코드)를 확인하세요.
+>
+> `sync`는 한 번만 호출하며, 성공은 전체를 받았다는 뜻이 아닙니다. 고친 판에서도 마찬가지입니다. 응답의 총건수와 저장된 행 수를 비교하세요. 쪽을 지정해도 같은 폴더의 기존 표 전체가 이번에 받은 응답으로 바뀝니다. 응답의 쪽 번호가 요청과 같은지도 확인하세요. (0.1.48 Linux 공개판, 모의 JSON에서 확인. 0.1.49에서는 따로 확인하지 않았습니다)
 >
 > 예약 갱신을 멈추고 직전 정상 폴더 전체를 갱신·정리 대상 밖에 복사하세요. 공유 전 파일에 인증키가 있는지 확인하세요.
 
@@ -849,6 +851,36 @@ if the commit fails during the command, the previous directory is restored and
 temporary staging and backup directories are removed. JSON reports such local
 failures as `sync_cache_write_failed` with trust, verification, and recovery
 steps.
+
+A sync replaces the previous table only with a complete new table: an OK
+response whose rows were extracted, written, flushed and read back unchanged
+before the swap. A provider-confirmed zero result (normal result code, every
+`totalCount` is 0, no row content) is a complete empty table and succeeds.
+Every other response leaves the output directory byte-for-byte unchanged,
+never creates one on a first failed sync, and stores the received response
+outside it under `<dir>.received/<UTC time>-<random>/` (`params.json`,
+`response.json`, and a `manifest.json` with `"table": "not_built"`). JSON
+reports `error:"sync_table_not_updated"`, a `reason`, `previous_table`
+(`kept` or `none`) and `received_dir`. A response that cannot be checked for
+the key, such as XML that does not read to its end, is refused before anything
+is stored (`request_failed`). If a process stops between the two renames of a
+commit, the next sync restores the previous set from its single hidden backup
+before sending; with more than one backup it stops without sending and lists
+them.
+
+### sync 종료 코드
+
+| 응답 | 0.1.49 | 고친 판 | 이전 표 |
+|---|---|---|---|
+| 행이 있는 온전한 JSON | 0 | 0 | 새 표로 교체 |
+| 원천이 확인한 0건(정상 코드·총건수 0·행 없음) | 0 | 0 | 빈 표로 교체 |
+| 온전한 XML·CSV·일반 텍스트 | 0 | **7** | 유지 |
+| 끝이 잘린 JSON, 빈 응답, 행을 찾지 못한 JSON | 0 | **7** | 유지 |
+| 총건수와 행 수가 모순(총건수 1 이상인데 행 없음, 총건수 0인데 행 있음) | 0 | **7** | 유지 |
+| 기관 오류·HTTP 오류 | 4 | 4 | 유지 (0.1.49는 지움) |
+| 끝까지 읽을 수 없는 XML | 4 | 4 | 유지 |
+
+`reason` 값: `xml_not_tabular`, `not_tabular`, `incomplete_json`, `incomplete_xml`, `empty_response`, `rows_not_found`, `count_mismatch`, `response_not_ok`. 종료 코드 0만 성공으로 보는 스크립트는 그대로 동작합니다. 0이 아니면 다시 시도하는 스크립트는 7을 "이번 응답으로는 표를 만들지 못함, 이전 표 유지"로 구분하세요. 받은 원문 폴더(`<dir>.received`)는 정리 대상에 넣을지 정하세요. 부분 수령(총건수보다 적은 행)과 쪽 번호 불일치는 아직 판정하지 않습니다.
 Use `datapan preview --input response.json` or `datapan head --input rows.csv`
 to inspect saved data without leaving the CLI. It accepts data.go.kr response
 JSON, Datapan row JSON, or CSV, prints a compact table by default, and returns
@@ -916,6 +948,7 @@ Exit codes are intentionally small and stable:
 | 4 | request or export failure; for `catalog check-reuse`, invalid input or a reported write error |
 | 5 | ambiguous dataset ref |
 | 6 | incompatible baseline query (`catalog check-reuse` only) |
+| 7 | `sync` received a response but could not build a complete table; the previous table is unchanged |
 
 ## Scope
 
