@@ -36,7 +36,7 @@ func syncTableReason(envelope datago.ResponseEnvelope) (string, string) {
 	if !envelope.OK {
 		return "response_not_ok", fmt.Sprintf("응답이 정상이 아닙니다(%s, HTTP %d)", envelope.SemanticStatus, envelope.StatusCode)
 	}
-	body := bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace([]byte(envelope.Body)), []byte("\ufeff")))
+	body := datago.TrimBOM([]byte(envelope.Body))
 	switch {
 	case len(body) == 0:
 		return "empty_response", "빈 응답이라 표를 만들 수 없습니다"
@@ -333,7 +333,7 @@ func (a app) failSyncRecovery(jsonOut bool, outputDir string, plan requestPlan, 
 // the body is not JSON.
 func jsonTotals(body string) []int {
 	var payload any
-	if json.Unmarshal([]byte(body), &payload) != nil {
+	if json.Unmarshal(datago.TrimBOM([]byte(body)), &payload) != nil {
 		return nil
 	}
 	var totals []int
@@ -383,7 +383,7 @@ func syncConfirmedZero(envelope datago.ResponseEnvelope) bool {
 		return false
 	}
 	var payload any
-	if json.Unmarshal([]byte(envelope.Body), &payload) != nil {
+	if json.Unmarshal(datago.TrimBOM([]byte(envelope.Body)), &payload) != nil {
 		return false
 	}
 	totals := jsonTotals(envelope.Body)

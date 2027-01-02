@@ -46,9 +46,14 @@ type ResponseIntegrity struct {
 	Warnings     []string `json:"warnings,omitempty"`
 }
 
+// TrimBOM drops one leading UTF-8 byte-order mark and surrounding space.
+func TrimBOM(body []byte) []byte {
+	return bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(body), []byte("\ufeff")))
+}
+
 func RowsFromJSON(data []byte) ([]map[string]any, error) {
 	var payload any
-	if err := json.Unmarshal(data, &payload); err != nil {
+	if err := json.Unmarshal(TrimBOM(data), &payload); err != nil {
 		return nil, fmt.Errorf("input is not JSON: %w", err)
 	}
 	rows := findRows(payload)
@@ -63,7 +68,7 @@ func InspectResponseIntegrity(body []byte, rows []map[string]any) ResponseIntegr
 		OK:       true,
 		RowCount: len(rows),
 	}
-	trimmed := bytes.TrimSpace(body)
+	trimmed := TrimBOM(body)
 	if len(trimmed) == 0 {
 		return report
 	}
@@ -104,7 +109,7 @@ func ClassifyResponse(statusCode int, contentType string, body []byte) (bool, st
 	if statusCode < 200 || statusCode >= 300 {
 		return false, "http_error", fmt.Sprintf("HTTP %d", statusCode), nil
 	}
-	trimmed := bytes.TrimSpace(body)
+	trimmed := TrimBOM(body)
 	if len(trimmed) == 0 {
 		return true, "empty_response", "", nil
 	}
@@ -304,9 +309,12 @@ func findRows(value any) []map[string]any {
 				return rows
 			}
 		}
+		if rows := serviceRows(typed); rows != nil {
+			return rows
+		}
 		if body, ok := typed["body"].(string); ok {
 			var nested any
-			if err := json.Unmarshal([]byte(body), &nested); err == nil {
+			if err := json.Unmarshal(TrimBOM([]byte(body)), &nested); err == nil {
 				return findRows(nested)
 			}
 		}
@@ -328,9 +336,42 @@ func rowsAtPath(root map[string]any, path []string) []map[string]any {
 		return objectRows(typed)
 	case map[string]any:
 		return []map[string]any{typed}
+	case string:
+		// data.go.kr JSON sends an empty page as "items": "", the same as [].
+		if path[len(path)-1] == "items" && strings.TrimSpace(typed) == "" {
+			return []map[string]any{}
+		}
+		return nil
 	default:
 		return nil
 	}
+}
+
+// serviceRows reads the Seoul Open Data shape {"<Service>":{"RESULT":{...},
+// "list_total_count":N,"row":[...]}}: one top-level key whose object holds
+// row next to RESULT or list_total_count.
+func serviceRows(root map[string]any) []map[string]any {
+	if len(root) != 1 {
+		return nil
+	}
+	for _, v := range root {
+		service, ok := v.(map[string]any)
+		if !ok {
+			return nil
+		}
+		_, hasResult := service["RESULT"]
+		_, hasTotal := service["list_total_count"]
+		if !hasResult && !hasTotal {
+			return nil
+		}
+		switch row := service["row"].(type) {
+		case []any:
+			return objectRows(row)
+		case map[string]any:
+			return []map[string]any{row}
+		}
+	}
+	return nil
 }
 
 func objectRows(values []any) []map[string]any {

@@ -203,6 +203,7 @@ func TestSyncKeepsPreviousTableWhenNewTableCannotBeBuilt(t *testing.T) {
 					t.Fatalf("received response must be outside the table folder: %q", r.ReceivedDir)
 				}
 				checkSyncSetConsistent(t, r.ReceivedDir)
+				checkManifestPathsIn(t, r.ReceivedDir)
 				raw, err := os.ReadFile(filepath.Join(r.ReceivedDir, "response.json"))
 				var envelope struct {
 					Body string `json:"body"`
@@ -447,6 +448,77 @@ func TestSyncRecoversSetLeftByInterruptedCommit(t *testing.T) {
 		}
 		checkSyncSetConsistent(t, "cache")
 	})
+}
+
+// checkManifestPathsIn requires every inventory path to name a file in dir
+// itself, so a received record never points into the table folder.
+func checkManifestPathsIn(t *testing.T, dir string) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest struct {
+		Files []struct {
+			Path string `json:"path"`
+		} `json:"files"`
+		TableDir string `json:"table_dir"`
+		Table    string `json:"table"`
+	}
+	if err := json.Unmarshal(raw, &manifest); err != nil || len(manifest.Files) == 0 {
+		t.Fatalf("%s: manifest invalid: %v", dir, err)
+	}
+	for _, f := range manifest.Files {
+		if !sameFilePath(filepath.Dir(filepath.FromSlash(f.Path)), dir) {
+			t.Fatalf("%s: inventory path %s is outside the record", dir, f.Path)
+		}
+	}
+	if manifest.Table != "not_built" || manifest.TableDir == "" || sameFilePath(manifest.TableDir, dir) {
+		t.Fatalf("%s: record must name the untouched table folder: %+v", dir, manifest)
+	}
+}
+
+// Shapes 0.1.49 could not read now become tables: an empty page sent as
+// "items": "", Seoul Open Data <Service>.row, and JSON with a byte-order mark.
+// A byte-order mark no longer hides a provider error.
+func TestSyncReadsCommonResponseShapes(t *testing.T) {
+	cases := []struct {
+		name, body string
+		code, rows int
+	}{
+		{"items-empty-string", `{"response":{"header":{"resultCode":"00","resultMsg":"NORMAL SERVICE."},"body":{"items":"","numOfRows":10,"pageNo":3,"totalCount":2}}}`, exitOK, 0},
+		{"seoul-row", `{"TbPublicWifiInfo":{"list_total_count":2,"RESULT":{"CODE":"INFO-000","MESSAGE":"정상 처리되었습니다"},"row":[{"v":"s1"},{"v":"s2"}]}}`, exitOK, 2},
+		{"bom-rows", "\ufeff" + `{"response":{"header":{"resultCode":"00"},"body":{"items":{"item":[{"v":"b1"}]},"totalCount":1}}}`, exitOK, 1},
+		{"bom-provider-error", "\ufeff" + `{"response":{"header":{"resultCode":"30","resultMsg":"SERVICE ERROR"}}}`, exitRequest, -1},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			if err := os.WriteFile("registry.json", []byte(syncKeepRegistry), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			syncKeepGoodSync(t, "old")
+			before := snapshotTree(t, "cache")
+			code, out, stderr, _ := syncKeepRun(t, c.body, "application/json", 200, "--json")
+			if code != c.code {
+				t.Fatalf("code=%d want %d out=%s stderr=%s", code, c.code, out, stderr)
+			}
+			if c.rows < 0 {
+				if !maps.Equal(snapshotTree(t, "cache"), before) {
+					t.Fatal("provider error changed the table")
+				}
+				return
+			}
+			raw, err := os.ReadFile(filepath.Join("cache", "rows.json"))
+			var table struct {
+				Rows []map[string]any `json:"rows"`
+			}
+			if err != nil || json.Unmarshal(raw, &table) != nil || table.Rows == nil || len(table.Rows) != c.rows {
+				t.Fatalf("table: %v %s", err, raw)
+			}
+			checkSyncSetConsistent(t, "cache")
+		})
+	}
 }
 
 func writeTree(t *testing.T, dir string, files map[string]string) {
