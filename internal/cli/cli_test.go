@@ -3346,10 +3346,6 @@ func TestTrySelectsCallReadySpecAndBuildsCommands(t *testing.T) {
 		`"label": "starter kit"`,
 		`datapan kit 200 --operation`,
 		`--params-file 200_params.json --output-dir 200-kit --json`,
-		`"label": "status"`,
-		`"command": "datapan status --json"`,
-		`"label": "coverage"`,
-		`"command": "datapan coverage --registry`,
 	} {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("expected %q in try output: %s", want, stdout)
@@ -3379,8 +3375,6 @@ func TestTryHumanOutputShowsOrderedNextSteps(t *testing.T) {
 		`dry run: datapan get 200`,
 		`call api: datapan get 200`,
 		`starter kit: datapan kit 200`,
-		`status: datapan status --json`,
-		`coverage: datapan coverage --registry`,
 	} {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("expected %q in try human output: %s", want, stdout)

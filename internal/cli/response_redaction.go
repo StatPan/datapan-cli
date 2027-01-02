@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -27,48 +28,62 @@ func newKeyFilter(key string) *keyFilter { return &keyFilter{key: normalizedKeyT
 // including when it completes another escape. Literal '+' is never a space.
 // The comparison buffer is never emitted as response data.
 func normalizedKeyText(s string) string {
+	return decodeKeyText(s, nil)
+}
+
+// ends maps each decoded byte to the exclusive end of its original spelling.
+func decodeKeyText(s string, ends []int) string {
 	if !strings.ContainsAny(s, `%\&`) {
 		return s
 	}
 	buf := make([]byte, 0, len(s))
 	for i := 0; i < len(s); i++ {
 		buf = append(buf, s[i])
+		if ends != nil {
+			ends[len(buf)-1] = i + 1
+		}
 		for {
 			n := len(buf)
-			buf = reduceKeyEscape(buf)
+			var start int
+			buf, start = reduceKeyEscape(buf)
 			if len(buf) == n {
 				break
+			}
+			if ends != nil {
+				for j := start; j < len(buf); j++ {
+					ends[j] = i + 1
+				}
 			}
 		}
 	}
 	return string(buf)
 }
 
-func reduceKeyEscape(b []byte) []byte {
+func reduceKeyEscape(b []byte) ([]byte, int) {
 	n := len(b)
 	if n >= 3 && b[n-3] == '%' {
 		if v, err := strconv.ParseUint(string(b[n-2:]), 16, 8); err == nil {
-			return append(b[:n-3], byte(v))
+			return append(b[:n-3], byte(v)), n - 3
 		}
 	}
 	if n >= 2 && b[n-2] == '\\' {
 		if i := strings.IndexByte(`"\/bfnrt`, b[n-1]); i >= 0 {
-			return append(b[:n-2], "\"\\/\b\f\n\r\t"[i])
+			return append(b[:n-2], "\"\\/\b\f\n\r\t"[i]), n - 2
 		}
 	}
 	if n >= 6 && b[n-6] == '\\' && b[n-5] == 'u' {
 		v, err := strconv.ParseUint(string(b[n-4:]), 16, 16)
 		if err != nil {
-			return b
+			return b, n
 		}
 		r := rune(v)
 		if !utf16.IsSurrogate(r) {
-			return utf8.AppendRune(b[:n-6], r)
+			return utf8.AppendRune(b[:n-6], r), n - 6
 		}
 		if n >= 12 && b[n-12] == '\\' && b[n-11] == 'u' {
 			hi, err := strconv.ParseUint(string(b[n-10:n-6]), 16, 16)
 			if pair := utf16.DecodeRune(rune(hi), r); err == nil && pair != utf8.RuneError {
-				return utf8.AppendRune(b[:n-12], pair)
+				return utf8.AppendRune(b[:n-12], pair), n - 12
 			}
 		}
 	}
@@ -80,11 +95,11 @@ func reduceKeyEscape(b []byte) []byte {
 		}
 		if i >= 0 && b[i] == '&' {
 			if r, ok := xmlReference(string(b[i+1 : n-1])); ok {
-				return utf8.AppendRune(b[:i], r)
+				return utf8.AppendRune(b[:i], r), i
 			}
 		}
 	}
-	return b
+	return b, n
 }
 
 func xmlReference(name string) (rune, bool) {
@@ -112,7 +127,27 @@ func xmlReference(name string) (rune, bool) {
 }
 
 func (f *keyFilter) contains(s string) bool {
-	return f.key != "" && strings.Contains(normalizedKeyText(s), f.key)
+	return f.key != "" && f.match(normalizedKeyText(s), 0) >= 0
+}
+
+func (f *keyFilter) match(s string, from int) int {
+	for from < len(s) {
+		pos := strings.Index(s[from:], f.key)
+		if pos < 0 {
+			break
+		}
+		pos += from
+		if utf8.RuneCountInString(f.key) >= 16 {
+			return pos
+		}
+		left, _ := utf8.DecodeLastRuneInString(s[:pos])
+		right, _ := utf8.DecodeRuneInString(s[pos+len(f.key):])
+		if !unicode.IsLetter(left) && !unicode.IsDigit(left) && !unicode.IsLetter(right) && !unicode.IsDigit(right) {
+			return pos
+		}
+		from = pos + 1
+	}
+	return -1
 }
 
 func (f *keyFilter) text(s string) string {
@@ -120,41 +155,48 @@ func (f *keyFilter) text(s string) string {
 		return s
 	}
 	normal := normalizedKeyText(s)
-	n := strings.Count(normal, f.key)
-	if n == 0 {
+	pos := f.match(normal, 0)
+	if pos < 0 {
 		return s
 	}
-	f.count += n
-	// Without a one-to-one source span, omit the diagnostic rather than
-	// outputting decoded text or a partial credential.
+	var ends []int
 	if normal != s {
-		return "REDACTED"
+		ends = make([]int, len(s))
+		decodeKeyText(s, ends)
 	}
-	return strings.ReplaceAll(s, f.key, "REDACTED")
+	var out strings.Builder
+	last := 0
+	for pos >= 0 {
+		end := pos + len(f.key)
+		startRaw, endRaw := pos, end
+		if ends != nil {
+			if pos > 0 {
+				startRaw = ends[pos-1]
+			}
+			endRaw = ends[end-1]
+			if normalizedKeyText(s[startRaw:endRaw]) != f.key {
+				f.count++
+				return "REDACTED"
+			}
+		}
+		out.WriteString(s[last:startRaw])
+		out.WriteString("REDACTED")
+		f.count++
+		last = endRaw
+		pos = f.match(normal, end)
+	}
+	out.WriteString(s[last:])
+	return out.String()
 }
 
 func redactCredentialText(s, key string) string { return newKeyFilter(key).text(s) }
 
-func (f *keyFilter) exact(s string) bool {
-	return f.key != "" && normalizedKeyText(s) == f.key
-}
-
 // Edit only string tokens, not the decoded document: preserve numbers, duplicate
 // names, whitespace, and unrelated values containing a partial match.
-func (f *keyFilter) jsonBody(s string, failure bool) string {
+func (f *keyFilter) jsonBody(s string) string {
 	var out strings.Builder
 	last := 0
-	field := ""
-	var parents []string
 	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '{', '[':
-			parents = append(parents, field)
-			field = ""
-		case '}', ']':
-			parents = parents[:len(parents)-1]
-			field = ""
-		}
 		if s[i] != '"' {
 			continue
 		}
@@ -169,19 +211,7 @@ func (f *keyFilter) jsonBody(s string, failure bool) string {
 		if strings.Contains(value, `\`) {
 			_ = json.Unmarshal([]byte(raw), &value)
 		}
-		isName := strings.HasPrefix(strings.TrimLeft(s[i+1:], " \r\n\t"), ":")
-		replacement := value
-		if f.exact(value) {
-			replacement = "REDACTED"
-			f.count++
-		} else if failure || (!isName && diagnosticField(parents, field)) {
-			replacement = f.text(value)
-		}
-		if isName {
-			field = value
-		} else {
-			field = ""
-		}
+		replacement := f.text(value)
 		if replacement != value {
 			out.WriteString(s[last:start])
 			enc, _ := json.Marshal(replacement)
@@ -194,24 +224,6 @@ func (f *keyFilter) jsonBody(s string, failure bool) string {
 	}
 	out.WriteString(s[last:])
 	return out.String()
-}
-
-func diagnosticField(parents []string, name string) bool {
-	if len(parents) == 0 {
-		return false
-	}
-	switch strings.ToLower(parents[len(parents)-1]) {
-	case "header", "responseheader", "error", "cmmmsgheader":
-		return true
-	}
-	if len(parents) > 1 {
-		return false
-	}
-	switch strings.ToLower(name) {
-	case "message", "msg", "resultmsg", "errmsg", "errormessage", "authmsg", "returnauthmsg", "url", "error":
-		return true
-	}
-	return false
 }
 
 // Never emit a clean declaration unless the exact bytes going to both sinks
@@ -244,17 +256,22 @@ func redactResponseEnvelope(e datago.ResponseEnvelope, key string) (datago.Respo
 	case !utf8.ValidString(e.Body) || strings.IndexByte(e.Body, 0) >= 0 || strings.HasPrefix(strings.ToLower(e.ContentType), "application/octet-stream"):
 		return datago.ResponseEnvelope{}, unsafeBody
 	case json.Valid([]byte(e.Body)):
-		e.Body = f.jsonBody(e.Body, !e.OK)
+		e.Body = f.jsonBody(e.Body)
+		if f.contains(e.Body) {
+			return datago.ResponseEnvelope{}, unsafeBody
+		}
 	case strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(e.Body, "\ufeff")), "<"):
 		var safe bool
 		e.Body, safe = f.xmlBody(e.Body)
 		if !safe {
 			return datago.ResponseEnvelope{}, unsafeBody
 		}
-	case !e.OK || f.exact(e.Body):
+	default:
 		e.Body = f.text(e.Body)
-	case f.text(e.Body) != e.Body:
-		return datago.ResponseEnvelope{}, unsafeBody
+		// Same fail-closed check as JSON: never emit a body that still holds the key.
+		if f.contains(e.Body) {
+			return datago.ResponseEnvelope{}, unsafeBody
+		}
 	}
 	e.ContentType = f.text(e.ContentType)
 	e.URL = f.text(e.URL)
@@ -282,12 +299,11 @@ func (f *keyFilter) providerStatus(src *datago.ProviderStatus) *datago.ProviderS
 	return &s
 }
 
-// Compare decoded XML text but replace only its original byte span. Refuse
-// ambiguous matches (split tokens, attributes or markup) rather than re-encode XML.
+// Preserve the original markup and unrelated character references. Check the
+// decoded result too, so a match split across tokens cannot escape inspection.
 func (f *keyFilter) xmlBody(body string) (string, bool) {
 	d := xml.NewDecoder(strings.NewReader(body))
-	var out, content strings.Builder
-	last := 0
+	var out strings.Builder
 	for {
 		start := d.InputOffset()
 		tok, err := d.Token()
@@ -297,33 +313,42 @@ func (f *keyFilter) xmlBody(body string) (string, bool) {
 		if err != nil {
 			return "", false
 		}
+		raw := body[start:d.InputOffset()]
+		if text, ok := tok.(xml.CharData); ok {
+			if value := f.text(string(text)); value != string(text) {
+				if err := xml.EscapeText(&out, []byte(value)); err != nil {
+					return "", false
+				}
+				continue
+			}
+		} else {
+			raw = f.text(raw)
+		}
+		out.WriteString(raw)
+	}
+	body = out.String()
+	d = xml.NewDecoder(strings.NewReader(body))
+	var content strings.Builder
+	for {
+		tok, err := d.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return "", false
+		}
 		switch v := tok.(type) {
 		case xml.CharData:
-			if f.exact(string(v)) {
-				out.WriteString(body[last:start])
-				out.WriteString("REDACTED")
-				last = int(d.InputOffset())
-				f.count++
-				content.WriteString("REDACTED")
-			} else {
-				content.Write(v)
-			}
+			content.Write(v)
 		case xml.StartElement:
-			for _, attr := range v.Attr {
-				if f.text(attr.Value) != attr.Value {
+			for _, a := range v.Attr {
+				if f.contains(a.Value) {
 					return "", false
 				}
 			}
 		}
 	}
-	if last > 0 {
-		out.WriteString(body[last:])
-		body = out.String()
-	}
-	if f.contains(content.String()) || f.text(body) != body {
-		return "", false
-	}
-	return body, true
+	return body, !f.contains(content.String()) && !f.contains(body)
 }
 
 // Registry identities and endpoints must never be rewritten to masking tokens.

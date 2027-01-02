@@ -70,8 +70,13 @@ func checkSelectionPair(t *testing.T, first, second selectionPair, reverse bool)
 		op, reason := first.expected(explicit)
 		next, nextReason := second.expected(explicit)
 		for _, cmd := range []string{"use", "get", "sync", "params", "curl"} {
-			checkSelection(t, env, cmd, "991", op, reason, explicit)
-			checkSelection(t, env, cmd, "992", next, nextReason, explicit)
+			for id, pair := range map[string]selectionPair{"991": first, "992": second} {
+				target, refusal := pair.expected(true)
+				if !explicit && pair[0] == "none" && pair[1] == "http" {
+					refusal = errKeyHTTPS.Error()
+				}
+				checkSelection(t, env, cmd, id, target, refusal, explicit)
+			}
 		}
 		id := "991"
 		if op == "" && (next != "" || nextReason == errKeyHTTPS.Error()) {

@@ -24,6 +24,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -862,8 +863,8 @@ func (a app) try(args []string, jsonOut bool) int {
 	var candidates []datago.Spec
 	if !anyCallable && len(matches) == 1 {
 		spec := matches[0]
-		if op, allowed := selectCallOperation(spec, operationName, overrides); allowed {
-			if missing := callRouteWithParams(spec, op, overrides).Missing; len(missing) > 0 {
+		if op, allowed := bestTryOperation(spec, operationName, false, overrides); allowed {
+			if missing := requiredMissing(op, callRouteWithParams(spec, op, overrides).Missing); len(missing) > 0 {
 				return a.mapError(fmt.Errorf("필수 조건을 입력하세요: %s", strings.Join(missing, ", ")), jsonOut)
 			}
 		}
@@ -879,7 +880,7 @@ func (a app) try(args []string, jsonOut bool) int {
 		// Don't blame HTTPS if a permitted route merely lacks readiness.
 		var refusal error
 		for _, spec := range matches {
-			_, allowed := selectCallOperation(spec, operationName, overrides)
+			_, allowed := bestTryOperation(spec, operationName, false, overrides)
 			if allowed {
 				refusal = nil
 				break
@@ -920,9 +921,24 @@ func (a app) try(args []string, jsonOut bool) int {
 	}
 	params, fields := paramsTemplateForOperation(spec, op, overrides)
 	commands := useCommandsForOperation(spec, op, params, paramsOutput, outputDir)
-	nextSteps := operationWorkflowNextSteps(spec, op, commands, paramsOutput, outputDir, a.registryPath)
+	// A recommendation must be executable without falling back to the registry default.
+	if strings.TrimSpace(op.Name) == "" {
+		return a.mapError(errors.New("추천 업무 이름이 없어 명령을 만들 수 없습니다"), jsonOut)
+	}
+	delete(commands, "access")
+	var nextSteps []catalogOverviewNextStep
+	for _, step := range operationWorkflowNextSteps(spec, op, commands, paramsOutput, outputDir, a.registryPath) {
+		if strings.Contains(step.Command, " --operation ") {
+			nextSteps = append(nextSteps, step)
+		}
+	}
 	route := callRouteWithParams(spec, op, overrides)
 	selected := specSummariesWithVerification([]datago.Spec{spec}, verificationIndex)[0]
+	alternatives := specSummariesWithVerification(limitSpecs(candidates[1:], alternativeLimit), verificationIndex)
+	for _, item := range append(alternatives, selected) {
+		delete(item, "examples")
+	}
+	selected["verification"] = verificationContextForOperation(verificationIndex, spec, op)
 	addCallRouteFields(selected, route)
 	payload := map[string]any{
 		"ok":                 true,
@@ -941,7 +957,7 @@ func (a app) try(args []string, jsonOut bool) int {
 		"fields":             fields,
 		"commands":           commands,
 		"next_steps":         nextSteps,
-		"alternatives":       specSummariesWithVerification(limitSpecs(candidates[1:], alternativeLimit), verificationIndex),
+		"alternatives":       alternatives,
 		"verification":       verificationContextForOperation(verificationIndex, spec, op),
 		"registry_trust":     trust,
 		"registry_source":    a.registrySource,
@@ -5572,8 +5588,11 @@ func skippedHTTP(spec datago.Spec) []map[string]string {
 }
 
 func printOperationChoice(w io.Writer, spec datago.Spec) {
-	if op, ok := selectCallOperation(spec, "", nil); ok {
-		fmt.Fprintf(w, "  default operation: %s\n", op.Name)
+	if len(spec.Operations) > 0 {
+		fmt.Fprintf(w, "  default operation: %s\n", spec.Operations[0].Name)
+		if _, ok := spec.CallOperation(""); !ok {
+			fmt.Fprintln(w, "  ", operationSelectionError(spec, ""))
+		}
 	}
 	for _, skip := range skippedHTTP(spec) {
 		fmt.Fprintf(w, "  skipped operation: %s (%s)\n", skip["name"], skip["reason"])
@@ -5581,8 +5600,13 @@ func printOperationChoice(w io.Writer, spec datago.Spec) {
 }
 
 func addOperationChoice(item map[string]any, spec datago.Spec) {
-	if op, ok := selectCallOperation(spec, "", nil); ok {
-		item["default_operation"] = op.Name
+	if len(spec.Operations) > 0 {
+		item["default_operation"] = spec.Operations[0].Name
+		_, ok := spec.CallOperation("")
+		item["default_callable"] = ok
+		if !ok {
+			item["default_refusal"] = operationSelectionError(spec, "").Error()
+		}
 	}
 	if skipped := skippedHTTP(spec); len(skipped) > 0 {
 		item["skipped_operations"] = skipped
@@ -5601,27 +5625,39 @@ func specCallRoute(spec datago.Spec) callRouteMetadata {
 	return callRouteMetadata{Route: "not_callable"}
 }
 
-// Called only after selection fails. An explicit name limits both selection and diagnosis.
+// Execution follows the v0.1.48 registry order. Only try ranks alternatives.
+func selectCallOperation(spec datago.Spec, name string, _ map[string]string) (datago.Operation, bool) {
+	return spec.CallOperation(strings.TrimSpace(name))
+}
+
 func operationSelectionError(spec datago.Spec, name string) error {
 	name = strings.TrimSpace(name)
 	found := name == ""
-	for _, op := range spec.Operations {
+	var alternatives []string
+	reason := fmt.Errorf("spec %s has no callable operation endpoint yet", spec.ID)
+	for i, op := range spec.Operations {
 		if name != "" && op.Name != name {
 			continue
 		}
 		found = true
-		if strings.TrimSpace(op.Endpoint) != "" {
-			return errKeyHTTPS
+		if _, allowed := datago.ResolveCallOperation(spec, op); allowed {
+			if name == "" && i > 0 && op.Name != "" && operationSupport(spec, op).Executable {
+				alternatives = append(alternatives, datago.CommandString([]string{"datapan", "get", spec.ID, "--operation", op.Name}))
+			}
+		} else if strings.TrimSpace(op.Endpoint) != "" {
+			reason = errKeyHTTPS
 		}
 	}
 	if !found {
 		return fmt.Errorf("unknown operation %q for %s", name, spec.ID)
 	}
-	return fmt.Errorf("spec %s has no callable operation endpoint yet", spec.ID)
-}
-
-func selectCallOperation(spec datago.Spec, name string, params map[string]string) (datago.Operation, bool) {
-	return bestTryOperation(spec, name, false, params)
+	if len(alternatives) > 0 {
+		if strings.TrimSpace(spec.Operations[0].Endpoint) == "" {
+			reason = fmt.Errorf("no callable operation endpoint for %s", spec.Operations[0].Name)
+		}
+		return fmt.Errorf("기본 업무 %s: %w. 다른 업무를 직접 선택하세요: %s", spec.Operations[0].Name, reason, strings.Join(alternatives, ", "))
+	}
+	return reason
 }
 
 func operationCallRoute(spec datago.Spec, op datago.Operation) callRouteMetadata {
@@ -5632,13 +5668,38 @@ func callRouteWithParams(spec datago.Spec, op datago.Operation, params map[strin
 	route := transportRoute(spec, op)
 	if route.Ready {
 		_, missing := callInputs(spec, op, params)
-		route.Ready = len(missing) == 0
+		route.Ready = len(requiredMissing(op, missing)) == 0
 		route.Missing = missing
 	}
 	return route
 }
 
+// Only a registry "required": true condition stops a call before sending.
+// An unmarked empty condition is sent as v0.1.48 did, with a notice.
+func requiredMissing(op datago.Operation, missing []string) []string {
+	required := map[string]bool{}
+	for _, p := range op.RequestParams {
+		if p.DeclaredRequired() {
+			required[strings.TrimSpace(p.Name)] = true
+		}
+	}
+	return slices.DeleteFunc(slices.Clone(missing), func(name string) bool { return !required[name] })
+}
+
+// A registry "required": false is authoritative; v0.1.48 sent such calls.
+// Adapters still see every empty name first so their safe defaults apply.
 func callInputs(spec datago.Spec, op datago.Operation, params map[string]string) (map[string]string, []string) {
+	values, missing := preparedCallInputs(spec, op, params)
+	optional := map[string]bool{}
+	for _, p := range op.RequestParams {
+		if p.DeclaredOptional() {
+			optional[strings.TrimSpace(p.Name)] = true
+		}
+	}
+	return values, slices.DeleteFunc(missing, func(name string) bool { return optional[name] })
+}
+
+func preparedCallInputs(spec datago.Spec, op datago.Operation, params map[string]string) (map[string]string, []string) {
 	values, missing := datago.VerificationParams(spec, op)
 	for k, v := range params {
 		if strings.TrimSpace(k) != "" {
@@ -13328,8 +13389,11 @@ func (a app) curlExportPlanForRef(ref, operation string, params map[string]strin
 		return curlExportPlan{}, operationSelectionError(spec, operation)
 	}
 	values, missing := callInputs(spec, op, params)
+	if required := requiredMissing(op, missing); len(required) > 0 {
+		return curlExportPlan{}, fmt.Errorf("필수 조건을 입력하세요: %s", strings.Join(required, ", "))
+	}
 	if len(missing) > 0 {
-		return curlExportPlan{}, fmt.Errorf("필수 조건을 입력하세요: %s", strings.Join(missing, ", "))
+		fmt.Fprintf(a.stderr, "안내: 필수 여부가 확인되지 않은 입력이 비어 있는 채로 만듭니다: %s. 필요하면 --param 이름=값으로 넣으세요.\n", strings.Join(missing, ", "))
 	}
 	return a.curlExportPlanForSpec(spec, op, values)
 }
@@ -14125,8 +14189,8 @@ func (a app) requestPlanWithOptions(spec datago.Spec, op datago.Operation, param
 		}
 	} else {
 		effectiveParams, missingParams = callInputs(spec, op, params)
-		if len(missingParams) > 0 {
-			return requestPlan{}, "", fmt.Errorf("필수 조건을 입력하세요: %s", strings.Join(missingParams, ", "))
+		if required := requiredMissing(op, missingParams); len(required) > 0 {
+			return requestPlan{}, "", fmt.Errorf("필수 조건을 입력하세요: %s", strings.Join(required, ", "))
 		}
 	}
 	u, err := parseCallableEndpoint(op.Endpoint)
@@ -14218,6 +14282,9 @@ func (a app) requestPlanWithOptions(spec datago.Spec, op datago.Operation, param
 }
 
 func (a app) execute(plan requestPlan) (datago.ResponseEnvelope, error) {
+	if len(plan.MissingParams) > 0 {
+		fmt.Fprintf(a.stderr, "안내: 필수 여부가 확인되지 않은 입력이 비어 있는 채로 보냅니다: %s. 필요하면 --param 이름=값으로 넣으세요.\n", strings.Join(plan.MissingParams, ", "))
+	}
 	envelope, err := a.executeRequest(plan, true, catalogVerifyAssertion{})
 	if err == nil && envelope.StatusCode >= 300 && envelope.StatusCode < 400 {
 		envelope.OK = false

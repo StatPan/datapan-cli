@@ -36,7 +36,7 @@ func TestOutputBoundaryInventory(t *testing.T) {
 		"redactResponseEnvelope":      "executeRequest:2",
 		// Includes sync.Once.Do and request bodies; syntax alone cannot infer receiver types.
 		"Do":   "Do Do dataGoKrHTTPClientFromBrowser do downloadBytesDetailed executeHealthHTTPRequest executeRequest healthOperationDocumentEvidenceJSONSchema healthOperationDocumentEvidenceV2JSONSchema healthOperationPlanJSONSchema healthOperationPolicyJSONSchema healthOperationResponseAssertionJSONSchema probeUnadaptedExternal request verifySourceCandidate",
-		"Body": "buildHealthHTTPRequest:4 call closeVerificationResponse:2 do:2 downloadBytesDetailed:2 evaluateHealthNormalizedResponseAssertion:4 evaluateHealthNormalizedResponseBranches:3 executeHealthHTTPRequest:8 executeRequest:2 healthOperationPlanRequestShape healthOperationPlanResponseAssertion healthStaticProviderVerified probeUnadaptedExternal:2 redactResponseEnvelope:13 request:2 responseEnvelopeWithTrust validate verificationBodyShape:2 verifySourceCandidate:2 writeSyncCache",
+		"Body": "buildHealthHTTPRequest:4 call closeVerificationResponse:2 do:2 downloadBytesDetailed:2 evaluateHealthNormalizedResponseAssertion:4 evaluateHealthNormalizedResponseBranches:3 executeHealthHTTPRequest:8 executeRequest:2 healthOperationPlanRequestShape healthOperationPlanResponseAssertion healthStaticProviderVerified probeUnadaptedExternal:2 redactResponseEnvelope:12 request:2 responseEnvelopeWithTrust validate verificationBodyShape:2 verifySourceCandidate:2 writeSyncCache",
 	}
 	observed := map[string][]string{}
 	fs := token.NewFileSet()

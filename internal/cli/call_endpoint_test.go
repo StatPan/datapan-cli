@@ -76,9 +76,11 @@ func TestCommandDecisionMatrix(t *testing.T) {
 	}{
 		{"https", secure, true, ""},
 		{"http", plain, false, errKeyHTTPS.Error()},
-		{"mixed", plain + "," + secure, true, ""},
+		{"mixed", plain + "," + secure, false, ""},
 		{"absent", `{"name":"none"}`, false, ""},
-		{"missing", `{"name":"safe","endpoint":"https://apis.data.go.kr/test/safe","request_params":[{"name":"stationId"}]}`, false, "stationId"},
+		{"missing", `{"name":"safe","endpoint":"https://apis.data.go.kr/test/safe","request_params":[{"name":"stationId","required":true}]}`, false, "stationId"},
+		// Unmarked is not required: sent as v0.1.48 did, with a notice.
+		{"unmarked", `{"name":"safe","endpoint":"https://apis.data.go.kr/test/safe","request_params":[{"name":"stationId"}]}`, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Chdir(t.TempDir())
@@ -88,7 +90,7 @@ func TestCommandDecisionMatrix(t *testing.T) {
 			}
 			env := fakeEnv{"DATAPAN_REGISTRY_PATH": "registry.json", "DATA_PORTAL_API_KEY": "reviewSyntheticOnly"}
 			if tc.name == "http" || tc.name == "mixed" {
-				checkReview286Guidance(t, env, tc.ready)
+				checkReview286Guidance(t, env, tc.name == "mixed")
 			}
 			for _, cmd := range []struct {
 				args  []string
@@ -123,20 +125,43 @@ func TestCommandDecisionMatrix(t *testing.T) {
 				switch cmd.args[0] {
 				case "search", "show":
 					if tc.name == "mixed" {
-						if !strings.Contains(out, `"default_operation": "safe"`) || !strings.Contains(out, `"skipped_operations"`) || !strings.Contains(out, `"reason": "HTTP 전용"`) {
+						if !strings.Contains(out, `"default_operation": "plain"`) || !strings.Contains(out, `"default_callable": false`) || !strings.Contains(out, `"reason": "HTTP 전용"`) {
 							t.Errorf("%s: incorrect default or skipped JSON", cmd.args[0])
 						}
 						status, text, _ := runTest(cmd.args[:2], env, client)
-						if status != 0 || !strings.Contains(text, "default operation: safe\n") || strings.Contains(text, "default operation: plain") || !strings.Contains(text, "skipped operation: plain (HTTP 전용)") {
+						if status != 0 || !strings.Contains(text, "default operation: plain\n") || !strings.Contains(text, "--operation safe") || !strings.Contains(text, "skipped operation: plain (HTTP 전용)") {
 							t.Errorf("%s: incorrect default or skipped text", cmd.args[0])
 						}
 					}
-					ready = strings.Contains(out, `"call_ready": true`)
-					if code != 0 || !strings.Contains(out, `"call_ready":`) {
-						t.Errorf("%v missing readiness", cmd.args)
+					// Readiness of the default operation, i.e. what an unpinned get would do.
+					var payload struct {
+						Results []struct {
+							CallReady *bool `json:"call_ready"`
+						} `json:"results"`
+						Operations []struct {
+							Name      string `json:"name"`
+							CallReady *bool  `json:"call_ready"`
+						} `json:"operations"`
 					}
+					if err := json.Unmarshal([]byte(out), &payload); err != nil || code != 0 {
+						t.Fatalf("%v: code=%d err=%v", cmd.args, code, err)
+					}
+					var flag *bool
+					if cmd.args[0] == "search" && len(payload.Results) == 1 {
+						flag = payload.Results[0].CallReady
+					} else if cmd.args[0] == "show" && len(payload.Operations) > 0 {
+						flag = payload.Operations[0].CallReady
+						if tc.name == "mixed" && (len(payload.Operations) != 2 || payload.Operations[1].Name != "safe" || payload.Operations[1].CallReady == nil || !*payload.Operations[1].CallReady) {
+							t.Errorf("show: explicit safe operation should stay callable")
+						}
+					}
+					if flag == nil {
+						t.Fatalf("%v missing readiness", cmd.args)
+					}
+					ready = *flag
 				case "try":
-					if ready && !strings.Contains(out, `"operation": "safe"`) {
+					var payload struct{ Operation string }
+					if ready && (json.Unmarshal([]byte(out), &payload) != nil || payload.Operation != "safe") {
 						t.Error("wrong selection")
 					}
 				default:
@@ -148,20 +173,35 @@ func TestCommandDecisionMatrix(t *testing.T) {
 				if tc.ready && cmd.sends {
 					want = 1
 				}
-				if ready != tc.ready || calls != want {
+				if ready != (tc.ready || tc.name == "mixed" && cmd.args[0] == "try") || calls != want {
 					t.Errorf("%v ready=%t calls=%d code=%d", cmd.args, ready, calls, code)
 				}
+				if tc.name == "unmarked" && cmd.sends && !strings.Contains(stderr, "필수 여부가 확인되지 않은 입력") || tc.name == "unmarked" && cmd.sends && !strings.Contains(stderr, "stationId") {
+					t.Errorf("%v: unmarked empty condition must be named in a notice", cmd.args)
+				}
 				if tc.name == "missing" && cmd.args[0] != "search" && cmd.args[0] != "show" {
-					code, _, _ := runTest(append(cmd.args, "stationId=123"), env, client)
+					if code == 0 || calls != 0 || !strings.Contains(out+stderr, "stationId") {
+						t.Errorf("%v must name the missing condition before sending: code=%d calls=%d", cmd.args, code, calls)
+					}
+					calls = 0
+					code, _, _ := runTest(append(append([]string{}, cmd.args...), "--param", "stationId=123"), env, client)
 					if code != 0 || (calls == 1) != cmd.sends {
 						t.Errorf("%v supplied condition code=%d calls=%d", cmd.args, code, calls)
 					}
 				}
 				if tc.name == "mixed" && cmd.args[0] != "search" && cmd.args[0] != "show" {
+					if cmd.args[0] != "try" && (code == 0 || calls != 0 || !strings.Contains(out+stderr, "--operation safe")) {
+						t.Errorf("%v must stop on the HTTP default and name the safe operation: code=%d calls=%d", cmd.args, code, calls)
+					}
 					calls = 0
-					code, out, stderr := runTest(append(cmd.args, "--operation", "plain"), env, client)
+					code, out, stderr := runTest(append(append([]string{}, cmd.args...), "--operation", "plain"), env, client)
 					if code == 0 || calls != 0 || !strings.Contains(out+stderr, errKeyHTTPS.Error()) {
 						t.Errorf("%v replaced explicit choice", cmd.args)
+					}
+					calls = 0
+					code, _, _ = runTest(append(append([]string{}, cmd.args...), "--operation", "safe"), env, client)
+					if code != 0 || (calls == 1) != cmd.sends {
+						t.Errorf("%v explicit safe operation code=%d calls=%d", cmd.args, code, calls)
 					}
 				}
 			}
@@ -197,7 +237,7 @@ func checkReview286Guidance(t *testing.T, env fakeEnv, mixed bool) {
 				return pacedTestResponse(200, `{"data":[{"value":1}]}`, ""), nil
 			})
 			status, out, diag := runTest(append(cmd, "--json"), env, mock)
-			if !mixed || explicit {
+			if !mixed || explicit || args[0] != "try" {
 				if args[0] == "try" {
 					code, text, stderr := runTest(cmd, env, mock)
 					if code == 0 || !strings.Contains(text+stderr, errKeyHTTPS.Error()) {

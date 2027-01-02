@@ -17,7 +17,7 @@ func TestResponseValueBoundaries(t *testing.T) {
 	const key = "sample+token/x="
 	const body = `{"rows":[{"message":"pre-sample+token/x=","url":"sample+token/x=-suffix","a":9007199254740993,"a":1.10,"b":"sample\u002btoken\/x="}]}`
 	e, err := redactResponseEnvelope(datago.ResponseEnvelope{OK: true, Body: body, URL: "https://example.test/?id=sample%2btoken%2fx%3d", ContentType: `text/plain; label=sample\u002btoken\/x=`}, key)
-	if err != nil || e.Body != strings.Replace(body, `sample\u002btoken\/x=`, "REDACTED", 1) || e.Redactions != 3 || strings.Contains(e.URL+e.ContentType, "sample") {
+	if err != nil || e.Body != strings.NewReplacer(key, "REDACTED", `sample\u002btoken\/x=`, "REDACTED").Replace(body) || e.Redactions != 5 || strings.Contains(e.URL+e.ContentType, "sample") {
 		t.Fatal("incorrect redaction or unrelated data changed")
 	}
 	if b, err := checkedReceipt(map[string]string{"extra": key}, key); err == nil || b != nil {
@@ -30,7 +30,7 @@ func TestResponseValueBoundaries(t *testing.T) {
 
 func TestCredentialComparison(t *testing.T) {
 	const plain = "sample+token/x="
-	const control = `{"rows":["sample token/x=","sample+Token/x=","prefix-sample+token/x=","sample+token/x=!",1.10,9007199254740993]}`
+	const control = `{"rows":["sample token/x=","sample+Token/x=","앞sample+token/x=","sample+token/x=9",1.10,9007199254740993]}`
 	for _, key := range []string{plain, url.QueryEscape(plain)} {
 		for i := 0; i <= len(plain); i++ {
 			value := plain[:i] + url.QueryEscape(url.QueryEscape(plain[i:]))
@@ -65,7 +65,7 @@ func TestOutputProtection(t *testing.T) {
 	for _, mode := range []string{"success", "escaped-only", "header-only", "xml-attribute", "provider-error", "transport-error", "binary", "generation"} {
 		t.Run(mode, func(t *testing.T) {
 			success := mode == "success" || mode == "escaped-only" || mode == "header-only"
-			unsafe := mode == "binary" || mode == "xml-attribute"
+			unsafe := mode == "binary"
 			t.Chdir(t.TempDir())
 			if err := os.WriteFile("registry.json", []byte(`[{"id":"999","title":"Synthetic","provider":"data.go.kr","operations":[{"name":"list","endpoint":"https://apis.data.go.kr/test/list"}]}]`), 0600); err != nil {
 				t.Fatal(err)
@@ -88,6 +88,9 @@ func TestOutputProtection(t *testing.T) {
 					if strings.Contains(s, v) {
 						t.Errorf("%s retained synthetic value", label)
 					}
+				}
+				if newKeyFilter(key).contains(s) {
+					t.Errorf("%s retained the key in another spelling", label)
 				}
 			}
 			for _, args := range cases {
@@ -122,7 +125,7 @@ func TestOutputProtection(t *testing.T) {
 				code, out, log := runTest(args, env, client)
 				check(args[0]+" stdout", out)
 				check(args[0]+" stderr", log)
-				if (code == 0) != (success || mode == "generation") || calls != wantCalls {
+				if (code == 0) != (success || mode == "generation" || mode == "xml-attribute" && args[0] != "save" && args[0] != "export") || calls != wantCalls {
 					t.Errorf("%v code=%d calls=%d", args, code, calls)
 				}
 				if unsafe && !strings.Contains(out+log, "가릴 수 없어") {
