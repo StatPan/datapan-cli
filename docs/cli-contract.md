@@ -333,16 +333,18 @@ stderr. This command-time rollback does not claim power-loss recovery.
 
 The previous generation is replaced only by a complete new table from an OK
 response: rows extracted, every staged file flushed and read back unchanged,
-then swapped in. A provider-confirmed zero result (complete JSON, every
-`resultCode` normal, every `totalCount` 0, no row content) is a complete empty
-table. Any other response leaves the output directory byte-for-byte unchanged
+then swapped in. An empty row slot (`[]`, `items: []`, `data: []`) is an
+empty table. A response without a row slot is an empty table only when the
+provider confirms zero (complete JSON, every `resultCode` normal, every
+`totalCount` 0, no row content). Row counts are not compared with
+`totalCount` here. Any other response leaves the output directory byte-for-byte unchanged
 and does not create it on a first failure. The response is stored outside the
 output directory in `<dir>.received/<UTC time>-<random>/` with `params.json`,
 `response.json`, and a manifest that has `"table": "not_built"`, `reason`, and
 `previous_table`. JSON output reports `ok:false`,
 `error:"sync_table_not_updated"`, `reason` (`xml_not_tabular`, `not_tabular`,
-`incomplete_json`, `incomplete_xml`, `empty_response`, `rows_not_found`,
-`count_mismatch`, or `response_not_ok`), `previous_table` (`kept` or `none`),
+`incomplete_json`, `incomplete_xml`, `empty_response`, `rows_not_found`, or
+`response_not_ok`), `previous_table` (`kept` or `none`),
 `cache_dir`, and `received_dir`. An OK response that produced no table exits 7;
 a non-OK response keeps exit code 4 and its `failure` object. A response that
 cannot be checked for the key is refused before storage as `request_failed`

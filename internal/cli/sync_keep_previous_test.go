@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/StatPan/datapan-cli/internal/datago"
 )
 
 // A sync replaces the previous table only after the new table is complete.
@@ -40,9 +42,6 @@ var syncKeepResponses = []syncKeepResponse{
 	{"zero-without-code", `{"response":{"body":{"totalCount":0}}}`, "application/json", 200, wantTableNotUpdated, "rows_not_found"},
 	{"zero-totals-disagree", `{"response":{"header":{"resultCode":"00"},"body":{"totalCount":0,"meta":{"totalCount":3}}}}`, "application/json", 200, wantTableNotUpdated, "rows_not_found"},
 	{"zero-with-object", `{"response":{"header":{"resultCode":"00"},"body":{"totalCount":0,"data":{"name":"x"}}}}`, "application/json", 200, wantTableNotUpdated, "rows_not_found"},
-	// Rows that contradict the total count.
-	{"no-rows-total-above-zero", `{"response":{"header":{"resultCode":"00"},"body":{"items":[],"totalCount":2}}}`, "application/json", 200, wantTableNotUpdated, "count_mismatch"},
-	{"rows-total-zero", `{"response":{"header":{"resultCode":"00"},"body":{"items":{"item":[{"v":9}]},"totalCount":0}}}`, "application/json", 200, wantTableNotUpdated, "count_mismatch"},
 	{"provider-error", `{"response":{"header":{"resultCode":"30","resultMsg":"SERVICE ERROR"}}}`, "application/json", 200, exitRequest, "response_not_ok"},
 	{"http-500", `{"error":"unavailable"}`, "application/json", 500, exitRequest, "response_not_ok"},
 }
@@ -267,6 +266,57 @@ func TestSyncConfirmedZeroIsNotAFailure(t *testing.T) {
 					t.Fatalf("a normal zero must not be stored as a received-only response: %v", err)
 				}
 			})
+		}
+	}
+}
+
+// Responses with a row slot still become a table and succeed as on 0.1.49,
+// whatever their counts say: a filtered zero, an empty page past the end, or
+// rows beside a zero total. Judging counts against the request is #290.
+func TestSyncTableResponsesStillSucceed(t *testing.T) {
+	cases := map[string]struct {
+		body string
+		rows int
+	}{
+		"filtered-zero":       {`{"currentCount":0,"data":[],"matchCount":0,"page":1,"perPage":10,"totalCount":20}`, 0},
+		"past-end-page":       {`{"data":[],"totalCount":2}`, 0},
+		"empty-items-total-2": {`{"response":{"header":{"resultCode":"00"},"body":{"items":[],"totalCount":2}}}`, 0},
+		"rows-total-zero":     {`{"response":{"header":{"resultCode":"00"},"body":{"items":{"item":[{"v":9}]},"totalCount":0}}}`, 1},
+		"bare-array":          {`[]`, 0},
+		"rows-key":            {`{"rows":[]}`, 0},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			if err := os.WriteFile("registry.json", []byte(syncKeepRegistry), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			syncKeepGoodSync(t, "old")
+			code, out, stderr, _ := syncKeepRun(t, c.body, "application/json", 200, "--json")
+			if code != exitOK {
+				t.Fatalf("code=%d out=%s stderr=%s", code, out, stderr)
+			}
+			raw, err := os.ReadFile(filepath.Join("cache", "rows.json"))
+			var table struct {
+				Rows []map[string]any `json:"rows"`
+			}
+			if err != nil || json.Unmarshal(raw, &table) != nil || len(table.Rows) != c.rows {
+				t.Fatalf("table not replaced as on 0.1.49: %v %s", err, raw)
+			}
+			checkSyncSetConsistent(t, "cache")
+		})
+	}
+}
+
+// A byte-order mark does not make JSON look like CSV in the reason.
+func TestSyncTableReasonIgnoresByteOrderMark(t *testing.T) {
+	for body, want := range map[string]string{
+		"\ufeff{\"note\":1}":    "rows_not_found",
+		"\ufeff{\"note\":":      "incomplete_json",
+		"\ufeff<r><v>1</v></r>": "xml_not_tabular",
+	} {
+		if got, _ := syncTableReason(datago.ResponseEnvelope{OK: true, Body: body}); got != want {
+			t.Errorf("%q: reason %s, want %s", body, got, want)
 		}
 	}
 }

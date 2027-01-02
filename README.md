@@ -854,8 +854,11 @@ steps.
 
 A sync replaces the previous table only with a complete new table: an OK
 response whose rows were extracted, written, flushed and read back unchanged
-before the swap. A provider-confirmed zero result (normal result code, every
-`totalCount` is 0, no row content) is a complete empty table and succeeds.
+before the swap. A response with an empty row slot (`[]`, `items: []`,
+`data: []`) is an empty table, as before. A response without any row slot is
+an empty table only when the provider confirms zero (normal result code,
+every `totalCount` is 0, no row content). Row counts are not yet compared
+with `totalCount`.
 Every other response leaves the output directory byte-for-byte unchanged,
 never creates one on a first failed sync, and stores the received response
 outside it under `<dir>.received/<UTC time>-<random>/` (`params.json`,
@@ -873,14 +876,14 @@ them.
 | 응답 | 0.1.49 | 고친 판 | 이전 표 |
 |---|---|---|---|
 | 행이 있는 온전한 JSON | 0 | 0 | 새 표로 교체 |
-| 원천이 확인한 0건(정상 코드·총건수 0·행 없음) | 0 | 0 | 빈 표로 교체 |
+| 행 자리가 빈 JSON(`[]`, `items:[]`, `data:[]` 등) | 0 | 0 | 빈 표로 교체 |
+| 행 자리가 없지만 원천이 0건을 확인한 JSON(정상 코드·총건수 0·행 없음) | 0 (표 사라짐) | 0 | 빈 표로 교체 |
 | 온전한 XML·CSV·일반 텍스트 | 0 | **7** | 유지 |
 | 끝이 잘린 JSON, 빈 응답, 행을 찾지 못한 JSON | 0 | **7** | 유지 |
-| 총건수와 행 수가 모순(총건수 1 이상인데 행 없음, 총건수 0인데 행 있음) | 0 | **7** | 유지 |
 | 기관 오류·HTTP 오류 | 4 | 4 | 유지 (0.1.49는 지움) |
 | 끝까지 읽을 수 없는 XML | 4 | 4 | 유지 |
 
-`reason` 값: `xml_not_tabular`, `not_tabular`, `incomplete_json`, `incomplete_xml`, `empty_response`, `rows_not_found`, `count_mismatch`, `response_not_ok`. 종료 코드 0만 성공으로 보는 스크립트는 그대로 동작합니다. 0이 아니면 다시 시도하는 스크립트는 7을 "이번 응답으로는 표를 만들지 못함, 이전 표 유지"로 구분하세요. 받은 원문 폴더(`<dir>.received`)는 정리 대상에 넣을지 정하세요. 부분 수령(총건수보다 적은 행)과 쪽 번호 불일치는 아직 판정하지 않습니다.
+`reason` 값: `xml_not_tabular`, `not_tabular`, `incomplete_json`, `incomplete_xml`, `empty_response`, `rows_not_found`, `response_not_ok`. 기관 오류·HTTP 오류의 `--json` 출력도 `error:"sync_table_not_updated"`(`reason:"response_not_ok"`)로 바뀌었고 `failure` 객체는 그대로 있습니다. 종료 코드 0만 성공으로 보는 스크립트는 그대로 동작합니다. 0이 아니면 다시 시도하는 스크립트는 7을 "이번 응답으로는 표를 만들지 못함, 이전 표 유지"로 구분하세요. 받은 원문 폴더(`<dir>.received`)는 정리 대상에 넣을지 정하세요. 행 수와 총건수의 비교, 부분 수령(총건수보다 적은 행), 쪽 번호 불일치는 아직 판정하지 않습니다.
 Use `datapan preview --input response.json` or `datapan head --input rows.csv`
 to inspect saved data without leaving the CLI. It accepts data.go.kr response
 JSON, Datapan row JSON, or CSV, prints a compact table by default, and returns

@@ -28,8 +28,6 @@ type syncNotUpdated struct {
 	Verification operationVerificationContext
 	Failure      *executionFailure
 	Recovered    string
-	// CountMismatch marks rows that contradict the response's total count.
-	CountMismatch bool
 }
 
 // syncTableReason names why a response cannot become a table. It describes
@@ -38,7 +36,7 @@ func syncTableReason(envelope datago.ResponseEnvelope) (string, string) {
 	if !envelope.OK {
 		return "response_not_ok", fmt.Sprintf("응답이 정상이 아닙니다(%s, HTTP %d)", envelope.SemanticStatus, envelope.StatusCode)
 	}
-	body := bytes.TrimSpace([]byte(envelope.Body))
+	body := bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace([]byte(envelope.Body)), []byte("\ufeff")))
 	switch {
 	case len(body) == 0:
 		return "empty_response", "빈 응답이라 표를 만들 수 없습니다"
@@ -85,9 +83,6 @@ func xmlComplete(body []byte) bool {
 
 func (a app) syncTableNotUpdated(jsonOut bool, n syncNotUpdated) int {
 	reason, message := syncTableReason(n.Envelope)
-	if n.CountMismatch {
-		reason, message = "count_mismatch", "응답의 총건수와 행 수가 맞지 않습니다"
-	}
 	previous := syncPreviousTable(n.OutputDir)
 	code := exitTableNotUpdated
 	if !n.Envelope.OK {
@@ -378,25 +373,6 @@ func syncIntValue(v any) (int, bool) {
 		}
 	}
 	return 0, false
-}
-
-// syncCountMismatch reports rows that contradict the total count: no rows
-// while the total is above zero, or rows while every total is zero.
-func syncCountMismatch(envelope datago.ResponseEnvelope, rows int) bool {
-	totals := jsonTotals(envelope.Body)
-	if len(totals) == 0 {
-		return false
-	}
-	allZero := true
-	for _, n := range totals {
-		if n != 0 {
-			allZero = false
-		}
-		if rows == 0 && n > 0 {
-			return true
-		}
-	}
-	return rows > 0 && allZero
 }
 
 // syncConfirmedZero accepts a response without a row slot as an empty table

@@ -12767,8 +12767,7 @@ func (a app) sync(args []string, jsonOut bool) int {
 	}
 	// The previous table is replaced only by a complete new table from an OK
 	// response. Anything else keeps it and stores the response elsewhere.
-	mismatch := envelope.OK && built.RowsErr == nil && syncCountMismatch(envelope, len(built.Rows))
-	if !envelope.OK || built.RowsErr != nil || mismatch {
+	if !envelope.OK || built.RowsErr != nil {
 		var failure *executionFailure
 		if !envelope.OK {
 			f := applyRegistryFailureRouting(classifyResponseFailure(envelope), reqPlan, &envelope, nil)
@@ -12778,7 +12777,7 @@ func (a app) sync(args []string, jsonOut bool) int {
 		}
 		return a.syncTableNotUpdated(jsonOut, syncNotUpdated{
 			OutputDir: outputDir, GeneratedAt: generatedAt, KeyName: keyName, Plan: reqPlan, Envelope: envelope,
-			Trust: trust, Verification: verification, Failure: failure, Recovered: recovered, CountMismatch: mismatch,
+			Trust: trust, Verification: verification, Failure: failure, Recovered: recovered,
 		})
 	}
 	if err := commitSyncCacheDirectory(outputDir, built.Generated); err != nil {
