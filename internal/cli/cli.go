@@ -860,21 +860,18 @@ func (a app) try(args []string, jsonOut bool) int {
 	trust := a.localRegistryTrust()
 	verificationIndex := installedOperationVerificationIndex()
 	var candidates []datago.Spec
-	if anyCallable {
-		candidates = filterCallableSpecs(matches)
-	} else {
-		if len(matches) == 1 {
-			spec := matches[0]
-			if op, allowed := selectCallOperation(spec, operationName, overrides); allowed {
-				if missing := callRouteWithParams(spec, op, overrides).Missing; len(missing) > 0 {
-					return a.mapError(fmt.Errorf("필수 조건을 입력하세요: %s", strings.Join(missing, ", ")), jsonOut)
-				}
+	if !anyCallable && len(matches) == 1 {
+		spec := matches[0]
+		if op, allowed := selectCallOperation(spec, operationName, overrides); allowed {
+			if missing := callRouteWithParams(spec, op, overrides).Missing; len(missing) > 0 {
+				return a.mapError(fmt.Errorf("필수 조건을 입력하세요: %s", strings.Join(missing, ", ")), jsonOut)
 			}
 		}
-		for _, spec := range matches {
-			if _, ok := bestTryOperation(spec, operationName, true, overrides); ok {
-				candidates = append(candidates, spec)
-			}
+	}
+	// --any relaxes readiness, not the requested operation or endpoint policy.
+	for _, spec := range matches {
+		if _, ok := bestTryOperation(spec, operationName, !anyCallable, overrides); ok {
+			candidates = append(candidates, spec)
 		}
 	}
 	sortReadySpecs(candidates)
@@ -882,13 +879,13 @@ func (a app) try(args []string, jsonOut bool) int {
 		// Don't blame HTTPS if a permitted route merely lacks readiness.
 		var refusal error
 		for _, spec := range matches {
-			op, allowed := selectCallOperation(spec, operationName, overrides)
+			_, allowed := selectCallOperation(spec, operationName, overrides)
 			if allowed {
 				refusal = nil
 				break
 			}
-			if op.Endpoint != "" {
-				refusal = operationSelectionError(spec, operationName, op)
+			if err := operationSelectionError(spec, operationName); refusal == nil || err == errKeyHTTPS {
+				refusal = err
 			}
 		}
 		if refusal != nil {
@@ -913,10 +910,7 @@ func (a app) try(args []string, jsonOut bool) int {
 	spec := candidates[0]
 	op, ok := bestTryOperation(spec, operationName, !anyCallable, overrides)
 	if !ok {
-		if rejected, allowed := selectCallOperation(spec, operationName, overrides); !allowed {
-			return a.mapError(operationSelectionError(spec, operationName, rejected), jsonOut)
-		}
-		return a.mapError(fmt.Errorf("no matching operation for %s; use --any to inspect callable but not-ready routes", spec.ID), jsonOut)
+		return a.mapError(operationSelectionError(spec, operationName), jsonOut)
 	}
 	if paramsOutput == "" {
 		paramsOutput = spec.ID + "_params.json"
@@ -5607,24 +5601,27 @@ func specCallRoute(spec datago.Spec) callRouteMetadata {
 	return callRouteMetadata{Route: "not_callable"}
 }
 
-func operationSelectionError(spec datago.Spec, name string, rejected datago.Operation) error {
-	if rejected.Endpoint != "" {
-		return errKeyHTTPS
+// Called only after selection fails. An explicit name limits both selection and diagnosis.
+func operationSelectionError(spec datago.Spec, name string) error {
+	name = strings.TrimSpace(name)
+	found := name == ""
+	for _, op := range spec.Operations {
+		if name != "" && op.Name != name {
+			continue
+		}
+		found = true
+		if strings.TrimSpace(op.Endpoint) != "" {
+			return errKeyHTTPS
+		}
 	}
-	if name == "" {
-		return fmt.Errorf("spec %s has no callable operation endpoint yet", spec.ID)
+	if !found {
+		return fmt.Errorf("unknown operation %q for %s", name, spec.ID)
 	}
-	return fmt.Errorf("unknown operation %q for %s", name, spec.ID)
+	return fmt.Errorf("spec %s has no callable operation endpoint yet", spec.ID)
 }
 
 func selectCallOperation(spec datago.Spec, name string, params map[string]string) (datago.Operation, bool) {
-	if name == "" {
-		if op, ok := bestTryOperation(spec, "", false, params); ok {
-			return op, true
-		}
-	}
-	// Keep rejected explicit endpoints for the HTTPS diagnostic, never substitute another operation.
-	return spec.CallOperation(name)
+	return bestTryOperation(spec, name, false, params)
 }
 
 func operationCallRoute(spec datago.Spec, op datago.Operation) callRouteMetadata {
@@ -8234,7 +8231,7 @@ func (a app) useOrKit(args []string, jsonOut bool, defaultKitOutput bool) int {
 	}
 	op, ok := selectCallOperation(spec, operation, overrides)
 	if !ok {
-		return a.mapError(operationSelectionError(spec, operation, op), jsonOut)
+		return a.mapError(operationSelectionError(spec, operation), jsonOut)
 	}
 	if err := unsupportedOperationError(spec, op); err != nil {
 		return a.mapError(err, jsonOut)
@@ -8430,7 +8427,7 @@ func (a app) params(args []string, jsonOut bool) int {
 	}
 	op, ok := selectCallOperation(spec, operation, overrides)
 	if !ok {
-		return a.mapError(operationSelectionError(spec, operation, op), jsonOut)
+		return a.mapError(operationSelectionError(spec, operation), jsonOut)
 	}
 	if err := unsupportedOperationError(spec, op); err != nil {
 		return a.mapError(err, jsonOut)
@@ -13328,7 +13325,7 @@ func (a app) curlExportPlanForRef(ref, operation string, params map[string]strin
 	spec := result.Spec
 	op, ok := selectCallOperation(spec, operation, params)
 	if !ok {
-		return curlExportPlan{}, operationSelectionError(spec, operation, op)
+		return curlExportPlan{}, operationSelectionError(spec, operation)
 	}
 	values, missing := callInputs(spec, op, params)
 	if len(missing) > 0 {
@@ -14098,7 +14095,7 @@ func (a app) requestPlanForCall(ref, operation string, params map[string]string,
 	spec := result.Spec
 	op, ok := selectCallOperation(spec, operation, params)
 	if !ok {
-		return requestPlan{}, "", operationSelectionError(spec, operation, op)
+		return requestPlan{}, "", operationSelectionError(spec, operation)
 	}
 	return a.requestPlanWithOptions(spec, op, params, nil, allowMissingKey)
 }
