@@ -1,0 +1,58 @@
+name: Candidate Build
+
+# Manual, untagged Linux amd64 build of a main commit for pre-release
+# comparison. It cannot publish, tag or upload release assets.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build candidate linux-amd64
+    runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.12"
+
+      # Same options as release.yml; the version names the commit, not a tag.
+      - name: Build binaries
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: amd64
+        run: |
+          set -euo pipefail
+          outdir="candidate"
+          mkdir -p "${outdir}"
+          ldflags="-s -w -X github.com/StatPan/datapan-cli/internal/cli.version=candidate-${GITHUB_SHA}"
+          go build -trimpath -ldflags="${ldflags}" -o "${outdir}/datapan" ./cmd/datapan
+          go build -trimpath -ldflags="${ldflags}" -o "${outdir}/dp" ./cmd/dp
+          {
+            echo "commit ${GITHUB_SHA}"
+            (cd "${outdir}" && sha256sum datapan dp)
+          } > "${outdir}/SHA256SUMS"
+          cat "${outdir}/SHA256SUMS"
+          {
+            echo "### Candidate linux-amd64"
+            echo '```'
+            cat "${outdir}/SHA256SUMS"
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload candidate artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: datapan-candidate-linux-amd64-${{ github.sha }}
+          path: candidate/
+          retention-days: 3
+          if-no-files-found: error
