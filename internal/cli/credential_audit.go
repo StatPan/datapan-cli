@@ -2,7 +2,7 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
+
 	"fmt"
 	"strings"
 	"time"
@@ -78,8 +78,11 @@ func (a app) authAudit(args []string, jsonOut bool) int {
 		}
 		return a.mapError(errNotFound{ref}, jsonOut)
 	}
-	op, ok := result.Spec.Operation(operation)
+	op, ok := result.Spec.CallOperation(operation)
 	if !ok {
+		if op.Endpoint != "" {
+			return a.fail(exitRequest, "%s", errKeyHTTPS)
+		}
 		return a.fail(exitNotFound, "unknown operation %q for %s", operation, result.Spec.ID)
 	}
 	host, err := endpointHostForCredential(op.Endpoint)
@@ -95,14 +98,14 @@ func (a app) authAudit(args []string, jsonOut bool) int {
 		receipt.Assessment.Outcome = "not_observed"
 		receipt.Assessment.Category = "missing_auth"
 		receipt.Assessment.ReasonCode = "credential_not_configured"
-		return a.writeCredentialAudit(receipt, output, jsonOut, exitAuth)
+		return a.writeCredentialAudit(receipt, credential.Value, output, jsonOut, exitAuth)
 	}
 	trust := a.localRegistryTrust()
 	if !trust.ExecutionAllowed {
 		receipt.Assessment.Outcome = "not_observed"
 		receipt.Assessment.Category = "unknown"
 		receipt.Assessment.ReasonCode = "registry_execution_blocked"
-		return a.writeCredentialAudit(receipt, output, jsonOut, exitRequest)
+		return a.writeCredentialAudit(receipt, credential.Value, output, jsonOut, exitRequest)
 	}
 
 	candidate := datago.VerificationCandidate{Spec: result.Spec, Operation: op, EndpointHost: host, DependencyClass: datago.OperationDependencyClass(result.Spec, op)}
@@ -121,7 +124,7 @@ func (a app) authAudit(args []string, jsonOut bool) int {
 	} else if receipt.Assessment.Category == "missing_auth" {
 		code = exitAuth
 	}
-	return a.writeCredentialAudit(receipt, output, jsonOut, code)
+	return a.writeCredentialAudit(receipt, credential.Value, output, jsonOut, code)
 }
 
 func newCredentialAuditReceipt(spec datago.Spec, op datago.Operation, host string, group credentialGroup, credential providers.Credential, present bool, timeout time.Duration) credentialAuditReceipt {
@@ -153,9 +156,13 @@ func (a app) auditVerification(candidate datago.VerificationCandidate, credentia
 		return datago.VerificationResult{Status: "failed", Reason: "adapter_registry_unavailable"}
 	}
 	if adapter, ok := registry.MatchHost(candidate.EndpointHost); ok {
+		if !httpsEndpoint(candidate.Operation.Endpoint) {
+			return datago.NewSkippedVerificationResult(candidate, errKeyHTTPS.Error())
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
-		result := adapter.Verify(ctx, providers.VerificationRequest{Spec: candidate.Spec, Operation: candidate.Operation, Params: candidate.Params, MissingParams: candidate.MissingParams, Credential: credential, HTTP: a.http, VerifiedAt: time.Now().UTC().Format(time.RFC3339)})
+		result := adapter.Verify(ctx, providers.VerificationRequest{Spec: candidate.Spec, Operation: candidate.Operation, Params: candidate.Params, MissingParams: candidate.MissingParams, Credential: credential, HTTP: keyedClient{a.http}, VerifiedAt: time.Now().UTC().Format(time.RFC3339)})
+		result.ProviderStatus = newKeyFilter(credential.Value).providerStatus(result.ProviderStatus)
 		result.Reason = redactCredentialText(result.Reason, credential.Value)
 		return result
 	}
@@ -201,14 +208,17 @@ func classifyCredentialAudit(result datago.VerificationResult) (outcome, categor
 	}
 }
 
-func (a app) writeCredentialAudit(receipt credentialAuditReceipt, output string, jsonOut bool, exitCode int) int {
-	data, err := json.MarshalIndent(receipt, "", "  ")
+func (a app) writeCredentialAudit(receipt credentialAuditReceipt, key, output string, jsonOut bool, exitCode int) int {
+	data, err := checkedReceipt(receipt, key)
 	if err != nil {
 		return a.fail(exitRequest, "%v", err)
 	}
-	data = append(data, '\n')
+
 	if err := writeOutputAtomic(output, data, a.stdout); err != nil {
 		return a.fail(exitRequest, "write audit receipt: %v", err)
+	}
+	if output == "-" {
+		return exitCode
 	}
 	if jsonOut {
 		if _, err := a.stdout.Write(data); err != nil {

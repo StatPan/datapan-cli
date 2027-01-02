@@ -77,7 +77,7 @@ func TestHealthProbeMissingCredentialIsOneSkippedReceipt(t *testing.T) {
 }
 
 func TestHealthProbeRegisteredExternalAdapterUsesSameReceipt(t *testing.T) {
-	registry := `[ {"id":"200","title":"QNet","provider":"data.go.kr","priority":"P2","operations":[{"name":"stats","endpoint":"http://openapi.q-net.or.kr/api/service/rest/InquiryStatSVC/getGradSiPassList","default_params":{"baseYY":"2023"},"request_params":[{"name":"serviceKey"},{"name":"baseYY"}]}]} ]`
+	registry := `[ {"id":"200","title":"QNet","provider":"data.go.kr","priority":"P2","operations":[{"name":"stats","endpoint":"https://openapi.q-net.or.kr/api/service/rest/InquiryStatSVC/getGradSiPassList","default_params":{"baseYY":"2023"},"request_params":[{"name":"serviceKey"},{"name":"baseYY"}]}]} ]`
 	root := setupHealthProbeRegistry(t, registry)
 	output := filepath.Join(root, "adapter-receipt.json")
 	client := roundTripFunc(func(req *http.Request) (*http.Response, error) {

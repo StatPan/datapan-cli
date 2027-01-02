@@ -24,6 +24,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -856,16 +857,41 @@ func (a app) try(args []string, jsonOut bool) int {
 	if query == "" && filters == (datago.SearchFilters{}) {
 		return a.fail(exitUsage, "usage: datapan try [query] [KEY=VALUE ...] [--org NAME] [--category NAME] [--provider NAME] [--priority P0] [--operation NAME] [--any] [--params-output PATH] [--output-dir DIR] [--json]")
 	}
-	candidates := a.reg.Search(query, 0, filters)
+	matches := a.reg.Search(query, 0, filters)
 	trust := a.localRegistryTrust()
 	verificationIndex := installedOperationVerificationIndex()
-	if anyCallable {
-		candidates = filterCallableSpecs(candidates)
-	} else {
-		candidates = filterCallReadySpecs(candidates)
+	var candidates []datago.Spec
+	if !anyCallable && len(matches) == 1 {
+		spec := matches[0]
+		if op, allowed := bestTryOperation(spec, operationName, false, overrides); allowed {
+			if missing := requiredMissing(op, callRouteWithParams(spec, op, overrides).Missing); len(missing) > 0 {
+				return a.mapError(fmt.Errorf("필수 조건을 입력하세요: %s", strings.Join(missing, ", ")), jsonOut)
+			}
+		}
+	}
+	// --any relaxes readiness, not the requested operation or endpoint policy.
+	for _, spec := range matches {
+		if _, ok := bestTryOperation(spec, operationName, !anyCallable, overrides); ok {
+			candidates = append(candidates, spec)
+		}
 	}
 	sortReadySpecs(candidates)
 	if len(candidates) == 0 {
+		// Don't blame HTTPS if a permitted route merely lacks readiness.
+		var refusal error
+		for _, spec := range matches {
+			_, allowed := bestTryOperation(spec, operationName, false, overrides)
+			if allowed {
+				refusal = nil
+				break
+			}
+			if err := operationSelectionError(spec, operationName); refusal == nil || err == errKeyHTTPS {
+				refusal = err
+			}
+		}
+		if refusal != nil {
+			return a.mapError(refusal, jsonOut)
+		}
 		if jsonOut {
 			if code := a.writeJSON(map[string]any{
 				"ok":              false,
@@ -883,9 +909,9 @@ func (a app) try(args []string, jsonOut bool) int {
 		return a.fail(exitNotFound, "no matching call-ready data.go.kr operation; try `datapan search %q --json` or add `--any`", query)
 	}
 	spec := candidates[0]
-	op, ok := bestTryOperation(spec, operationName, !anyCallable)
+	op, ok := bestTryOperation(spec, operationName, !anyCallable, overrides)
 	if !ok {
-		return a.mapError(fmt.Errorf("no matching operation for %s; use --any to inspect callable but not-ready routes", spec.ID), jsonOut)
+		return a.mapError(operationSelectionError(spec, operationName), jsonOut)
 	}
 	if paramsOutput == "" {
 		paramsOutput = spec.ID + "_params.json"
@@ -895,9 +921,24 @@ func (a app) try(args []string, jsonOut bool) int {
 	}
 	params, fields := paramsTemplateForOperation(spec, op, overrides)
 	commands := useCommandsForOperation(spec, op, params, paramsOutput, outputDir)
-	nextSteps := operationWorkflowNextSteps(spec, op, commands, paramsOutput, outputDir, a.registryPath)
-	route := operationCallRoute(spec, op)
+	// A recommendation must be executable without falling back to the registry default.
+	if strings.TrimSpace(op.Name) == "" {
+		return a.mapError(errors.New("추천 업무 이름이 없어 명령을 만들 수 없습니다"), jsonOut)
+	}
+	delete(commands, "access")
+	var nextSteps []catalogOverviewNextStep
+	for _, step := range operationWorkflowNextSteps(spec, op, commands, paramsOutput, outputDir, a.registryPath) {
+		if strings.Contains(step.Command, " --operation ") {
+			nextSteps = append(nextSteps, step)
+		}
+	}
+	route := callRouteWithParams(spec, op, overrides)
 	selected := specSummariesWithVerification([]datago.Spec{spec}, verificationIndex)[0]
+	alternatives := specSummariesWithVerification(limitSpecs(candidates[1:], alternativeLimit), verificationIndex)
+	for _, item := range append(alternatives, selected) {
+		delete(item, "examples")
+	}
+	selected["verification"] = verificationContextForOperation(verificationIndex, spec, op)
 	addCallRouteFields(selected, route)
 	payload := map[string]any{
 		"ok":                 true,
@@ -916,7 +957,7 @@ func (a app) try(args []string, jsonOut bool) int {
 		"fields":             fields,
 		"commands":           commands,
 		"next_steps":         nextSteps,
-		"alternatives":       specSummariesWithVerification(limitSpecs(candidates[1:], alternativeLimit), verificationIndex),
+		"alternatives":       alternatives,
 		"verification":       verificationContextForOperation(verificationIndex, spec, op),
 		"registry_trust":     trust,
 		"registry_source":    a.registrySource,
@@ -992,14 +1033,14 @@ func splitQueryAndParams(args []string) ([]string, []string) {
 	return query, params
 }
 
-func bestTryOperation(spec datago.Spec, operationName string, requireReady bool) (datago.Operation, bool) {
+func bestTryOperation(spec datago.Spec, operationName string, requireReady bool, overrides map[string]string) (datago.Operation, bool) {
 	operationName = strings.TrimSpace(operationName)
 	if operationName != "" {
-		op, ok := spec.Operation(operationName)
+		op, ok := spec.CallOperation(operationName)
 		if !ok {
 			return datago.Operation{}, false
 		}
-		if requireReady && !operationCallRoute(spec, op).Ready {
+		if requireReady && !callRouteWithParams(spec, op, overrides).Ready {
 			return datago.Operation{}, false
 		}
 		return op, true
@@ -1007,14 +1048,15 @@ func bestTryOperation(spec datago.Spec, operationName string, requireReady bool)
 	best := datago.Operation{}
 	bestRank := tryOperationRank{NotReady: 1 << 20, MissingParams: 1 << 20, ActionPenalty: 1 << 20, RequestParams: 1 << 20, RouteRank: 1 << 20}
 	for _, op := range spec.Operations {
-		if strings.TrimSpace(op.Endpoint) == "" {
+		op, allowed := datago.ResolveCallOperation(spec, op)
+		if !allowed {
 			continue
 		}
-		route := operationCallRoute(spec, op)
+		route := callRouteWithParams(spec, op, overrides)
 		if requireReady && !route.Ready {
 			continue
 		}
-		_, missing := datago.VerificationParams(spec, op)
+		missing := route.Missing
 		notReady := 0
 		if !route.Ready {
 			notReady = 1
@@ -1214,9 +1256,9 @@ func (a app) searchOrList(args []string, jsonOut bool, allowEmpty bool) int {
 		if spec.SourceCategory != "" {
 			fmt.Fprintf(a.stdout, "  source category: %s\n", spec.SourceCategory)
 		}
-		if len(spec.Operations) > 0 {
-			fmt.Fprintf(a.stdout, "  default operation: %s\n", spec.Operations[0].Name)
-			printVerificationBrief(a.stdout, verificationContextForOperation(verificationIndex, spec, spec.Operations[0]))
+		printOperationChoice(a.stdout, spec)
+		if op, ok := selectCallOperation(spec, "", nil); ok {
+			printVerificationBrief(a.stdout, verificationContextForOperation(verificationIndex, spec, op))
 		}
 		callRoute := specCallRoute(spec)
 		if !callRoute.Ready {
@@ -1383,7 +1425,7 @@ func (a app) catalogImport(args []string, jsonOut bool) int {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	rows, result, err := datago.FetchDataGoKrOpenDataList(ctx, healthSingleRequestClient(a.http), datago.ImportOptions{
+	rows, result, err := fetchPublicCatalog(ctx, healthSingleRequestClient(a.http), datago.ImportOptions{
 		ServiceKey: key,
 		Page:       page,
 		PerPage:    perPage,
@@ -1556,7 +1598,7 @@ func (a app) catalogUpdate(args []string, jsonOut bool) int {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), catalogListTimeout(true, enrichLinkDetails, enrichLimit))
 	defer cancel()
-	rows, result, err := datago.FetchDataGoKrOpenDataList(ctx, healthSingleRequestClient(a.http), datago.ImportOptions{
+	rows, result, err := fetchPublicCatalog(ctx, healthSingleRequestClient(a.http), datago.ImportOptions{
 		ServiceKey: key,
 		Page:       1,
 		PerPage:    perPage,
@@ -5431,6 +5473,7 @@ func studioDatasetCards(specs []datago.Spec) []map[string]any {
 			"examples":         specExampleCommands(spec),
 			"operations":       showOperationSummaries(spec),
 		}
+		addOperationChoice(card, spec)
 		addCallRouteFields(card, specCallRoute(spec))
 		addOperationSupportFields(card, specSupport(spec))
 		access := showAccessSummary(spec)
@@ -5447,7 +5490,7 @@ func studioDatasetCards(specs []datago.Spec) []map[string]any {
 
 func specHasCallableOperation(spec datago.Spec) bool {
 	for _, op := range spec.Operations {
-		if strings.TrimSpace(op.Endpoint) != "" {
+		if _, allowed := datago.ResolveCallOperation(spec, op); allowed {
 			return true
 		}
 	}
@@ -5455,6 +5498,7 @@ func specHasCallableOperation(spec datago.Spec) bool {
 }
 
 type callRouteMetadata struct {
+	Missing  []string
 	Ready    bool
 	Route    string
 	Provider string
@@ -5469,12 +5513,16 @@ type operationSupportMetadata struct {
 }
 
 func operationSupport(spec datago.Spec, op datago.Operation) operationSupportMetadata {
+	op, allowed := datago.ResolveCallOperation(spec, op)
+	if op.Endpoint != "" && !allowed {
+		return operationSupportMetadata{Status: "unsupported", Action: "use_external_provider", Reason: errKeyHTTPS.Error()}
+	}
 	class := datago.OperationDependencyClass(spec, op)
 	switch class {
 	case "data_go_kr_gateway":
 		return operationSupportMetadata{Status: "supported", Executable: true, Action: "call_with_datapan"}
 	case "external_endpoint", "service_root":
-		route := operationCallRoute(spec, op)
+		route := transportRoute(spec, op)
 		if route.Ready && route.Route == "provider_adapter" {
 			return operationSupportMetadata{Status: "external", Executable: true, Action: "call_with_provider_adapter", Reason: "external provider route managed by a dedicated adapter"}
 		}
@@ -5489,11 +5537,14 @@ func operationSupport(spec datago.Spec, op datago.Operation) operationSupportMet
 }
 
 func specSupport(spec datago.Spec) operationSupportMetadata {
-	var external *operationSupportMetadata
+	var external, blocked *operationSupportMetadata
 	for _, op := range spec.Operations {
 		support := operationSupport(spec, op)
 		if support.Status == "supported" {
 			return support
+		}
+		if support.Status == "unsupported" && support.Action == "use_external_provider" {
+			blocked = &support
 		}
 		if support.Status == "external" && external == nil {
 			copy := support
@@ -5502,6 +5553,9 @@ func specSupport(spec datago.Spec) operationSupportMetadata {
 	}
 	if external != nil {
 		return *external
+	}
+	if blocked != nil {
+		return *blocked
 	}
 	return operationSupportMetadata{Status: "unsupported", Action: "not_executable", Reason: "no supported API operations"}
 }
@@ -5523,28 +5577,45 @@ func unsupportedOperationError(spec datago.Spec, op datago.Operation) error {
 	return fmt.Errorf("operation %q for %s is %s and is not executable by datapan-cli: %s", op.Name, spec.ID, support.Status, support.Reason)
 }
 
-func specCallRoute(spec datago.Spec) callRouteMetadata {
-	var firstEndpointRoute callRouteMetadata
-	var firstReadyRoute callRouteMetadata
+func skippedHTTP(spec datago.Spec) []map[string]string {
+	var skipped []map[string]string
 	for _, op := range spec.Operations {
-		if strings.TrimSpace(op.Endpoint) != "" {
-			route := operationCallRoute(spec, op)
-			if route.Ready && route.Route == "data_go_kr_gateway" {
-				return route
-			}
-			if route.Ready && firstReadyRoute.Route == "" {
-				firstReadyRoute = route
-			}
-			if firstEndpointRoute.Route == "" {
-				firstEndpointRoute = route
-			}
+		if _, allowed := datago.ResolveCallOperation(spec, op); !allowed && strings.HasPrefix(strings.ToLower(strings.TrimSpace(op.Endpoint)), "http://") {
+			skipped = append(skipped, map[string]string{"name": op.Name, "reason": "HTTP 전용"})
 		}
 	}
-	if firstReadyRoute.Route != "" {
-		return firstReadyRoute
+	return skipped
+}
+
+func printOperationChoice(w io.Writer, spec datago.Spec) {
+	if len(spec.Operations) > 0 {
+		fmt.Fprintf(w, "  default operation: %s\n", spec.Operations[0].Name)
+		if _, ok := spec.CallOperation(""); !ok {
+			fmt.Fprintln(w, "  ", operationSelectionError(spec, ""))
+		}
 	}
-	if firstEndpointRoute.Route != "" {
-		return firstEndpointRoute
+	for _, skip := range skippedHTTP(spec) {
+		fmt.Fprintf(w, "  skipped operation: %s (%s)\n", skip["name"], skip["reason"])
+	}
+}
+
+func addOperationChoice(item map[string]any, spec datago.Spec) {
+	if len(spec.Operations) > 0 {
+		item["default_operation"] = spec.Operations[0].Name
+		_, ok := spec.CallOperation("")
+		item["default_callable"] = ok
+		if !ok {
+			item["default_refusal"] = operationSelectionError(spec, "").Error()
+		}
+	}
+	if skipped := skippedHTTP(spec); len(skipped) > 0 {
+		item["skipped_operations"] = skipped
+	}
+}
+
+func specCallRoute(spec datago.Spec) callRouteMetadata {
+	if op, ok := selectCallOperation(spec, "", nil); ok {
+		return operationCallRoute(spec, op)
 	}
 	for _, op := range spec.Operations {
 		if datago.OperationDependencyClass(spec, op) == "service_root" {
@@ -5554,7 +5625,114 @@ func specCallRoute(spec datago.Spec) callRouteMetadata {
 	return callRouteMetadata{Route: "not_callable"}
 }
 
+// Execution follows the v0.1.48 registry order. Only try ranks alternatives.
+func selectCallOperation(spec datago.Spec, name string, _ map[string]string) (datago.Operation, bool) {
+	return spec.CallOperation(strings.TrimSpace(name))
+}
+
+func operationSelectionError(spec datago.Spec, name string) error {
+	name = strings.TrimSpace(name)
+	found := name == ""
+	var alternatives []string
+	reason := fmt.Errorf("spec %s has no callable operation endpoint yet", spec.ID)
+	for i, op := range spec.Operations {
+		if name != "" && op.Name != name {
+			continue
+		}
+		found = true
+		if _, allowed := datago.ResolveCallOperation(spec, op); allowed {
+			if name == "" && i > 0 && op.Name != "" && operationSupport(spec, op).Executable {
+				alternatives = append(alternatives, datago.CommandString([]string{"datapan", "get", spec.ID, "--operation", op.Name}))
+			}
+		} else if strings.TrimSpace(op.Endpoint) != "" {
+			reason = errKeyHTTPS
+		}
+	}
+	if !found {
+		return fmt.Errorf("unknown operation %q for %s", name, spec.ID)
+	}
+	if len(alternatives) > 0 {
+		if strings.TrimSpace(spec.Operations[0].Endpoint) == "" {
+			reason = fmt.Errorf("no callable operation endpoint for %s", spec.Operations[0].Name)
+		}
+		return fmt.Errorf("기본 업무 %s: %w. 다른 업무를 직접 선택하세요: %s", spec.Operations[0].Name, reason, strings.Join(alternatives, ", "))
+	}
+	return reason
+}
+
 func operationCallRoute(spec datago.Spec, op datago.Operation) callRouteMetadata {
+	return callRouteWithParams(spec, op, nil)
+}
+
+func callRouteWithParams(spec datago.Spec, op datago.Operation, params map[string]string) callRouteMetadata {
+	route := transportRoute(spec, op)
+	if route.Ready {
+		_, missing := callInputs(spec, op, params)
+		route.Ready = len(requiredMissing(op, missing)) == 0
+		route.Missing = missing
+	}
+	return route
+}
+
+// Only a registry "required": true condition stops a call before sending.
+// An unmarked empty condition is sent as v0.1.48 did, with a notice.
+func requiredMissing(op datago.Operation, missing []string) []string {
+	required := map[string]bool{}
+	for _, p := range op.RequestParams {
+		if p.DeclaredRequired() {
+			required[strings.TrimSpace(p.Name)] = true
+		}
+	}
+	return slices.DeleteFunc(slices.Clone(missing), func(name string) bool { return !required[name] })
+}
+
+// A registry "required": false is authoritative; v0.1.48 sent such calls.
+// Adapters still see every empty name first so their safe defaults apply.
+func callInputs(spec datago.Spec, op datago.Operation, params map[string]string) (map[string]string, []string) {
+	values, missing := preparedCallInputs(spec, op, params)
+	optional := map[string]bool{}
+	for _, p := range op.RequestParams {
+		if p.DeclaredOptional() {
+			optional[strings.TrimSpace(p.Name)] = true
+		}
+	}
+	return values, slices.DeleteFunc(missing, func(name string) bool { return optional[name] })
+}
+
+func preparedCallInputs(spec datago.Spec, op datago.Operation, params map[string]string) (map[string]string, []string) {
+	values, missing := datago.VerificationParams(spec, op)
+	for k, v := range params {
+		if strings.TrimSpace(k) != "" {
+			values[k] = v
+		}
+	}
+	missing = remainingMissingParams(missing, values)
+	if datago.OperationDependencyClass(spec, op) == "data_go_kr_gateway" {
+		return values, missing
+	}
+	u, err := parseCallableEndpoint(op.Endpoint)
+	if err != nil {
+		return values, missing
+	}
+	reg, err := providers.DefaultRegistry()
+	if err != nil {
+		return values, missing
+	}
+	adapter, ok := reg.MatchHost(u.Host)
+	if !ok {
+		return values, missing
+	}
+	if preparer, ok := adapter.(providers.CallParamPreparer); ok {
+		return preparer.PrepareCallParams(values, missing)
+	}
+	return values, missing
+}
+
+func transportRoute(spec datago.Spec, op datago.Operation) callRouteMetadata {
+	op, allowed := datago.ResolveCallOperation(spec, op)
+	if op.Endpoint != "" && !allowed {
+		return callRouteMetadata{Route: "not_callable"}
+	}
 	if strings.TrimSpace(op.Endpoint) == "" {
 		if datago.OperationDependencyClass(spec, op) == "service_root" {
 			return callRouteMetadata{Route: "service_root"}
@@ -5593,6 +5771,9 @@ func operationCallRoute(spec datago.Spec, op datago.Operation) callRouteMetadata
 
 func addCallRouteFields(item map[string]any, route callRouteMetadata) {
 	item["call_ready"] = route.Ready
+	if len(route.Missing) > 0 {
+		item["missing_params"] = route.Missing
+	}
 	item["call_route"] = route.Route
 	if route.Provider != "" {
 		item["call_provider"] = route.Provider
@@ -6756,6 +6937,10 @@ func (a app) catalogVerify(args []string, jsonOut bool) int {
 			useRequiredness = diagnostic.ProofSHA256 != ""
 		}
 		if adapter, ok := providerRegistry.MatchHost(candidate.EndpointHost); ok && (candidate.DependencyClass == "external_endpoint" || candidate.DependencyClass == "service_root") {
+			if !httpsEndpoint(candidate.Operation.Endpoint) {
+				results = append(results, datago.NewSkippedVerificationResult(candidate, errKeyHTTPS.Error()))
+				continue
+			}
 			credential, _ := a.credentialForGroup(credentialGroupForAdapter(adapter))
 			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			started := time.Now()
@@ -6765,14 +6950,17 @@ func (a app) catalogVerify(args []string, jsonOut bool) int {
 				Params:        candidate.Params,
 				MissingParams: candidate.MissingParams,
 				Credential:    credential,
-				HTTP:          a.http,
+				HTTP:          keyedClient{a.http},
 				VerifiedAt:    generatedAt,
 			})
 			result.DurationMS = time.Since(started).Milliseconds()
 			cancel()
 			result.Reason = redactCredentialText(result.Reason, credential.Value)
 			result.URL = redactCredentialText(result.URL, credential.Value)
-			result.Params = publicProbeParams(result.Params)
+			result.ProviderStatus = newKeyFilter(credential.Value).providerStatus(result.ProviderStatus)
+			result.Params = protectedParams(publicProbeParams(result.Params), credential.Value)
+			result.SemanticStatus = redactCredentialText(result.SemanticStatus, credential.Value)
+			result.BodyShape = redactCredentialText(result.BodyShape, credential.Value)
 			if result.Reason == "missing_auth" {
 				authMissing = true
 			}
@@ -6789,18 +6977,20 @@ func (a app) catalogVerify(args []string, jsonOut bool) int {
 			results = append(results, datago.NewSkippedVerificationResult(candidate, ""))
 			continue
 		}
-		if _, _, ok := a.resolveKeyValue(); !ok {
+		_, gatewayKey, configured := a.resolveKeyValue()
+		if !configured {
 			authMissing = true
 			results = append(results, datago.NewSkippedVerificationResult(candidate, "missing_auth"))
 			continue
 		}
+		reportParams := protectedParams(publicProbeParams(candidate.Params), gatewayKey)
 		var resolved *datago.VerificationCandidate
 		if useRequiredness {
 			resolved = &candidate
 		}
 		plan, _, err := a.requestPlanWithInputs(candidate.Spec, candidate.Operation, candidate.Params, resolved)
 		if err != nil {
-			_, key, _ := a.resolveKeyValue()
+
 			results = append(results, datago.VerificationResult{
 				DatasetID:       candidate.Spec.ID,
 				Title:           candidate.Spec.Title,
@@ -6809,9 +6999,9 @@ func (a app) catalogVerify(args []string, jsonOut bool) int {
 				EndpointHost:    candidate.EndpointHost,
 				DependencyClass: candidate.DependencyClass,
 				Status:          "failed",
-				Reason:          safeExecutionError(err, requestPlan{Credential: providers.Credential{Value: key}}),
+				Reason:          safeExecutionError(err, requestPlan{Credential: providers.Credential{Value: gatewayKey}}),
 				VerifiedAt:      generatedAt,
-				Params:          candidate.Params,
+				Params:          reportParams,
 			})
 			continue
 		}
@@ -6832,7 +7022,7 @@ func (a app) catalogVerify(args []string, jsonOut bool) int {
 				Reason:          safeExecutionError(err, plan),
 				VerifiedAt:      generatedAt,
 				URL:             plan.RedactedURL,
-				Params:          candidate.Params,
+				Params:          reportParams,
 				DurationMS:      durationMS,
 			})
 			continue
@@ -6857,7 +7047,7 @@ func (a app) catalogVerify(args []string, jsonOut bool) int {
 			SemanticStatus:  envelope.SemanticStatus,
 			ProviderStatus:  envelope.ProviderStatus,
 			URL:             envelope.URL,
-			Params:          candidate.Params,
+			Params:          reportParams,
 			BodyShape:       verificationBodyShape(envelope),
 			DurationMS:      durationMS,
 		})
@@ -7972,6 +8162,7 @@ func (a app) info(args []string, jsonOut bool) int {
 			}
 		}
 	}
+	printOperationChoice(a.stdout, spec)
 	if len(spec.Operations) > 0 {
 		fmt.Fprintln(a.stdout, "  operations:")
 		for index, summary := range showOperationSummaries(spec) {
@@ -8036,7 +8227,7 @@ func (a app) info(args []string, jsonOut bool) int {
 }
 
 func showPayload(spec datago.Spec, trust registryTrustContext, verificationIndex operationVerificationIndex) map[string]any {
-	return map[string]any{
+	item := map[string]any{
 		"ok":             true,
 		"spec":           spec,
 		"dataset_url":    canonicalDatasetLink(spec.ID, "cli", "show"),
@@ -8046,6 +8237,8 @@ func showPayload(spec datago.Spec, trust registryTrustContext, verificationIndex
 		"registry_trust": trust,
 		"examples":       specExampleCommands(spec),
 	}
+	addOperationChoice(item, spec)
+	return item
 }
 
 func (a app) use(args []string, jsonOut bool) int {
@@ -8097,12 +8290,9 @@ func (a app) useOrKit(args []string, jsonOut bool, defaultKitOutput bool) int {
 	if defaultKitOutput && strings.TrimSpace(outputDir) == "" {
 		outputDir = spec.ID + "-kit"
 	}
-	op, ok := spec.Operation(operation)
+	op, ok := selectCallOperation(spec, operation, overrides)
 	if !ok {
-		if operation == "" {
-			return a.mapError(fmt.Errorf("spec %s has no callable operation endpoint yet", spec.ID), jsonOut)
-		}
-		return a.mapError(fmt.Errorf("unknown operation %q for %s", operation, spec.ID), jsonOut)
+		return a.mapError(operationSelectionError(spec, operation), jsonOut)
 	}
 	if err := unsupportedOperationError(spec, op); err != nil {
 		return a.mapError(err, jsonOut)
@@ -8233,12 +8423,13 @@ func showAccessSummary(spec datago.Spec) map[string]any {
 func showOperationSummaries(spec datago.Spec) []map[string]any {
 	out := make([]map[string]any, 0, len(spec.Operations))
 	for _, op := range spec.Operations {
+		op, allowed := datago.ResolveCallOperation(spec, op)
 		requestParams := nonAuthParams(op.RequestParams)
 		authParams := authParamSummaries(op.RequestParams)
 		item := map[string]any{
 			"name":                  op.Name,
 			"endpoint":              op.Endpoint,
-			"callable":              op.Endpoint != "",
+			"callable":              allowed,
 			"default_params":        op.DefaultParams,
 			"request_params":        paramSummaries(requestParams),
 			"response_params_count": len(op.ResponseParams),
@@ -8295,12 +8486,9 @@ func (a app) params(args []string, jsonOut bool) int {
 	if !ok {
 		return code
 	}
-	op, ok := spec.Operation(operation)
+	op, ok := selectCallOperation(spec, operation, overrides)
 	if !ok {
-		if operation == "" {
-			return a.mapError(fmt.Errorf("spec %s has no callable operation endpoint yet", spec.ID), jsonOut)
-		}
-		return a.mapError(fmt.Errorf("unknown operation %q for %s", operation, spec.ID), jsonOut)
+		return a.mapError(operationSelectionError(spec, operation), jsonOut)
 	}
 	if err := unsupportedOperationError(spec, op); err != nil {
 		return a.mapError(err, jsonOut)
@@ -8460,17 +8648,11 @@ func limitParams(params []datago.Param, limit int) []datago.Param {
 }
 
 func exampleGetCommand(spec datago.Spec) string {
-	if len(spec.Operations) == 0 {
+	op, ok := selectCallOperation(spec, "", nil)
+	if !ok {
 		return ""
 	}
-	if spec.Smoke != nil {
-		if op, ok := spec.Operation(spec.Smoke.Operation); ok && operationSupport(spec, op).Executable {
-			if smoke := spec.SmokeCommand(); smoke != "" {
-				return smoke
-			}
-		}
-	}
-	return exampleCommandForOperation(spec, spec.Operations[0])
+	return exampleCommandForOperation(spec, op)
 }
 
 func exampleCommandForOperation(spec datago.Spec, op datago.Operation) string {
@@ -8481,9 +8663,6 @@ func exampleCommandForOperation(spec datago.Spec, op datago.Operation) string {
 		if smoke := spec.SmokeCommand(); smoke != "" {
 			return smoke
 		}
-	}
-	if op.Endpoint == "" {
-		return ""
 	}
 	args := []string{"datapan", "get", spec.ID}
 	if op.Name != "" {
@@ -8538,7 +8717,7 @@ func specExampleCommands(spec datago.Spec) map[string]string {
 
 func exampleAccessCommand(spec datago.Spec) string {
 	for _, op := range spec.Operations {
-		if datago.OperationDependencyClass(spec, op) == "data_go_kr_gateway" {
+		if op, allowed := datago.ResolveCallOperation(spec, op); allowed && datago.OperationDependencyClass(spec, op) == "data_go_kr_gateway" {
 			return "datapan access " + spec.ID + " --start"
 		}
 	}
@@ -8609,7 +8788,7 @@ func operationWorkflowNextSteps(spec datago.Spec, op datago.Operation, commands 
 }
 
 func operationKitCommand(spec datago.Spec, op datago.Operation, paramsOutput, outputDir string) string {
-	if strings.TrimSpace(spec.ID) == "" || strings.TrimSpace(op.Endpoint) == "" {
+	if _, allowed := datago.ResolveCallOperation(spec, op); strings.TrimSpace(spec.ID) == "" || !allowed {
 		return ""
 	}
 	dir := strings.TrimSpace(outputDir)
@@ -8910,11 +9089,8 @@ func showCommand(spec datago.Spec) string {
 }
 
 func exampleUseCommand(spec datago.Spec) string {
-	if len(spec.Operations) == 0 {
-		return ""
-	}
-	op := spec.Operations[0]
-	if !operationSupport(spec, op).Executable {
+	op, ok := selectCallOperation(spec, "", nil)
+	if !ok || !operationSupport(spec, op).Executable {
 		return ""
 	}
 	args := []string{"datapan", "use", spec.ID}
@@ -8931,11 +9107,8 @@ func exampleUseCommand(spec datago.Spec) string {
 }
 
 func exampleKitCommand(spec datago.Spec) string {
-	if len(spec.Operations) == 0 {
-		return ""
-	}
-	op := spec.Operations[0]
-	if !operationSupport(spec, op).Executable {
+	op, ok := selectCallOperation(spec, "", nil)
+	if !ok || !operationSupport(spec, op).Executable {
 		return ""
 	}
 	args := []string{"datapan", "kit", spec.ID}
@@ -8953,11 +9126,8 @@ func exampleKitCommand(spec datago.Spec) string {
 }
 
 func exampleParamsCommand(spec datago.Spec) string {
-	if len(spec.Operations) == 0 {
-		return ""
-	}
-	op := spec.Operations[0]
-	if !operationSupport(spec, op).Executable {
+	op, ok := selectCallOperation(spec, "", nil)
+	if !ok || !operationSupport(spec, op).Executable {
 		return ""
 	}
 	args := []string{"datapan", "params", spec.ID}
@@ -8969,11 +9139,8 @@ func exampleParamsCommand(spec datago.Spec) string {
 }
 
 func exampleExportCommand(spec datago.Spec, format string) string {
-	if len(spec.Operations) == 0 {
-		return ""
-	}
-	op := spec.Operations[0]
-	if !operationSupport(spec, op).Executable {
+	op, ok := selectCallOperation(spec, "", nil)
+	if !ok || !operationSupport(spec, op).Executable {
 		return ""
 	}
 	args := []string{"datapan"}
@@ -9004,11 +9171,8 @@ func exampleExportCommand(spec datago.Spec, format string) string {
 }
 
 func exampleCodegenCommand(spec datago.Spec, target string) string {
-	if len(spec.Operations) == 0 {
-		return ""
-	}
-	op := spec.Operations[0]
-	if !operationSupport(spec, op).Executable {
+	op, ok := selectCallOperation(spec, "", nil)
+	if !ok || !operationSupport(spec, op).Executable {
 		return ""
 	}
 	args := []string{"datapan", "codegen", target, spec.ID}
@@ -9087,9 +9251,7 @@ func specSummaries(specs []datago.Spec) []map[string]any {
 		}
 		addCallRouteFields(item, specCallRoute(spec))
 		addOperationSupportFields(item, specSupport(spec))
-		if len(spec.Operations) > 0 {
-			item["default_operation"] = spec.Operations[0].Name
-		}
+		addOperationChoice(item, spec)
 		for _, key := range []string{"data_format", "dev_approval", "prod_approval", "register_status", "updated_at", "application_url"} {
 			if value, ok := access[key]; ok && fmt.Sprint(value) != "" {
 				item[key] = value
@@ -9339,10 +9501,9 @@ func verificationMissingFreshness(policy verificationFreshnessPolicy) string {
 func specSummariesWithVerification(specs []datago.Spec, index operationVerificationIndex) []map[string]any {
 	summaries := specSummaries(specs)
 	for idx, spec := range specs {
-		if len(spec.Operations) == 0 {
-			continue
+		if op, ok := selectCallOperation(spec, "", nil); ok {
+			summaries[idx]["verification"] = verificationContextForOperation(index, spec, op)
 		}
-		summaries[idx]["verification"] = verificationContextForOperation(index, spec, spec.Operations[0])
 	}
 	return summaries
 }
@@ -9425,6 +9586,7 @@ type readyRankValue struct {
 func readyRank(spec datago.Spec) readyRankValue {
 	best := readyRankValue{MissingParams: 1 << 20, RequestParams: 1 << 20, ActionPenalty: 1 << 20, RouteRank: 1 << 20}
 	for _, op := range spec.Operations {
+		op, _ = datago.ResolveCallOperation(spec, op)
 		route := operationCallRoute(spec, op)
 		if !route.Ready {
 			continue
@@ -10627,6 +10789,7 @@ func classifyRegistryTrustFailure(trust registryTrustContext) executionFailure {
 func responseEnvelopeWithTrust(envelope datago.ResponseEnvelope, trust registryTrustContext, verification operationVerificationContext, plan requestPlan, startedAt, completedAt time.Time, journey diagnosticJourneyClock) map[string]any {
 	payload := map[string]any{
 		"ok":              envelope.OK,
+		"redaction_count": envelope.Redactions,
 		"provider":        envelope.Provider,
 		"dataset":         envelope.Dataset,
 		"operation":       envelope.Operation,
@@ -11012,36 +11175,6 @@ func containsAny(value string, candidates ...string) bool {
 
 func safeExecutionError(err error, plan requestPlan) string {
 	return redactCredentialText(err.Error(), plan.Credential.Value)
-}
-
-func redactCredentialText(value, credential string) string {
-	if secret := strings.TrimSpace(credential); secret != "" {
-		value = strings.ReplaceAll(value, secret, "REDACTED")
-		if encoded := url.QueryEscape(secret); encoded != secret {
-			value = strings.ReplaceAll(value, encoded, "REDACTED")
-		}
-		if encoded := url.PathEscape(secret); encoded != secret {
-			value = strings.ReplaceAll(value, encoded, "REDACTED")
-		}
-	}
-	return value
-}
-
-func redactResponseEnvelope(envelope datago.ResponseEnvelope, credential string) datago.ResponseEnvelope {
-	envelope.URL = redactCredentialText(envelope.URL, credential)
-	envelope.Body = redactCredentialText(envelope.Body, credential)
-	envelope.Message = redactCredentialText(envelope.Message, credential)
-	if envelope.ProviderStatus != nil {
-		status := *envelope.ProviderStatus
-		status.Source = redactCredentialText(status.Source, credential)
-		status.Code = redactCredentialText(status.Code, credential)
-		status.Message = redactCredentialText(status.Message, credential)
-		status.ReasonCode = redactCredentialText(status.ReasonCode, credential)
-		status.AuthMessage = redactCredentialText(status.AuthMessage, credential)
-		status.ErrorMessage = redactCredentialText(status.ErrorMessage, credential)
-		envelope.ProviderStatus = &status
-	}
-	return envelope
 }
 
 func (a app) registryReleaseStatus(registrySource, registryPath string) registryReleaseStatus {
@@ -12009,6 +12142,7 @@ func (a app) call(args []string, jsonOut bool, exportMode bool) int {
 	}
 	printRegistryTrustBrief(a.stderr, trust)
 	printVerificationBrief(a.stderr, verification)
+	printRedactions(a.stderr, respPayload.Redactions)
 	fmt.Fprintln(a.stdout, respPayload.Body)
 	if !respPayload.OK {
 		failure := applyRegistryFailureRouting(classifyResponseFailure(respPayload), reqPlan, &respPayload, nil)
@@ -12436,6 +12570,7 @@ func (a app) save(args []string, jsonOut bool) int {
 	callApp.stdout = &capture
 	code := callApp.call(append(args, "--json"), true, true)
 	var callResult struct {
+		Redactions      int                          `json:"redaction_count"`
 		OK              bool                         `json:"ok"`
 		Error           string                       `json:"error"`
 		Message         string                       `json:"message"`
@@ -12489,13 +12624,13 @@ func (a app) save(args []string, jsonOut bool) int {
 	default:
 		return a.fail(exitUsage, "unsupported save format %q; use csv or json", format)
 	}
-	if err := writeOutput(output, out.Bytes(), a.stdout); err != nil {
+	if err := writeOutputAtomic(output, out.Bytes(), a.stdout); err != nil {
 		return a.fail(exitRequest, "%v", err)
 	}
 	if jsonOut {
 		payload := map[string]any{
 			"ok": true, "format": format, "output": output, "count": len(rows),
-			"dataset": callResult.Dataset, "operation": callResult.Operation,
+			"redaction_count": callResult.Redactions, "dataset": callResult.Dataset, "operation": callResult.Operation,
 			"registry_trust": callResult.RegistryTrust, "verification": callResult.Verification,
 		}
 		if callResult.EvidenceWarning != nil {
@@ -12503,6 +12638,7 @@ func (a app) save(args []string, jsonOut bool) int {
 		}
 		return a.writeJSON(payload)
 	}
+	printRedactions(a.stderr, callResult.Redactions)
 	printRegistryTrustBrief(a.stderr, callResult.RegistryTrust)
 	printVerificationBrief(a.stderr, callResult.Verification)
 	return exitOK
@@ -12613,6 +12749,7 @@ func (a app) sync(args []string, jsonOut bool) int {
 	}
 	payload := map[string]any{
 		"ok":              envelope.OK,
+		"redaction_count": envelope.Redactions,
 		"cache_dir":       outputDir,
 		"dataset":         reqPlan.Spec.ID,
 		"title":           reqPlan.Spec.Title,
@@ -12658,6 +12795,7 @@ func (a app) sync(args []string, jsonOut bool) int {
 	}
 	printRegistryTrustBrief(a.stderr, trust)
 	printVerificationBrief(a.stderr, verification)
+	printRedactions(a.stderr, envelope.Redactions)
 	fmt.Fprintf(a.stdout, "Datapan sync\n")
 	fmt.Fprintf(a.stdout, "  cache: %s\n", outputDir)
 	fmt.Fprintf(a.stdout, "  dataset: %s\n", reqPlan.Spec.ID)
@@ -12697,7 +12835,7 @@ func writeSyncCache(outputDir, generatedAt, datapanVersion, keyName string, plan
 		files = append(files, syncCacheFile{Kind: kind, Path: filepath.Join(outputDir, name), Bytes: len(data), SHA256: fmt.Sprintf("%x", sum)})
 		return nil
 	}
-	if err := writeJSON("params", "params.json", publicParamSnapshot(plan.Params)); err != nil {
+	if err := writeJSON("params", "params.json", protectedParams(publicParamSnapshot(plan.Params), plan.Credential.Value)); err != nil {
 		return nil, nil, datago.ResponseIntegrity{}, err
 	}
 	if err := writeJSON("response", "response.json", envelope); err != nil {
@@ -12731,10 +12869,11 @@ func writeSyncCache(outputDir, generatedAt, datapanVersion, keyName string, plan
 		"operation":       plan.Operation.Name,
 		"provider":        envelope.Provider,
 		"credential_env":  keyName,
-		"url":             plan.RedactedURL,
+		"url":             redactCredentialText(plan.RedactedURL, plan.Credential.Value),
 		"status_code":     envelope.StatusCode,
 		"semantic_status": envelope.SemanticStatus,
 		"ok":              envelope.OK,
+		"redaction_count": envelope.Redactions,
 		"rows":            len(rows),
 		"integrity":       integrity,
 		"registry_trust":  trust,
@@ -12837,6 +12976,7 @@ func (a app) exportFromCall(args []string, jsonOut bool, format string) int {
 	callApp.stdout = &capture
 	code := callApp.call(args, true, true)
 	var callResult struct {
+		Redactions      int                          `json:"redaction_count"`
 		Error           string                       `json:"error"`
 		Message         string                       `json:"message"`
 		Dataset         string                       `json:"dataset"`
@@ -12874,7 +13014,7 @@ func (a app) exportFromCall(args []string, jsonOut bool, format string) int {
 	if err != nil {
 		return a.fail(exitRequest, "%v", err)
 	}
-	evidence := &rowExportEvidence{
+	evidence := &rowExportEvidence{Redactions: callResult.Redactions,
 		Dataset: callResult.Dataset, Operation: callResult.Operation, RegistryTrust: callResult.RegistryTrust,
 		Verification: callResult.Verification, EvidenceWarning: callResult.EvidenceWarning, Diagnostic: callResult.Diagnostic,
 	}
@@ -12882,6 +13022,7 @@ func (a app) exportFromCall(args []string, jsonOut bool, format string) int {
 }
 
 type rowExportEvidence struct {
+	Redactions      int
 	Dataset         string
 	Operation       string
 	RegistryTrust   registryTrustContext
@@ -12918,6 +13059,7 @@ func addRowExportEvidence(payload map[string]any, cacheIntegrity *cacheArtifactI
 		payload["cache_integrity"] = cacheIntegrity
 	}
 	if evidence != nil {
+		payload["redaction_count"] = evidence.Redactions
 		payload["dataset"] = evidence.Dataset
 		payload["operation"] = evidence.Operation
 		payload["registry_trust"] = evidence.RegistryTrust
@@ -12936,6 +13078,7 @@ func printRowExportEvidence(w io.Writer, cacheIntegrity *cacheArtifactIntegrity,
 		printCacheIntegrityBrief(w, *cacheIntegrity)
 	}
 	if evidence != nil {
+		printRedactions(w, evidence.Redactions)
 		printRegistryTrustBrief(w, evidence.RegistryTrust)
 		printVerificationBrief(w, evidence.Verification)
 	}
@@ -13241,17 +13384,25 @@ func (a app) curlExportPlanForRef(ref, operation string, params map[string]strin
 		return curlExportPlan{}, errNotFound{ref}
 	}
 	spec := result.Spec
-	op, ok := spec.Operation(operation)
+	op, ok := selectCallOperation(spec, operation, params)
 	if !ok {
-		if operation == "" {
-			return curlExportPlan{}, fmt.Errorf("spec %s has no callable operation endpoint yet", spec.ID)
-		}
-		return curlExportPlan{}, fmt.Errorf("unknown operation %q for %s", operation, spec.ID)
+		return curlExportPlan{}, operationSelectionError(spec, operation)
 	}
-	return a.curlExportPlanForSpec(spec, op, params)
+	values, missing := callInputs(spec, op, params)
+	if required := requiredMissing(op, missing); len(required) > 0 {
+		return curlExportPlan{}, fmt.Errorf("필수 조건을 입력하세요: %s", strings.Join(required, ", "))
+	}
+	if len(missing) > 0 {
+		fmt.Fprintf(a.stderr, "안내: 필수 여부가 확인되지 않은 입력이 비어 있는 채로 만듭니다: %s. 필요하면 --param 이름=값으로 넣으세요.\n", strings.Join(missing, ", "))
+	}
+	return a.curlExportPlanForSpec(spec, op, values)
 }
 
 func (a app) curlExportPlanForSpec(spec datago.Spec, op datago.Operation, params map[string]string) (curlExportPlan, error) {
+	op, allowed := datago.ResolveCallOperation(spec, op)
+	if op.Endpoint != "" && !allowed {
+		return curlExportPlan{}, errKeyHTTPS
+	}
 	if err := unsupportedOperationError(spec, op); err != nil {
 		return curlExportPlan{}, err
 	}
@@ -13267,7 +13418,7 @@ func (a app) curlExportPlanForSpec(spec datago.Spec, op datago.Operation, params
 		Spec:         spec,
 		Operation:    op,
 		URL:          urlText,
-		Command:      datago.CommandString([]string{"curl", "-fsS", urlText}),
+		Command:      datago.CommandString([]string{"curl", "-q", "-fsS", urlText}),
 		EnvVar:       envVar,
 		PublicParams: publicParams,
 	}, nil
@@ -13350,7 +13501,8 @@ func postmanCollectionForPlan(plan curlExportPlan) map[string]any {
 		},
 		"item": []map[string]any{
 			{
-				"name": plan.Operation.Name,
+				"name":                    plan.Operation.Name,
+				"protocolProfileBehavior": map[string]bool{"followRedirects": false},
 				"request": map[string]any{
 					"method": http.MethodGet,
 					"url": map[string]any{
@@ -13569,10 +13721,8 @@ func goClientForPlan(plan curlExportPlan, pkg string) string {
 	b.WriteString(")\n\n")
 	fmt.Fprintf(&b, "const defaultBaseURL = %q\n", endpoint.String())
 	fmt.Fprintf(&b, "const defaultServiceKeyEnv = %q\n\n", plan.EnvVar)
-	b.WriteString("// HTTPDoer is satisfied by *http.Client and test clients.\n")
-	b.WriteString("type HTTPDoer interface {\n\tDo(*http.Request) (*http.Response, error)\n}\n\n")
 	b.WriteString("// Client calls one Datapan-planned public data operation.\n")
-	b.WriteString("type Client struct {\n\tHTTPClient HTTPDoer\n\tServiceKey string\n\tBaseURL string\n}\n\n")
+	b.WriteString("type Client struct {\n\tHTTPClient *http.Client\n\tServiceKey string\n\tBaseURL string\n}\n\n")
 	b.WriteString("// New creates a client with an explicit service key.\n")
 	b.WriteString("func New(serviceKey string) *Client {\n")
 	b.WriteString("\treturn &Client{HTTPClient: http.DefaultClient, ServiceKey: strings.TrimSpace(serviceKey), BaseURL: defaultBaseURL}\n")
@@ -13590,17 +13740,17 @@ func goClientForPlan(plan curlExportPlan, pkg string) string {
 	fmt.Fprintf(&b, "\treq, err := c.New%sRequest(ctx, params)\n", function)
 	b.WriteString("\tif err != nil {\n\t\treturn nil, err\n\t}\n")
 	b.WriteString("\thttpClient := c.HTTPClient\n\tif httpClient == nil {\n\t\thttpClient = http.DefaultClient\n\t}\n")
-	b.WriteString("\tresp, err := httpClient.Do(req)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n")
+	b.WriteString("\tclient := *httpClient\n\tclient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }\n\tresp, err := client.Do(req)\n\tif err != nil {\n\t\treturn nil, fmt.Errorf(\"HTTPS request failed\")\n\t}\n")
 	b.WriteString("\tdefer resp.Body.Close()\n")
 	b.WriteString("\tbody, err := io.ReadAll(resp.Body)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n")
-	b.WriteString("\tif resp.StatusCode < 200 || resp.StatusCode >= 300 {\n\t\treturn nil, fmt.Errorf(\"provider returned HTTP %d: %s\", resp.StatusCode, strings.TrimSpace(string(body)))\n\t}\n")
+	b.WriteString("\tif resp.StatusCode < 200 || resp.StatusCode >= 300 {\n\t\treturn nil, fmt.Errorf(\"provider returned HTTP %d\", resp.StatusCode)\n\t}\n")
 	b.WriteString("\treturn body, nil\n")
 	b.WriteString("}\n\n")
 	fmt.Fprintf(&b, "// New%sRequest builds the HTTP request without executing it.\n", function)
 	fmt.Fprintf(&b, "func (c *Client) New%sRequest(ctx context.Context, params map[string]string) (*http.Request, error) {\n", function)
 	b.WriteString("\tif strings.TrimSpace(c.ServiceKey) == \"\" {\n\t\treturn nil, fmt.Errorf(\"missing service key\")\n\t}\n")
 	b.WriteString("\tbaseURL := strings.TrimSpace(c.BaseURL)\n\tif baseURL == \"\" {\n\t\tbaseURL = defaultBaseURL\n\t}\n")
-	b.WriteString("\tu, err := url.Parse(baseURL)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n")
+	b.WriteString("\tu, err := url.Parse(baseURL)\n\tif err != nil || u.Scheme != \"https\" || u.Hostname() == \"\" || u.User != nil || u.Fragment != \"\" {\n\t\treturn nil, fmt.Errorf(\"official HTTPS endpoint required\")\n\t}\n")
 	b.WriteString("\tq := u.Query()\n")
 	fmt.Fprintf(&b, "\tfor key, value := range %s {\n\t\tq.Set(key, value)\n\t}\n", defaults)
 	b.WriteString("\tfor key, value := range params {\n\t\tif strings.TrimSpace(key) != \"\" && key != \"serviceKey\" {\n\t\t\tq.Set(key, value)\n\t\t}\n\t}\n")
@@ -13634,7 +13784,7 @@ func pythonClientForPlan(plan curlExportPlan) string {
 	b.WriteString("        if not self.service_key:\n")
 	b.WriteString("            raise ValueError(\"missing service key\")\n")
 	b.WriteString("        self.base_url = base_url\n")
-	b.WriteString("        self.opener = opener or urllib.request.urlopen\n\n")
+	b.WriteString("        class NoRedirect(urllib.request.HTTPRedirectHandler):\n            def redirect_request(self, *args):\n                return None\n        self.opener = opener or urllib.request.build_opener(NoRedirect()).open\n\n")
 	b.WriteString("    @classmethod\n")
 	b.WriteString("    def from_env(cls, env_var: str = DEFAULT_SERVICE_KEY_ENV) -> \"DatapanClient\":\n")
 	b.WriteString("        key = os.getenv(env_var, \"\").strip()\n")
@@ -13642,12 +13792,12 @@ func pythonClientForPlan(plan curlExportPlan) string {
 	b.WriteString("            raise ValueError(f\"missing {env_var}\")\n")
 	b.WriteString("        return cls(key)\n\n")
 	b.WriteString("    def build_url(self, params: Optional[Mapping[str, str]] = None) -> str:\n")
+	b.WriteString("        parsed = urllib.parse.urlparse(self.base_url)\n        if parsed.scheme != 'https' or not parsed.hostname or parsed.username is not None or parsed.fragment:\n            raise ValueError('official HTTPS endpoint required')\n")
 	b.WriteString("        query = dict(DEFAULT_PARAMS)\n")
 	b.WriteString("        for key, value in (params or {}).items():\n")
 	b.WriteString("            if key and key != \"serviceKey\":\n")
 	b.WriteString("                query[str(key)] = str(value)\n")
 	b.WriteString("        query[\"serviceKey\"] = self.service_key\n")
-	b.WriteString("        parsed = urllib.parse.urlparse(self.base_url)\n")
 	b.WriteString("        return urllib.parse.urlunparse(parsed._replace(query=urllib.parse.urlencode(query)))\n\n")
 	fmt.Fprintf(&b, "    def %s(self, params: Optional[Mapping[str, str]] = None, timeout: float = 30.0) -> bytes:\n", function)
 	fmt.Fprintf(&b, "        \"\"\"Call %s (%s).\"\"\"\n", pythonDocText(plan.Operation.Name), plan.Spec.ID)
@@ -13659,10 +13809,10 @@ func pythonClientForPlan(plan curlExportPlan) string {
 	b.WriteString("                if status is None:\n")
 	b.WriteString("                    status = response.getcode()\n")
 	b.WriteString("        except urllib.error.HTTPError as exc:\n")
-	b.WriteString("            body = exc.read()\n")
-	b.WriteString("            raise RuntimeError(f\"provider returned HTTP {exc.code}: {body.decode('utf-8', 'replace').strip()}\") from exc\n")
+	b.WriteString("            exc.close()\n")
+	b.WriteString("            raise RuntimeError(f\"provider returned HTTP {exc.code}\") from None\n")
 	b.WriteString("        if status < 200 or status >= 300:\n")
-	b.WriteString("            raise RuntimeError(f\"provider returned HTTP {status}: {body.decode('utf-8', 'replace').strip()}\")\n")
+	b.WriteString("            raise RuntimeError(f\"provider returned HTTP {status}\")\n")
 	b.WriteString("        return body\n\n\n")
 	fmt.Fprintf(&b, "def new_from_env() -> DatapanClient:\n")
 	b.WriteString("    return DatapanClient.from_env()\n")
@@ -13700,7 +13850,7 @@ func nodeClientForPlan(plan curlExportPlan) string {
 	b.WriteString("    return new DatapanClient(key, options);\n")
 	b.WriteString("  }\n\n")
 	b.WriteString("  buildURL(params = {}) {\n")
-	b.WriteString("    const url = new URL(this.baseURL);\n")
+	b.WriteString("    const url = new URL(this.baseURL);\n    if (url.protocol !== 'https:' || url.username || url.password || url.hash) throw new Error('official HTTPS endpoint required');\n")
 	b.WriteString("    for (const [key, value] of Object.entries(DEFAULT_PARAMS)) {\n")
 	b.WriteString("      url.searchParams.set(key, String(value));\n")
 	b.WriteString("    }\n")
@@ -13714,10 +13864,10 @@ func nodeClientForPlan(plan curlExportPlan) string {
 	b.WriteString("  }\n\n")
 	fmt.Fprintf(&b, "  async %s(params = {}, options = {}) {\n", function)
 	fmt.Fprintf(&b, "    // Call %s (%s).\n", jsCommentText(plan.Operation.Name), plan.Spec.ID)
-	b.WriteString("    const response = await this.fetch(this.buildURL(params), { method: \"GET\", ...options });\n")
+	b.WriteString("    const response = await this.fetch(this.buildURL(params), { method: \"GET\", ...options, redirect: \"error\" });\n")
 	b.WriteString("    const body = await response.text();\n")
 	b.WriteString("    if (!response.ok) {\n")
-	b.WriteString("      throw new Error(`provider returned HTTP ${response.status}: ${body.trim()}`);\n")
+	b.WriteString("      throw new Error(`provider returned HTTP ${response.status}`);\n")
 	b.WriteString("    }\n")
 	b.WriteString("    return body;\n")
 	b.WriteString("  }\n")
@@ -14007,12 +14157,9 @@ func (a app) requestPlanForCall(ref, operation string, params map[string]string,
 		return requestPlan{}, "", errNotFound{ref}
 	}
 	spec := result.Spec
-	op, ok := spec.Operation(operation)
+	op, ok := selectCallOperation(spec, operation, params)
 	if !ok {
-		if operation == "" {
-			return requestPlan{}, "", fmt.Errorf("spec %s has no callable operation endpoint yet", spec.ID)
-		}
-		return requestPlan{}, "", fmt.Errorf("unknown operation %q for %s", operation, spec.ID)
+		return requestPlan{}, "", operationSelectionError(spec, operation)
 	}
 	return a.requestPlanWithOptions(spec, op, params, nil, allowMissingKey)
 }
@@ -14026,6 +14173,10 @@ func (a app) requestPlanWithInputs(spec datago.Spec, op datago.Operation, params
 }
 
 func (a app) requestPlanWithOptions(spec datago.Spec, op datago.Operation, params map[string]string, resolved *datago.VerificationCandidate, allowMissingKey bool) (requestPlan, string, error) {
+	op, allowed := datago.ResolveCallOperation(spec, op)
+	if op.Endpoint != "" && !allowed {
+		return requestPlan{}, "", errKeyHTTPS
+	}
 	if err := unsupportedOperationError(spec, op); err != nil {
 		return requestPlan{}, "", err
 	}
@@ -14037,13 +14188,10 @@ func (a app) requestPlanWithOptions(spec datago.Spec, op datago.Operation, param
 			return requestPlan{}, "", errors.New("catalog verification inputs are not eligible")
 		}
 	} else {
-		effectiveParams, missingParams = datago.VerificationParams(spec, op)
-		for k, v := range params {
-			if strings.TrimSpace(k) != "" {
-				effectiveParams[k] = v
-			}
+		effectiveParams, missingParams = callInputs(spec, op, params)
+		if required := requiredMissing(op, missingParams); len(required) > 0 {
+			return requestPlan{}, "", fmt.Errorf("필수 조건을 입력하세요: %s", strings.Join(required, ", "))
 		}
-		missingParams = remainingMissingParams(missingParams, effectiveParams)
 	}
 	u, err := parseCallableEndpoint(op.Endpoint)
 	if err != nil {
@@ -14067,7 +14215,7 @@ func (a app) requestPlanWithOptions(spec datago.Spec, op datago.Operation, param
 	if candidate, ok := providerRegistry.MatchHost(u.Host); ok && adapterHasCapability(candidate, "call") {
 		adapter = candidate
 	}
-	if preparer, ok := adapter.(providers.CallParamPreparer); ok {
+	if preparer, ok := adapter.(providers.CallParamPreparer); resolved != nil && ok {
 		effectiveParams, missingParams = preparer.PrepareCallParams(effectiveParams, missingParams)
 	}
 	if planner, ok := adapter.(providers.CallPlanner); ok {
@@ -14079,14 +14227,17 @@ func (a app) requestPlanWithOptions(spec datago.Spec, op datago.Operation, param
 			Credential:    credential,
 		})
 		if err != nil {
-			return requestPlan{}, "", err
+			return requestPlan{}, "", errors.New(redactCredentialText(err.Error(), credential.Value))
+		}
+		if !httpsEndpoint(callPlan.URL) {
+			return requestPlan{}, "", errKeyHTTPS
 		}
 		return requestPlan{
 			Spec:          spec,
 			Operation:     op,
 			URL:           callPlan.URL,
-			RedactedURL:   callPlan.RedactedURL,
-			PublicParams:  callPlan.PublicParams,
+			RedactedURL:   redactCredentialText(callPlan.RedactedURL, credential.Value),
+			PublicParams:  protectedParams(callPlan.PublicParams, credential.Value),
 			Params:        effectiveParams,
 			MissingParams: missingParams,
 			Timeout:       defaultCallTimeout,
@@ -14120,8 +14271,8 @@ func (a app) requestPlanWithOptions(spec datago.Spec, op datago.Operation, param
 		Spec:          spec,
 		Operation:     op,
 		URL:           u.String(),
-		RedactedURL:   redacted.String(),
-		PublicParams:  publicParams,
+		RedactedURL:   redactCredentialText(redacted.String(), credential.Value),
+		PublicParams:  protectedParams(publicParams, credential.Value),
 		Params:        effectiveParams,
 		MissingParams: missingParams,
 		Timeout:       defaultCallTimeout,
@@ -14131,7 +14282,15 @@ func (a app) requestPlanWithOptions(spec datago.Spec, op datago.Operation, param
 }
 
 func (a app) execute(plan requestPlan) (datago.ResponseEnvelope, error) {
-	return a.executeRequest(plan, true, catalogVerifyAssertion{})
+	if len(plan.MissingParams) > 0 {
+		fmt.Fprintf(a.stderr, "안내: 필수 여부가 확인되지 않은 입력이 비어 있는 채로 보냅니다: %s. 필요하면 --param 이름=값으로 넣으세요.\n", strings.Join(plan.MissingParams, ", "))
+	}
+	envelope, err := a.executeRequest(plan, true, catalogVerifyAssertion{})
+	if err == nil && envelope.StatusCode >= 300 && envelope.StatusCode < 400 {
+		envelope.OK = false
+		envelope.Message = fmt.Sprintf("HTTP %d: 키가 포함된 요청은 이동 주소를 따라가지 않습니다. 제공기관의 공식 HTTPS 주소를 확인하거나 원천 사이트를 이용하세요.", envelope.StatusCode)
+	}
+	return envelope, err
 }
 
 func (a app) executeRequest(plan requestPlan, legacyEndpointCompatibility bool, assertion catalogVerifyAssertion) (datago.ResponseEnvelope, error) {
@@ -14148,15 +14307,18 @@ func (a app) executeRequest(plan requestPlan, legacyEndpointCompatibility bool, 
 			Params:        plan.Params,
 			MissingParams: plan.MissingParams,
 			Credential:    plan.Credential,
-			HTTP:          a.http,
+			HTTP:          keyedClient{a.http},
 		})
-		return redactResponseEnvelope(envelope, plan.Credential.Value), err
+		if err != nil {
+			return datago.ResponseEnvelope{}, err
+		}
+		return redactResponseEnvelope(envelope, plan.Credential.Value)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, plan.URL, nil)
 	if err != nil {
 		return datago.ResponseEnvelope{}, err
 	}
-	resp, err := a.http.Do(req)
+	resp, err := (keyedClient{a.http}).Do(req)
 	if err != nil {
 		return datago.ResponseEnvelope{}, err
 	}
@@ -14192,7 +14354,7 @@ func (a app) executeRequest(plan requestPlan, legacyEndpointCompatibility bool, 
 	if assertion.applies() && resp.Request != nil && (resp.Request.URL == nil || resp.Request.URL.String() != req.URL.String() || resp.Request.Method != req.Method) {
 		assertion = catalogVerifyAssertion{reason: "response_assertion_request_mismatch"}
 	}
-	return redactResponseEnvelope(assertion.apply(envelope, body), plan.Credential.Value), nil
+	return redactResponseEnvelope(assertion.apply(envelope, body), plan.Credential.Value)
 }
 
 func adapterHasCapability(adapter providers.Adapter, capability string) bool {
@@ -14520,14 +14682,15 @@ public StatPan/datapan-registry Hugging Face Dataset revision into
   datapan search [query] [--org NAME] [--category NAME] [--priority P0] [--provider NAME] [--callable] [--call-ready] [--json] [--limit N]
   datapan ready [query] [--org NAME] [--category NAME] [--priority P0] [--provider NAME] [--json] [--limit N]
 
-Find public data APIs. Use --call-ready when you only want APIs Datapan can
-plan or call from the local machine.`, true
+Find public data APIs. --callable requires an operation with an allowed HTTPS
+endpoint. --call-ready also requires a supported route and required inputs.`, true
 	case "try":
 		return `Usage:
   datapan try [query] [KEY=VALUE ...] [--org NAME] [--category NAME] [--provider NAME] [--priority P0] [--operation NAME] [--any] [--params-output PATH] [--output-dir DIR] [--json]
 
 Pick the best matching call-ready API and return the next commands for params,
-dry-run, get, curl, Postman, OpenAPI, codegen, access, and starter-kit workflow steps.`, true
+dry-run, get, curl, Postman, OpenAPI, codegen, access, and starter-kit workflow steps.
+--any relaxes readiness only; an allowed HTTPS endpoint is still required.`, true
 	case "coverage":
 		return `Usage:
   datapan coverage [--registry PATH] [--verification REPORT] [--route-disposition REPORT] [--limit N] [--json]

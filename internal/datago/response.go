@@ -11,6 +11,7 @@ import (
 )
 
 type ResponseEnvelope struct {
+	Redactions     int             `json:"redaction_count,omitempty"`
 	OK             bool            `json:"ok"`
 	Provider       string          `json:"provider"`
 	Dataset        string          `json:"dataset"`

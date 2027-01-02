@@ -50,6 +50,7 @@ type sourceCandidateResult struct {
 	CandidateID   string `json:"candidate_id"`
 	Outcome       string `json:"outcome"`
 	ErrorClass    string `json:"error_class"`
+	Guidance      string `json:"guidance,omitempty"`
 	HTTPStatus    int    `json:"http_status,omitempty"`
 	ResponseBytes int64  `json:"response_bytes,omitempty"`
 	ContentType   string `json:"content_type,omitempty"`
@@ -148,14 +149,22 @@ func (a app) sourceCandidateVerify(args []string, jsonOut bool) int {
 		Bounded: true, CredentialConfigured: credential != "", CredentialEnvNames: envs, CredentialGroup: "explicit_generic_source", Summary: summary, Results: results,
 		Redaction: map[string]bool{"secret_values_present": false, "secret_hashes_present": false, "request_urls_present": false, "response_bodies_present": false},
 	}
+	data, err := checkedReceipt(report, credential)
+	if err != nil {
+		return a.fail(exitRequest, "%v", err)
+	}
 	if output != "" {
-		data, _ := json.MarshalIndent(report, "", "  ")
-		if err := os.WriteFile(output, append(data, '\n'), 0o600); err != nil {
+		if err := writeOutputAtomic(output, data, a.stdout); err != nil {
 			return a.fail(exitRequest, "write verification output: %v", err)
 		}
 	}
 	if jsonOut {
-		return a.writeJSON(report)
+		if output != "-" {
+			if _, err := a.stdout.Write(data); err != nil {
+				return exitRequest
+			}
+		}
+		return exitOK
 	}
 	fmt.Fprintf(a.stdout, "Source candidate verification: source=%s verified=%d failed=%d skipped=%d\n", report.SourceID, summary["verified"], summary["failed"], summary["skipped"])
 	return exitOK
@@ -171,6 +180,9 @@ func (a app) verifySourceCandidate(candidate sourceCandidateRequest, credential 
 	requestURL, err := sourceCandidateURL(candidate, credential)
 	if err != nil {
 		result.ErrorClass = "parameter"
+		if err == errKeyHTTPS {
+			result.Guidance = errKeyHTTPS.Error()
+		}
 		return result
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -181,7 +193,11 @@ func (a app) verifySourceCandidate(candidate sourceCandidateRequest, credential 
 		return result
 	}
 	req.Header.Set("User-Agent", "datapan-cli/source-candidate-verifier")
-	resp, err := a.http.Do(req)
+	client := a.http
+	if credential != "" {
+		client = keyedClient{client}
+	}
+	resp, err := client.Do(req)
 	result.DurationMS = time.Since(started).Milliseconds()
 	if err != nil {
 		if ctx.Err() != nil {
@@ -193,7 +209,7 @@ func (a app) verifySourceCandidate(candidate sourceCandidateRequest, credential 
 	}
 	defer resp.Body.Close()
 	result.HTTPStatus = resp.StatusCode
-	result.ContentType = resp.Header.Get("Content-Type")
+	result.ContentType = redactCredentialText(resp.Header.Get("Content-Type"), credential)
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	result.ResponseBytes = int64(len(body))
 	switch {
@@ -256,6 +272,9 @@ func jsonContainsString(data []byte, expected string) bool {
 
 func sourceCandidateURL(candidate sourceCandidateRequest, credential string) (string, error) {
 	raw := candidate.EndpointTemplate
+	if credential != "" && !httpsEndpoint(raw) {
+		return "", errKeyHTTPS
+	}
 	params := make(map[string]string, len(candidate.SampleParameters))
 	keys := make([]string, 0, len(candidate.SampleParameters))
 	for key, value := range candidate.SampleParameters {

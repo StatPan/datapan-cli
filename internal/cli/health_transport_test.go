@@ -86,6 +86,12 @@ func TestHealthCatalogPreservesDeclaredTransportAndLegacyHTTPS(t *testing.T) {
 				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"response":{"header":{"resultCode":"00"},"body":{"items":[]}}}`))}, nil
 			})
 			code, _, _ := runTest([]string{"verify", "--ref", "15000001", "--operation", "operation-1", "--health", "--health-catalog", path, "--health-registry-revision", strings.Repeat("a", 40), "--output", filepath.Join(root, "receipt.json"), "--json"}, fakeEnv{"DATAPAN_DATA_GO_KR_KEY": "credential-secret"}, client)
+			if scheme == "http" {
+				if code != exitRequest || requests != 0 {
+					t.Fatalf("HTTP must stop before dispatch: code=%d requests=%d", code, requests)
+				}
+				return
+			}
 			if code != exitOK || requests != 1 {
 				t.Fatalf("code=%d requests=%d", code, requests)
 			}

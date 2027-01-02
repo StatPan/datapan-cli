@@ -33,7 +33,7 @@ func TestSourceCandidateVerifyUsesEnvAndRedactsOutput(t *testing.T) {
 		if got := req.Header.Get("User-Agent"); got != "datapan-cli/source-candidate-verifier" {
 			t.Fatalf("user agent=%q", got)
 		}
-		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"rows":[1]}`)), ContentLength: 12}, nil
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json; note=" + secret}}, Body: io.NopCloser(strings.NewReader(`{"rows":[1]}`)), ContentLength: 12}, nil
 	})
 	code, stdout, stderr := runTest([]string{"verify", "--source-profile", profile, "--candidates", candidates, "--credential-env", "SAMPLE_TOKEN", "--output", output, "--json"}, fakeEnv{"SAMPLE_TOKEN": secret}, client)
 	if code != exitOK {
@@ -42,6 +42,9 @@ func TestSourceCandidateVerifyUsesEnvAndRedactsOutput(t *testing.T) {
 	data, err := os.ReadFile(output)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if stdout != string(data) || stderr != "" {
+		t.Fatal("receipt bytes differ between file and output")
 	}
 	for _, rendered := range []string{stdout, string(data)} {
 		if strings.Contains(rendered, secret) || strings.Contains(rendered, "example.test") {

@@ -262,11 +262,11 @@ func TestCatalogVerifySingleRequestDisablesRedirectsReuseAndHTTP2(t *testing.T) 
 func TestCatalogVerifyPolitenessCoversAdapterProbeAndGateway(t *testing.T) {
 	reg := filepath.Join(t.TempDir(), "registry.json")
 	fixture := `[
-		{"id":"101","title":"a","provider":"data.go.kr","operations":[{"name":"list","endpoint":"http://openapi.q-net.or.kr/api/service/rest/InquiryStatSVC/getGradSiPassList","request_params":[{"name":"serviceKey"},{"name":"baseYY"}]}]},
-		{"id":"102","title":"b","provider":"data.go.kr","operations":[{"name":"list","endpoint":"http://openapi.q-net.or.kr/api/service/rest/InquiryStatSVC/getGradSiPassList","request_params":[{"name":"serviceKey"},{"name":"baseYY"}]}]},
+		{"id":"101","title":"a","provider":"data.go.kr","operations":[{"name":"list","endpoint":"https://openapi.q-net.or.kr/api/service/rest/InquiryStatSVC/getGradSiPassList","request_params":[{"name":"serviceKey"},{"name":"baseYY"}]}]},
+		{"id":"102","title":"b","provider":"data.go.kr","operations":[{"name":"list","endpoint":"https://openapi.q-net.or.kr/api/service/rest/InquiryStatSVC/getGradSiPassList","request_params":[{"name":"serviceKey"},{"name":"baseYY"}]}]},
 		{"id":"103","title":"a","provider":"data.go.kr","operations":[{"name":"list","endpoint":"http://probe.test/busy"}]},
 		{"id":"104","title":"b","provider":"data.go.kr","operations":[{"name":"list","endpoint":"http://probe.test/blocked"}]},
-		{"id":"105","title":"other","provider":"data.go.kr","operations":[{"name":"list","endpoint":"http://apis.data.go.kr/separate","request_params":[{"name":"serviceKey"}]}]}
+		{"id":"105","title":"other","provider":"data.go.kr","operations":[{"name":"list","endpoint":"https://apis.data.go.kr/separate","request_params":[{"name":"serviceKey"}]}]}
 	]`
 	if err := os.WriteFile(reg, []byte(fixture), 0600); err != nil {
 		t.Fatal(err)

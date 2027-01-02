@@ -55,6 +55,12 @@ func (l *parameterLocation) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// DeclaredOptional reports an exact registry "required": false declaration.
+func (p Param) DeclaredOptional() bool { return p.required == flagFalse }
+
+// DeclaredRequired reports an exact registry "required": true declaration.
+func (p Param) DeclaredRequired() bool { return p.required == flagTrue }
+
 func (p *Param) UnmarshalJSON(data []byte) error {
 	type plain Param
 	var wire struct {

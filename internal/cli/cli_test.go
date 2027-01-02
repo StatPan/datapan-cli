@@ -2035,7 +2035,7 @@ func TestHumanExportsAndCodegenKeepArtifactsOnStdoutAndEvidenceOnStderr(t *testi
 		args   []string
 		marker string
 	}{
-		{name: "curl", args: []string{"curl", "100", "--operation", "목록"}, marker: "curl -fsS"},
+		{name: "curl", args: []string{"curl", "100", "--operation", "목록"}, marker: "curl -q -fsS"},
 		{name: "postman", args: []string{"export", "--format", "postman", "100", "--operation", "목록"}, marker: `"schema": "https://schema.getpostman.com`},
 		{name: "openapi", args: []string{"export", "--format", "openapi", "100", "--operation", "목록"}, marker: `"openapi": "3.1.0"`},
 		{name: "go", args: []string{"codegen", "go", "100", "--operation", "목록"}, marker: "package datapanclient"},
@@ -2426,14 +2426,15 @@ func TestCatalogCoverageJSONIncludesVerificationEvidence(t *testing.T) {
 	for _, want := range []string{
 		`"ok": true`,
 		`"operations": 3`,
-		`"callable_operations": 3`,
-		`"callable_operation_percent": 100`,
+		// The HTTP-only adapter remains registered but is not callable.
+		`"callable_operations": 2`,
+		`"callable_operation_percent": 66.7`,
 		`"registered_adapter_operations": 1`,
 		`"missing_adapter_operations": 1`,
 		`"external_adapter_coverage_percent": 50`,
 		`"goals":`,
 		`"callable_operation_percent_target": 99`,
-		`"callable_operation_percent_met": true`,
+		`"callable_operation_percent_met": false`,
 		`"external_adapter_coverage_percent_target": 98`,
 		`"external_adapter_coverage_percent_met": false`,
 		`"evidence_operation_percent_target": 10`,
@@ -3088,8 +3089,8 @@ func TestSearchHumanOutputShowsNextCommands(t *testing.T) {
 func TestSearchJSONShowsCallRouteMetadata(t *testing.T) {
 	registryPath := filepath.Join(t.TempDir(), "registry.json")
 	if err := osWriteFile(registryPath, []byte(`[
-		{"id":"epost-route","title":"EPost Route API","provider":"data.go.kr","priority":"P2","organization":"우정사업본부","operations":[{"name":"요금제","endpoint":"http://openapi.epost.go.kr/api"}]},
-		{"id":"qnet-route","title":"QNet Route API","provider":"data.go.kr","priority":"P2","organization":"한국산업인력공단","operations":[{"name":"자격","endpoint":"http://openapi.q-net.or.kr/api"}]},
+		{"id":"epost-route","title":"EPost Route API","provider":"data.go.kr","priority":"P2","organization":"우정사업본부","operations":[{"name":"요금제","endpoint":"https://openapi.epost.go.kr/api"}]},
+		{"id":"qnet-route","title":"QNet Route API","provider":"data.go.kr","priority":"P2","organization":"한국산업인력공단","operations":[{"name":"자격","endpoint":"https://openapi.q-net.or.kr/api"}]},
 		{"id":"external-route","title":"External Route API","provider":"data.go.kr","priority":"P2","organization":"외부기관","operations":[{"name":"목록","endpoint":"https://partner.example.test/api"}]}
 	]`)); err != nil {
 		t.Fatal(err)
@@ -3237,9 +3238,9 @@ func TestSearchCallReadyFiltersBeforeLimit(t *testing.T) {
 	registryPath := filepath.Join(t.TempDir(), "registry.json")
 	if err := osWriteFile(registryPath, []byte(`[
 		{"id":"100","title":"Not Callable API","provider":"data.go.kr","priority":"P2","organization":"기관","operations":[]},
-		{"id":"200","title":"QNet Verification Only API","provider":"data.go.kr","priority":"P2","organization":"기관","operations":[{"name":"자격","endpoint":"http://openapi.q-net.or.kr/api"}]},
+		{"id":"200","title":"QNet Verification Only API","provider":"data.go.kr","priority":"P2","organization":"기관","operations":[{"name":"자격","endpoint":"https://openapi.q-net.or.kr/api"}]},
 		{"id":"300","title":"Ready Gateway API","provider":"data.go.kr","priority":"P2","organization":"기관","operations":[{"name":"목록","endpoint":"https://apis.data.go.kr/test/list"}]},
-		{"id":"400","title":"Ready Provider API","provider":"data.go.kr","priority":"P2","organization":"기관","operations":[{"name":"요금","endpoint":"http://openapi.epost.go.kr/api"}]}
+		{"id":"400","title":"Ready Provider API","provider":"data.go.kr","priority":"P2","organization":"기관","operations":[{"name":"요금","endpoint":"https://openapi.epost.go.kr/api"}]}
 	]`)); err != nil {
 		t.Fatal(err)
 	}
@@ -3269,7 +3270,7 @@ func TestSearchReadyAlias(t *testing.T) {
 	registryPath := filepath.Join(t.TempDir(), "registry.json")
 	if err := osWriteFile(registryPath, []byte(`[
 		{"id":"100","title":"Generic External API","provider":"data.go.kr","priority":"P2","organization":"기관","operations":[{"name":"목록","endpoint":"https://partner.example.test/api"}]},
-		{"id":"200","title":"Ready Provider API","provider":"data.go.kr","priority":"P2","organization":"기관","operations":[{"name":"요금","endpoint":"http://openapi.epost.go.kr/api"}]}
+		{"id":"200","title":"Ready Provider API","provider":"data.go.kr","priority":"P2","organization":"기관","operations":[{"name":"요금","endpoint":"https://openapi.epost.go.kr/api"}]}
 	]`)); err != nil {
 		t.Fatal(err)
 	}
@@ -3288,7 +3289,7 @@ func TestReadyCommandFiltersCallReadySpecs(t *testing.T) {
 		{"id":"100","title":"Generic External API","provider":"data.go.kr","priority":"P2","organization":"기관","operations":[{"name":"목록","endpoint":"https://partner.example.test/api"}]},
 		{"id":"150","title":"Ready 취소 API","provider":"data.go.kr","priority":"P2","organization":"기관","operations":[{"name":"신청취소처리","endpoint":"https://apis.data.go.kr/test/cancel"}]},
 		{"id":"200","title":"Ready Gateway API","provider":"data.go.kr","priority":"P2","organization":"기관","operations":[{"name":"목록","endpoint":"https://apis.data.go.kr/test/list"}]},
-		{"id":"300","title":"Ready Provider API","provider":"data.go.kr","priority":"P2","organization":"기관","operations":[{"name":"요금","endpoint":"http://openapi.epost.go.kr/api"}]}
+		{"id":"300","title":"Ready Provider API","provider":"data.go.kr","priority":"P2","organization":"기관","operations":[{"name":"요금","endpoint":"https://openapi.epost.go.kr/api"}]}
 	]`)); err != nil {
 		t.Fatal(err)
 	}
@@ -3345,10 +3346,6 @@ func TestTrySelectsCallReadySpecAndBuildsCommands(t *testing.T) {
 		`"label": "starter kit"`,
 		`datapan kit 200 --operation`,
 		`--params-file 200_params.json --output-dir 200-kit --json`,
-		`"label": "status"`,
-		`"command": "datapan status --json"`,
-		`"label": "coverage"`,
-		`"command": "datapan coverage --registry`,
 	} {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("expected %q in try output: %s", want, stdout)
@@ -3378,8 +3375,6 @@ func TestTryHumanOutputShowsOrderedNextSteps(t *testing.T) {
 		`dry run: datapan get 200`,
 		`call api: datapan get 200`,
 		`starter kit: datapan kit 200`,
-		`status: datapan status --json`,
-		`coverage: datapan coverage --registry`,
 	} {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("expected %q in try human output: %s", want, stdout)
@@ -3748,7 +3743,7 @@ func TestGetUsesCallCapableForestAdapter(t *testing.T) {
 			"operations": [
 				{
 					"name": "숲 이야기",
-					"endpoint": "http://api.forest.go.kr/openapi/service/cultureInfoService/fStoryOpenAPI",
+					"endpoint": "https://api.forest.go.kr/openapi/service/cultureInfoService/fStoryOpenAPI",
 					"request_params": [
 						{"name": "serviceKey"},
 						{"name": "searchWrd"},
@@ -3789,7 +3784,7 @@ func TestGetUsesCallCapableForestAdapter(t *testing.T) {
 		`"provider": "forest"`,
 		`"dataset": "forest-1"`,
 		`"semantic_status": "provider_ok"`,
-		`"url": "http://api.forest.go.kr/openapi/service/cultureInfoService/fStoryOpenAPI?`,
+		`"url": "https://api.forest.go.kr/openapi/service/cultureInfoService/fStoryOpenAPI?`,
 		`serviceKey=REDACTED`,
 		`<fsname>소나무</fsname>`,
 	} {
@@ -6222,7 +6217,7 @@ func TestCatalogVerifyUsesQNetAdapter(t *testing.T) {
 			"title":"한국산업인력공단_산업인력 국가기술자격 통계 정보",
 			"provider":"data.go.kr",
 			"priority":"P2",
-			"operations":[{"name":"연도별 등급별 실기 합격률 조회","endpoint":"http://openapi.q-net.or.kr/api/service/rest/InquiryStatSVC/getGradSiPassList","request_params":[{"name":"serviceKey"},{"name":"baseYY"}]}]
+			"operations":[{"name":"연도별 등급별 실기 합격률 조회","endpoint":"https://openapi.q-net.or.kr/api/service/rest/InquiryStatSVC/getGradSiPassList","request_params":[{"name":"serviceKey"},{"name":"baseYY"}]}]
 		}
 	]`)); err != nil {
 		t.Fatal(err)
@@ -6276,7 +6271,7 @@ func TestCatalogVerifyAdapterUsesTimeout(t *testing.T) {
 			"title":"한국산업인력공단_산업인력 국가기술자격 통계 정보",
 			"provider":"data.go.kr",
 			"priority":"P2",
-			"operations":[{"name":"연도별 등급별 실기 합격률 조회","endpoint":"http://openapi.q-net.or.kr/api/service/rest/InquiryStatSVC/getGradSiPassList","request_params":[{"name":"serviceKey"},{"name":"baseYY"}]}]
+			"operations":[{"name":"연도별 등급별 실기 합격률 조회","endpoint":"https://openapi.q-net.or.kr/api/service/rest/InquiryStatSVC/getGradSiPassList","request_params":[{"name":"serviceKey"},{"name":"baseYY"}]}]
 		}
 	]`)); err != nil {
 		t.Fatal(err)
@@ -6325,7 +6320,7 @@ func TestCatalogVerifyFiltersRegisteredProviderBeforeLimit(t *testing.T) {
 			"title":"한국산업인력공단_산업인력 국가기술자격 통계 정보",
 			"provider":"data.go.kr",
 			"priority":"P2",
-			"operations":[{"name":"연도별 등급별 실기 합격률 조회","endpoint":"http://openapi.q-net.or.kr/api/service/rest/InquiryStatSVC/getGradSiPassList","request_params":[{"name":"serviceKey"},{"name":"baseYY"}]}]
+			"operations":[{"name":"연도별 등급별 실기 합격률 조회","endpoint":"https://openapi.q-net.or.kr/api/service/rest/InquiryStatSVC/getGradSiPassList","request_params":[{"name":"serviceKey"},{"name":"baseYY"}]}]
 		}
 	]`)); err != nil {
 		t.Fatal(err)
@@ -7979,7 +7974,7 @@ func TestCurlExportsCommandWithoutCredential(t *testing.T) {
 	for _, want := range []string{
 		`"dataset": "15084084"`,
 		`"env_var": "DATAPAN_DATA_GO_KR_KEY"`,
-		`"command": "curl -fsS`,
+		`"command": "curl -q -fsS`,
 		`base_date=20260622`,
 		`serviceKey=${DATAPAN_DATA_GO_KR_KEY}`,
 	} {
@@ -8036,6 +8031,7 @@ func TestPostmanExportWritesCollection(t *testing.T) {
 	text := string(data)
 	for _, want := range []string{
 		`"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"`,
+		`"followRedirects": false`,
 		`"key": "DATA_PORTAL_API_KEY"`,
 		`"value": "{{DATA_PORTAL_API_KEY}}"`,
 		`"key": "serviceKey"`,
@@ -8314,7 +8310,7 @@ func TestGetDryRunUsesProviderCallPlan(t *testing.T) {
 		"provider":"data.go.kr",
 		"operations":[{
 			"name":"국가코드",
-			"endpoint":"http://openapi.pqis.go.kr/openapi/service/plntQrantStats?_wadl&type=xml",
+			"endpoint":"https://openapi.pqis.go.kr/openapi/service/plntQrantStats?_wadl&type=xml",
 			"request_params":[
 				{"name":"nationName"},
 				{"name":"pageNo"},
@@ -8341,7 +8337,7 @@ func TestGetDryRunUsesProviderCallPlan(t *testing.T) {
 	}
 	for _, want := range []string{
 		`"dry_run": true`,
-		`"url": "http://openapi.pqis.go.kr/openapi/service/plntQrantStats/nationCode?`,
+		`"url": "https://openapi.pqis.go.kr/openapi/service/plntQrantStats/nationCode?`,
 		`"nationName": "한국"`,
 		`"serviceKey": "REDACTED"`,
 	} {
@@ -8354,7 +8350,7 @@ func TestGetDryRunUsesProviderCallPlan(t *testing.T) {
 	}
 }
 
-func TestGetDryRunUsesProviderCallPlanForSchemeLessEndpoint(t *testing.T) {
+func TestGetDryRunUsesProviderCallPlanForExplicitHTTPS(t *testing.T) {
 	registryPath := filepath.Join(t.TempDir(), "registry.json")
 	registry := `[{
 		"id":"15056640",
@@ -8362,7 +8358,7 @@ func TestGetDryRunUsesProviderCallPlanForSchemeLessEndpoint(t *testing.T) {
 		"provider":"data.go.kr",
 		"operations":[{
 			"name":"현재전력수급현황조회",
-			"endpoint":"openapi.kpx.or.kr/openapi/sukub5mMaxDatetime/getSukub5mMaxDatetime",
+			"endpoint":"https://openapi.kpx.or.kr/openapi/sukub5mMaxDatetime/getSukub5mMaxDatetime",
 			"source":{"raw":{
 				"is_confirmed_for_dev_nm":"자동승인",
 				"is_confirmed_for_prod_nm":"자동승인"
@@ -8390,6 +8386,37 @@ func TestGetDryRunUsesProviderCallPlanForSchemeLessEndpoint(t *testing.T) {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("expected %q in output: %s", want, stdout)
 		}
+	}
+	if strings.Contains(stdout, "secret-value") {
+		t.Fatalf("dry-run should redact credential: %s", stdout)
+	}
+}
+
+func TestGetDryRunRejectsSchemeLessEndpoint(t *testing.T) {
+	registryPath := filepath.Join(t.TempDir(), "registry.json")
+	registry := `[{
+		"id":"15056640",
+		"title":"한국전력거래소_현재전력수급현황조회",
+		"provider":"data.go.kr",
+		"operations":[{
+			"name":"현재전력수급현황조회",
+			"endpoint":"openapi.kpx.or.kr/openapi/sukub5mMaxDatetime/getSukub5mMaxDatetime",
+			"source":{"raw":{
+				"is_confirmed_for_dev_nm":"자동승인",
+				"is_confirmed_for_prod_nm":"자동승인"
+			}}
+		}]
+	}]`
+	if err := os.WriteFile(registryPath, []byte(registry), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr := runTest(
+		[]string{"get", "15056640", "--operation", "현재전력수급현황조회", "--dry-run", "--json"},
+		fakeEnv{"DATAPAN_REGISTRY_PATH": registryPath, "DATA_PORTAL_API_KEY": "secret-value"},
+		nil,
+	)
+	if code == exitOK || !strings.Contains(stdout+stderr, errKeyHTTPS.Error()) {
+		t.Fatalf("expected HTTPS refusal: %d %s %s", code, stdout, stderr)
 	}
 	if strings.Contains(stdout, "secret-value") {
 		t.Fatalf("dry-run should redact credential: %s", stdout)

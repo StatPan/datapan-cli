@@ -18,9 +18,36 @@ func installRegistrySample(value string) error {
 	return commitRegistryInstall(defaultRegistryPath, []byte(value), defaultReleaseDir, map[string][]byte{"data": []byte(value)}, defaultRegistryInstallProvenancePath, []byte(value))
 }
 
+// A child may see /private/var where its parent used /var on macOS.
+func inRegistryChildDir(expected string) bool {
+	cwd, err := os.Stat(".")
+	if err != nil {
+		return false
+	}
+	want, err := os.Stat(expected)
+	return err == nil && os.SameFile(cwd, want)
+}
+
+func TestRegistryChildDirIdentity(t *testing.T) {
+	dir, other := t.TempDir(), t.TempDir()
+	t.Chdir(dir)
+	if !inRegistryChildDir(dir) || inRegistryChildDir(other) || inRegistryChildDir(filepath.Join(other, "missing")) {
+		t.Fatal("expected only the current directory to match")
+	}
+	if runtime.GOOS != "windows" {
+		alias := filepath.Join(other, "alias")
+		if err := os.Symlink(dir, alias); err != nil {
+			t.Fatal(err)
+		}
+		if !inRegistryChildDir(alias) {
+			t.Fatal("rejected an alias of the current directory")
+		}
+	}
+}
+
 func TestStageCrash(t *testing.T) {
 	if phase := os.Getenv("TEST_STAGE_CRASH_CHILD"); phase == "pre" || phase == "mid" {
-		if dir, err := os.Getwd(); err != nil || dir != os.Getenv("TEST_STAGE_CRASH_DIR") {
+		if !inRegistryChildDir(os.Getenv("TEST_STAGE_CRASH_DIR")) {
 			t.Fatal("unexpected child working directory")
 		}
 		pause := func() { fmt.Println("READY"); time.Sleep(30 * time.Second); os.Exit(11) }
@@ -493,7 +520,7 @@ func TestRegistryDefaultFileAncestor(t *testing.T) {
 
 func TestRegistrySharedWriter(t *testing.T) {
 	if dir := os.Getenv("TEST_SHARED_WRITER_DIR"); dir != "" {
-		if cwd, err := os.Getwd(); err != nil || cwd != dir {
+		if !inRegistryChildDir(dir) {
 			t.Fatal("unexpected working directory")
 		}
 		target := filepath.Join(dir, "..", "shared.json")

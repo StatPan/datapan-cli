@@ -212,6 +212,10 @@ jobs:
           go-version: "1.26.12"
           cache: true
 
+      - name: Verify command selection and output protection
+        if: needs.changes.outputs.run_full == 'true'
+        run: go test -v -count=1 ./internal/cli -run '^Test(CommandDecisionMatrix|OperationSelectionMatrix|DefaultOperationMatchesV048|RegistryRequirednessGatesCall|OptionalParamKeepsAdapterDefault|KeyRedactionMatrix|CredentialComparison|OutputProtection|KeyedRedirectStopsAtFirstResponse|SyncBackupInstructions)$'
+
       - name: Run tests
         if: needs.changes.outputs.run_full == 'true' || needs.changes.outputs.run_go == 'true'
         run: go test ${{ needs.changes.outputs.go_packages }}
